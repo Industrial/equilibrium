@@ -1,0 +1,48 @@
+-- The process: argument handling and the exit code. The subcommands arrive
+-- with leaf-cli; until then the binary answers --help and --version.
+
+export const USAGE : &str = """equilibrium — drive a network of repositories to dependency equilibrium
+
+usage:
+  equilibrium status    [--config FILE] [--json | --dot]
+  equilibrium plan      [--config FILE]
+  equilibrium reconcile [--config FILE] [--dry-run] [--only OWNER/REPO]
+  equilibrium watch     [--config FILE] [--interval DURATION]
+  equilibrium --help | --version
+
+(subcommands are not implemented yet)"""
+
+export const VERSION : &str = env! "CARGO_PKG_VERSION"
+
+-- What the arguments ask for: the text to print and whether that is success.
+export answer : &[String] -> (String, bool)
+answer args =
+  case args.first () |> .map (\a -> a.as_str ()) of
+    None -> (.to_string USAGE, true)
+    Some "--help" -> (.to_string USAGE, true)
+    Some "-h" -> (.to_string USAGE, true)
+    Some "--version" -> ("equilibrium #{VERSION}", true)
+    Some other -> ("unknown or unimplemented command: #{other}\n\n#{USAGE}", false)
+
+export main_code : std::process::ExitCode
+main_code =
+  args = std::env::args () |> .skip 1 |> .collect : Vec<String>
+  r = answer (&args)
+  if r.1
+    println! \-> "#{r.0}"
+    std::process::ExitCode::SUCCESS
+  else
+    eprintln! \-> "#{r.0}"
+    std::process::ExitCode::from 2
+
+test "no arguments and --help print the usage and succeed"
+  none = answer (&[])
+  help = answer (&[.to_string "--help"])
+  assert! \-> none.1
+  assert! \-> help.1
+  assert! \-> help.0.contains "equilibrium reconcile"
+
+test "an unknown command fails and names itself"
+  r = answer (&[.to_string "frobnicate"])
+  assert! \-> !r.1
+  assert! \-> r.0.contains "frobnicate"

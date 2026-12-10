@@ -1,0 +1,98 @@
+-- Wave-0 spikes (leaf-repo-bootstrap): the three things equilibrium leans on
+-- that no Voltaic tool had done before, proven from Voltaic. Each moves into
+-- its own module in wave 1 (config/ecosystems, versions, proc) and this file
+-- goes away.
+
+import std::str::FromStr
+import std::time::Duration
+import std::process::Stdio
+import id_effect::{Effect, HNil}
+import toml_edit::DocumentMut
+import semver::Version
+
+-- Format-preserving edit: set `[dependencies].<name>` to `version`, keeping
+-- every other line, comments included. The value is replaced in place, never
+-- re-inserted: `insert` replaces the key too, and the comment on the line
+-- above an entry belongs to its key.
+export set_dependency : &str -> &str -> &str -> Result<String, String>
+set_dependency text name version =
+  mut doc = (DocumentMut::from_str text |> .map_err (\e -> "parse: #{e}"))?
+  deps = (doc.get_mut "dependencies" |> .and_then (\i -> i.as_table_like_mut ()) |> .ok_or (.to_string "no [dependencies] table"))?
+  item = (deps.get_mut name |> .ok_or ("no dependency #{name}"))?
+  (replace_value item version)?
+  Ok (doc.to_string ())
+
+rust """
+  /// Replace a plain value, keeping its decoration (the comment after it).
+  pub fn replace_value(item: &mut toml_edit::Item, to: &str) -> Result<(), String> {
+      let v = item.as_value_mut().ok_or_else(|| "not a plain value".to_string())?;
+      let decor = v.decor().clone();
+      *v = toml_edit::Value::from(to);
+      *v.decor_mut() = decor;
+      Ok(())
+  }
+"""
+
+-- The newest release among `tags`: semver order, `v` prefix allowed,
+-- pre-releases and non-semver tags ignored.
+export newest : &[String] -> Option<Version>
+newest tags =
+  tags.iter () |> .filter_map (\t -> Version::parse (t.trim_start_matches 'v') |> .ok ()) |> .filter (\v -> v.pre.is_empty ()) |> .max ()
+
+rust """
+  /// `sh -c script` as a tokio child that dies with its future. Writes its
+  /// pid to `pid_file` first so a test can see whether it outlived a timeout.
+  pub fn child(script: String) -> Effect<bool, String, HNil> {
+      id_effect::from_async(move || async move {
+          tokio::process::Command::new("sh")
+              .arg("-c")
+              .arg(&script)
+              .stdin(Stdio::null())
+              .kill_on_drop(true)
+              .status()
+              .await
+              .map(|s| s.success())
+              .map_err(|e| format!("running sh: {e}"))
+      })
+  }
+"""
+
+-- A child bounded by `limit`: None when it ran out of time.
+export bounded : String -> Duration -> Effect<Option<bool>, String, HNil>
+bounded script limit = child script |> .timeout limit
+
+#[cfg(test)]
+alive : &str -> bool
+alive pid =
+  case std::fs::read_to_string ("/proc/#{pid}/stat") of
+    Err _ -> false
+    Ok stat -> !(stat.contains ") Z ")
+
+test "a dependency is rewritten and every comment survives"
+  text = "# keep me\n[package]\nname = \"x\"\n\n[dependencies]\n# pinned on purpose\nfoo = \"1.0.0\"\nbar = \"2\" # bar stays\n"
+  out = set_dependency text "foo" "1.4.0" |> .expect "rewritten"
+  assert! \-> out.contains "# keep me"
+  assert! \-> out.contains "# pinned on purpose"
+  assert! \-> out.contains "bar = \"2\" # bar stays"
+  assert! \-> out.contains "foo = \"1.4.0\""
+
+test "the newest release is semver order, not string order, and skips pre-releases"
+  tags = .to_vec ([.to_string "v1.9.0", .to_string "v1.10.0", .to_string "v2.0.0-rc.1", .to_string "nightly", .to_string "1.2.3"])
+  assert_eq! \-> newest (&tags) \-> Some (Version::new 1 10 0)
+
+test "a child that outlives its timeout is killed"
+  pid_file = std::env::temp_dir () |> .join "equilibrium-spike-#{std::process::id ()}.pid"
+  script = "echo $$ > #{pid_file.display ()}; exec sleep 30"
+  started = std::time::Instant::now ()
+  -- A live child needs tokio's IO driver: the global runtime (the one
+  -- run_main uses), not run_test's virtual-clock executor.
+  r = id_effect::testing::expect_exit_success (id_effect::Runtime::global () |> .block_on (bounded script (Duration::from_millis 500)))
+  assert_eq! \-> r \-> None
+  assert! \-> started.elapsed () < Duration::from_secs 10
+  pid = std::fs::read_to_string (&pid_file) |> .expect "the child wrote its pid" |> .trim |> .to_string
+  mut tries = 0
+  while alive (&pid) && tries < 50
+    std::thread::sleep (Duration::from_millis 100)
+    tries := tries + 1
+  assert! \-> !(alive (&pid))
+  std::fs::remove_file (&pid_file) |> .ok ()

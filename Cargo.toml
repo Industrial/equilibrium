@@ -1,0 +1,40 @@
+[package]
+name = "equilibrium"
+version = "0.1.0"
+edition = "2024"
+authors = ["Industrial <tom.wieland@gmail.com>"]
+description = "Drive a network of repositories to dependency equilibrium: every dependee on its dependencies' latest release, through issues, pull requests, CI, LLM sessions and cascading releases"
+license = "MIT"
+repository = "https://github.com/Industrial/equilibrium"
+build = "build.rs"
+
+# Standalone crate: its own Cargo.lock, no parent workspace.
+[workspace]
+
+[dependencies]
+# One id_effect version per build (types from two versions do not unify): pinned exactly.
+id_effect = "=0.13.0"
+id_effect_cli = "=0.13.0"
+# GitHub API responses (gh api) and --json output.
+serde_json = "1"
+# Config parsing and format-preserving manifest edits (Cargo.toml, pyproject.toml).
+toml_edit = "0.22"
+# Release ordering and next-version computation.
+semver = "1"
+# External commands (git, gh, relock tools, the LLM CLI) as tokio children on
+# id_effect's runtime: awaited on the reactor, killed when dropped (timeouts).
+tokio = { version = "1", features = ["process", "time"] }
+
+# Voltaic as a library: build.rs compiles src/*.vlt into OUT_DIR. Pinned
+# exactly (never 0.2.0: it miscompiles).
+[build-dependencies]
+voltaic-driver = "=0.3.0"
+voltaic-diag = "=0.3.0"
+
+[lib]
+name = "equilibrium"
+path = "src/lib.rs"
+
+[[bin]]
+name = "equilibrium"
+path = "src/main.rs"
