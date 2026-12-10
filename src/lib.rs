@@ -28,5 +28,20 @@ macro_rules! voltaic {
     };
 }
 
+// Shared: change each in its own pull request.
+voltaic!(error);
+voltaic!(model);
+
+// One owner each (see docs/plan.md): parallel work never shares a file.
+voltaic!(config);
+voltaic!(version);
+voltaic!(graph);
+voltaic!(proc);
+voltaic!(git);
+voltaic!(forge);
+voltaic!(sim);
+
+// Wave-0 spikes; each moves into its owner's module and this goes away.
 voltaic!(spike);
+
 voltaic!(app);

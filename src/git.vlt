@@ -1,0 +1,3 @@
+-- The Git capability: cache clones, worktrees, deterministic commits, push.
+--
+-- Owned by leaf-proc-git. Stub until that leaf lands.
