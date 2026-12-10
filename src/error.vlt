@@ -1,0 +1,27 @@
+-- Why a step, a repository or a pass stopped, split by what the operator does
+-- next. Shared by every module; change it in its own pull request.
+
+import id_effect::{Effect, HNil, fail, succeed}
+
+export errors EqError
+  Usage String     "#{0}"
+  Config String    "config: #{0}"
+  Command String   "#{0}"
+  Git String       "git: #{0}"
+  Forge String     "GitHub: #{0}"
+  Manifest String  "manifest: #{0}"
+  Registry String  "registry: #{0}"
+  Graph String     "graph: #{0}"
+  Agent String     "agent: #{0}"
+  Release String   "release: #{0}"
+
+-- An effect for a computed result: the planned failure stays typed.
+export lifted : given <A: Send + 'static> Result<A, EqError> -> Effect<A, EqError, HNil>
+lifted r =
+  case r of
+    Ok a -> succeed a
+    Err e -> fail e
+
+test "an error names its kind"
+  e = EqError::Config (.to_string "missing [[repo]]")
+  assert_eq! \-> e.to_string () \-> "config: missing [[repo]]"

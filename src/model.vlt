@@ -1,0 +1,83 @@
+-- The domain every module shares: repositories, roles, ecosystems,
+-- dependencies and edges. Owned by no single leaf; change it in its own pull
+-- request so parallel work never edits it at the same time.
+
+import semver::Version
+
+-- A repository on GitHub. Owner and name are kept lowercase: GitHub compares
+-- them case-insensitively, so `Industrial/Assay` and `industrial/assay` are
+-- one node.
+export data RepoId { export owner String, export name String }
+  deriving (Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)
+
+export repo_id : &str -> &str -> RepoId
+repo_id owner name = RepoId { owner = owner.to_lowercase (), name = name.to_lowercase () }
+
+-- `owner/name` (a trailing `.git` allowed), or None.
+export parse_repo_id : &str -> Option<RepoId>
+parse_repo_id s =
+  t = s.trim () |> .trim_end_matches ".git"
+  case t.split_once '/' of
+    None -> None
+    Some pair ->
+      o = pair.0
+      n = pair.1
+      if o.is_empty () || n.is_empty () || n.contains '/'
+        None
+      else
+        Some (repo_id o n)
+
+-- `owner/name`.
+export shown : &RepoId -> String
+shown r = "#{r.owner}/#{r.name}"
+
+-- What equilibrium may do in a repository, derived from its permissions there
+-- (never configured):
+--   Owned       push: branch, PR, auto-merge, LLM fix, release, publish
+--   Downstream  no push, depends on a member: fork + PR, then wait
+--   Upstream    no push, no member dependencies: read releases only
+export data Role
+  = Owned
+  | Downstream
+  | Upstream
+  deriving (Debug, Clone, Copy, PartialEq, Eq, Hash)
+
+-- The package ecosystem a manifest belongs to.
+export data Ecosystem
+  = Cargo
+  | Nix
+  | Npm
+  | Uv
+  deriving (Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)
+
+-- Where a dependency comes from: a git tag of a repository, or a registry
+-- package at a version requirement.
+export data Source
+  = Git { repo RepoId, tag String }
+  | Registry { registry String, package String, requirement String }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- One dependency as a manifest declares it. `manifest` is the path of the
+-- manifest inside its repository; `pinned` is the release it resolves to now
+-- (from the lock file where there is one), when that is a release.
+export data Dep
+  { export ecosystem Ecosystem
+  , export manifest String
+  , export name String
+  , export source Source
+  , export pinned Option<Version>
+  }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- `dependee` depends on `dependency` through `dep`.
+export data Edge { export dependee RepoId, export dependency RepoId, export dep Dep }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+test "owner/name is case-insensitive and tolerates .git"
+  assert_eq! \-> parse_repo_id "Industrial/Assay.git" \-> Some (repo_id "industrial" "assay")
+  assert_eq! \-> shown (&repo_id "Industrial" "Assay") \-> "industrial/assay"
+
+test "anything but exactly owner/name is refused"
+  assert_eq! \-> parse_repo_id "assay" \-> None
+  assert_eq! \-> parse_repo_id "/assay" \-> None
+  assert_eq! \-> parse_repo_id "a/b/c" \-> None
