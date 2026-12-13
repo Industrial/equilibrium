@@ -1,0 +1,89 @@
+-- What equilibrium tells an LLM session, and what it accepts back (AC5).
+-- Pure: the brief is text, the refusal a decision over the work tree's
+-- changes. The session itself is agent.vlt's; committing and pushing what
+-- passes the refusal is the executor's — never the agent's.
+
+import crate::caps::Change
+import crate::model::{Check, Pull, RepoId, Target, shown}
+
+-- The limits of an acceptable fix.
+export const MAX_FILES : usize = 50
+export const MAX_LINES : u64 = 2000
+
+-- Paths an agent may never change: CI itself, and anything secret-shaped.
+forbidden : &str -> Option<String>
+forbidden path =
+  name = path.rsplit '/' |> .next |> .unwrap_or path
+  if path.starts_with ".github/"
+    Some ("#{path}: CI configuration is not the agent's to change")
+  else if path.split '/' |> .any (\part -> part == "..")
+    Some ("#{path}: outside the repository")
+  else if name == ".env" || name.ends_with ".pem" || name.ends_with ".key" || name.starts_with "id_rsa" || name.starts_with "id_ed25519"
+    Some ("#{path}: looks like a secret")
+  else
+    None
+
+-- Why the changes are refused, or None when they may be committed.
+export refusal : &[Change] -> Option<String>
+refusal changes =
+  lines = changes.iter () |> .map (\c -> c.added + c.removed) |> .sum : u64
+  bad = changes.iter () |> .find_map (\c -> forbidden (&c.path))
+  binary = changes.iter () |> .find (\c -> c.binary)
+  if changes.is_empty ()
+    Some (.to_string "the agent changed nothing")
+  else if bad.is_some ()
+    bad
+  else if binary.is_some ()
+    binary |> .map (\c -> "#{c.path}: a binary file")
+  else if changes.len () > MAX_FILES
+    Some ("#{changes.len ()} files changed; at most #{MAX_FILES}")
+  else if lines > MAX_LINES
+    Some ("#{lines} lines changed; at most #{MAX_LINES}")
+  else
+    None
+
+pinned_of : &crate::model::Bump -> String
+pinned_of b = b.dep.pinned |> .as_ref |> .map (\v -> v.to_string ()) |> .unwrap_or_default
+
+check_line : &Check -> String
+check_line c = "- #{c.name}: #{c.url}"
+
+-- The brief for attempt `attempt` of `max` on a red pull request. `logs` are
+-- (check name, the end of its log).
+export brief : &RepoId -> &Target -> &Pull -> u32 -> u32 -> &[(String, String)] -> String
+brief repo t p attempt max logs =
+  bumps = t.bumps.iter () |> .map (\b -> "- #{b.dep.name} (#{b.dep.manifest}): #{pinned_of b} → #{b.to}") |> .collect : Vec<String>
+  checks = p.failing.iter () |> .map check_line |> .collect : Vec<String>
+  tails = logs.iter () |> .map (\l -> "### #{l.0}\n\n```\n#{l.1}\n```") |> .collect : Vec<String>
+  "#{header repo p attempt max}\n\n## The update\n\n#{bumps.join "\n"}\n\n## Failing checks\n\n#{checks.join "\n"}\n\n## Logs\n\n#{tails.join "\n\n"}\n\n#{RULES}\n"
+
+header : &RepoId -> &Pull -> u32 -> u32 -> String
+header repo p attempt max = "# Make CI pass on #{shown repo}##{p.number} (attempt #{attempt} of #{max})\n\nThis work tree is the head of a pull request that moves dependencies to their latest releases. CI fails on it. Change the code so that it passes with the new versions."
+
+export const RULES : &str = """## Rules
+
+- Edit files in this directory only. Do not commit, push, or open anything: equilibrium does that after reviewing your changes.
+- Keep the new dependency versions. Do not pin back, vendor, or patch the dependencies.
+- Do not change CI configuration (`.github/`) or add secrets.
+- Make the smallest change that makes the failing checks pass; run the project's own build and tests to check."""
+
+#[cfg(test)]
+change : &str -> u64 -> Change
+change path n = Change { path = path.to_string (), added = n, removed = 0, binary = false }
+
+test "the diff guard accepts a small source change"
+  cs = .to_vec ([change "src/lib.rs" 10, change "Cargo.toml" 2])
+  assert_eq! \-> refusal (&cs) \-> None
+
+test "the diff guard refuses CI, secrets, escapes, binaries, size and emptiness"
+  cs = .to_vec ([change ".github/workflows/ci.yml" 1])
+  assert! \-> refusal (&cs) |> .is_some
+  cs = .to_vec ([change "keys/id_ed25519" 1])
+  assert! \-> refusal (&cs) |> .is_some
+  cs = .to_vec ([change "a/../../etc/passwd" 1])
+  assert! \-> refusal (&cs) |> .is_some
+  cs = .to_vec ([Change { path = .to_string "logo.png", added = 0, removed = 0, binary = true }])
+  assert! \-> refusal (&cs) |> .is_some
+  cs = .to_vec ([change "big.rs" 5000])
+  assert! \-> refusal (&cs) |> .is_some
+  assert! \-> refusal (&Vec::new ()) |> .is_some

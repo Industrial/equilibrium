@@ -10,34 +10,58 @@ dependee, CI as the gate, an LLM CLI session (Claude Code first) when CI goes
 red, and a new semver release of each updated repository so the change
 cascades to the next hop. It repeats until nothing is behind: **equilibrium**.
 
-> Status: wave 0 — skeleton and spikes. The commands below are planned; the
-> binary answers `--help` and `--version` only.
+> Status: waves 0–5 built and tested (the acceptance criteria AC1–AC7 run on an
+> in-memory GitHub); `status` and `plan` verified read-only against real
+> repositories. See `docs/plan.md` and `docs/plan-architecture.md` §19.
 
 ## Principles
 
 - **Idempotent.** The same world state always yields the same actions; a pass
   run right after a completed pass changes nothing.
-- **Stateless.** All durable state is on GitHub: deterministic branch names,
-  markers in PR and issue bodies, labels and tags. The local cache is disposable.
+- **Stateless.** All durable state is on GitHub: the branch
+  `equilibrium/update`, a marker in pull request and issue bodies
+  (`<!-- equilibrium:target=… attempt=… human=… -->`), labels and tags. The
+  local cache (bare mirrors, work trees) is disposable.
 - **Polite to other people's repositories.** Where it cannot push, it forks and
   opens a pull request, then waits for their CI and maintainers. It never
   merges, releases or runs an LLM there.
-- **Bounded.** LLM sessions have attempt, concurrency and time limits; when they
-  run out, the pull request is labelled `equilibrium:needs-human`.
+- **Bounded.** GitHub mutations one at a time, LLM sessions `agent.concurrency`
+  at a time with attempt and time limits (the whole process group is killed);
+  when attempts run out, the pull request is labelled `equilibrium:needs-human`
+  once.
 
-## Usage (planned)
+## Usage
 
 ```
 equilibrium status    [--config FILE] [--json | --dot]
-equilibrium plan      [--config FILE]
-equilibrium reconcile [--config FILE] [--dry-run] [--only OWNER/REPO]
+equilibrium plan      [--config FILE] [--json]
+equilibrium reconcile [--config FILE] [--dry-run] [--only OWNER/REPO] [--fail-on-needs-human]
 equilibrium watch     [--config FILE] [--interval DURATION]
+equilibrium example-config
 ```
 
-## Configuration (planned)
+- `status` — each repository's role, newest release and what it is behind.
+- `plan` — what `reconcile` would do now; changes nothing (`reconcile --dry-run`
+  is the same).
+- `reconcile` — one pass: observe, plan, act; for cron or CI.
+- `watch` — a pass every interval (default `10m`); SIGTERM and Ctrl-C stop it
+  cleanly.
+
+The configuration defaults to `$EQUILIBRIUM_CONFIG`, else `./equilibrium.toml`.
+GitHub access is `gh`'s: `GH_TOKEN` / `GITHUB_TOKEN` when set, else `gh auth`.
+
+Exit codes: `0` done, `1` the pass failed (configuration, auth, a GitHub that
+stays down), `2` usage, `101` a bug, `130` interrupted.
+
+## Configuration
+
+`equilibrium example-config` prints a commented one. In short:
 
 ```toml
-[agent]
+label    = "equilibrium"   # on issues and pull requests
+interval = "10m"           # watch
+
+[agent]                    # the LLM CLI for red CI; {brief} or {brief_file}
 command      = ["claude", "-p", "{brief}"]
 max_attempts = 3
 concurrency  = 2
@@ -47,10 +71,17 @@ timeout      = "45m"
 github = "Industrial/assay"
 
 [[repo]]
+github    = "Industrial/id_effect"
+manifests = ["crates/id_effect/Cargo.toml"]   # crates in subdirectories
+
+[[repo]]
 github = "someone/their-app"   # not ours: fork + pull request, wait for them
 ```
 
-Ecosystems: Cargo, Nix flakes, bun/npm and uv first; more by plugin.
+Ecosystems: Cargo (`Cargo.toml`/`Cargo.lock`), Nix flakes
+(`flake.nix`/`flake.lock`), npm and bun (`package.json` and its lock), uv
+(`pyproject.toml`/`uv.lock`) — git pins to a GitHub tag, and registry
+dependencies on crates.io, npm and PyPI.
 
 ## Building
 
@@ -60,10 +91,12 @@ Rust, so no `voltaic` binary is needed.
 ```
 nix build                   # the package (tests run again in checkPhase)
 nix develop -c cargo test
+nix develop -c cargo clippy --all-targets --locked -- -D warnings
 ```
 
 Live subprocess tests run on `id_effect::Runtime::global()` (tokio with its IO
-driver); everything else runs on `id_effect::testing::run_test` with test doubles.
+driver); everything else runs on `id_effect::testing::run_test` with test
+doubles, in virtual time. No test touches the network.
 
 ## License
 

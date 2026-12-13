@@ -1,19 +1,70 @@
--- Why a step, a repository or a pass stopped, split by what the operator does
--- next. Shared by every module; change it in its own pull request.
+-- Why a step, a dependee or a pass stopped. The variants are split by what
+-- the caller does next, not by where the failure came from: the message says
+-- where (it names the command, the repository, the file). Shared by every
+-- module; change it in its own commit.
+--
+--   Usage        the command line is wrong: exit 2, nothing ran;
+--   Config       the configuration is wrong: the pass does not start;
+--   Auth         GitHub refuses the token: the pass aborts;
+--   Transient    the network, a 5xx, a timeout: retry on a bounded schedule;
+--   RateLimited  GitHub says wait `0` more seconds: wait, or abort;
+--   Repo         this dependee cannot proceed this pass (a 404, a 422, a
+--                manifest that does not parse): skip it, report it;
+--   Conflict     someone else moved first (a lease, a race): re-observe next
+--                pass; for an `ensure` it is success;
+--   Agent        the LLM session failed, timed out or was refused by the
+--                diff guard: the attempt is spent;
+--   Command      a local command could not start: the pass aborts.
 
-import id_effect::{Effect, HNil, fail, succeed}
+import std::time::Duration
+import id_effect::{Effect, HNil, Schedule, fail, succeed}
 
 export errors EqError
-  Usage String     "#{0}"
-  Config String    "config: #{0}"
-  Command String   "#{0}"
-  Git String       "git: #{0}"
-  Forge String     "GitHub: #{0}"
-  Manifest String  "manifest: #{0}"
-  Registry String  "registry: #{0}"
-  Graph String     "graph: #{0}"
-  Agent String     "agent: #{0}"
-  Release String   "release: #{0}"
+  Usage String              "#{0}"
+  Config String             "config: #{0}"
+  Auth String               "GitHub auth: #{0}"
+  Transient String          "#{0}"
+  RateLimited u64 String    "rate limited for #{0}s: #{1}"
+  Repo String               "#{0}"
+  Conflict String           "conflict: #{0}"
+  Agent String              "agent: #{0}"
+  Command String            "#{0}"
+
+-- What the caller does about an error.
+export data Disposition
+  = Retry
+  | WaitFor u64
+  | SkipDependee
+  | AbortPass
+  deriving (Debug, Clone, Copy, PartialEq, Eq)
+
+export disposition : &EqError -> Disposition
+disposition e =
+  case e of
+    EqError::Transient _ -> Retry
+    EqError::RateLimited secs _ -> WaitFor (*secs)
+    EqError::Repo _ -> SkipDependee
+    EqError::Conflict _ -> SkipDependee
+    EqError::Agent _ -> SkipDependee
+    _ -> AbortPass
+
+export retryable : &EqError -> bool
+retryable e = disposition e == Retry
+
+-- A copy of an error, for doubles that hand the same failure out twice
+-- (`errors` derives only Debug).
+export again : &EqError -> EqError
+again e =
+  case e of
+    EqError::Usage m -> EqError::Usage (m.clone ())
+    EqError::Config m -> EqError::Config (m.clone ())
+    EqError::Auth m -> EqError::Auth (m.clone ())
+    EqError::Transient m -> EqError::Transient (m.clone ())
+    EqError::RateLimited u m -> EqError::RateLimited (*u) (m.clone ())
+    EqError::Repo m -> EqError::Repo (m.clone ())
+    EqError::Conflict m -> EqError::Conflict (m.clone ())
+    EqError::Agent m -> EqError::Agent (m.clone ())
+    EqError::Command m -> EqError::Command (m.clone ())
 
 -- An effect for a computed result: the planned failure stays typed.
 export lifted : given <A: Send + 'static> Result<A, EqError> -> Effect<A, EqError, HNil>
@@ -22,6 +73,19 @@ lifted r =
     Ok a -> succeed a
     Err e -> fail e
 
+-- Transient failures get three more attempts, about 1 s, 2 s and 4 s later;
+-- anything that is not `Transient` is not retried at all. Use it as
+-- `Effect::retry (move \-> step (..)) (transient ())`.
+export transient : Schedule<(Duration, u64), EqError>
+transient = Schedule::exponential (Duration::from_secs 1) |> .intersect (Schedule::recurs 3) |> .jittered |> .while_input (\e -> retryable e)
+
 test "an error names its kind"
   e = EqError::Config (.to_string "missing [[repo]]")
   assert_eq! \-> e.to_string () \-> "config: missing [[repo]]"
+
+test "each kind has its disposition"
+  assert_eq! \-> disposition (&EqError::Transient (.to_string "x")) \-> Retry
+  assert_eq! \-> disposition (&EqError::RateLimited 9 (.to_string "x")) \-> WaitFor 9
+  assert_eq! \-> disposition (&EqError::Repo (.to_string "x")) \-> SkipDependee
+  assert_eq! \-> disposition (&EqError::Auth (.to_string "x")) \-> AbortPass
+  assert_eq! \-> again (&EqError::RateLimited 9 (.to_string "x")) |> .to_string \-> "rate limited for 9s: x"

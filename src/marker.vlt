@@ -1,0 +1,164 @@
+-- What equilibrium writes into its pull requests and issues so that a later
+-- pass, with nothing but GitHub to go on, knows what it did (AC2):
+--
+--   <!-- equilibrium:target=<hash> attempt=<n> human=<0|1> -->
+--
+-- `target` is a stable hash of the bumps (FNV-1a 64 over a canonical text,
+-- never std's DefaultHasher, whose algorithm may change between Rust
+-- releases), `attempt` the LLM attempts spent on that target, `human` whether
+-- it was handed to a human. Pure.
+
+import crate::model::{Bump, Marker, RepoId, Target, shown}
+
+export const BRANCH : &str = "equilibrium/update"
+
+-- FNV-1a, 64 bits, as 16 lowercase hex digits.
+export fnv : &str -> String
+fnv text =
+  mut h = 14695981039346656037u64
+  for b in text.bytes ()
+    h := (h ^ u64::from b) |> .wrapping_mul 1099511628211u64
+  hex16 h
+
+rust """
+  /// Sixteen lowercase hex digits (a format spec Voltaic's strings don't say).
+  fn hex16(h: u64) -> String {
+      format!("{h:016x}")
+  }
+"""
+
+-- One bump as one canonical line: manifest, dependency name, version.
+bump_line : &Bump -> String
+bump_line b = "#{b.dep.manifest}\t#{b.dep.name}\t#{b.to}"
+
+-- The target of a set of bumps: sorted, so the order they were found in does
+-- not change the hash.
+export target_of : Vec<Bump> -> Target
+target_of bumps =
+  mut sorted = bumps
+  sorted.sort_by_key bump_line
+  lines = sorted.iter () |> .map bump_line |> .collect : Vec<String>
+  Target { hash = fnv (&lines.join "\n"), bumps = sorted }
+
+export render : &Marker -> String
+render m =
+  human = if m.human
+    "1"
+  else
+    "0"
+  "<!-- equilibrium:target=#{m.target} attempt=#{m.attempt} human=#{human} -->"
+
+-- The marker in a body, if there is one (the last one wins).
+export parse : &str -> Option<Marker>
+parse body =
+  body.match_indices "<!-- equilibrium:" |> .map (\pair -> pair.0) |> .last () |> .and_then (\at -> marker_at (&body[at .. body.len ()]))
+
+marker_at : &str -> Option<Marker>
+marker_at text =
+  end = (text.find "-->")?
+  fields = text["<!-- equilibrium:".len () .. end].split_whitespace () |> .collect : Vec<&str>
+  target = (field (&fields) "target")?
+  attempt = field (&fields) "attempt" |> .and_then (\a -> number (&a)) |> .unwrap_or 0
+  human = field (&fields) "human" |> .map (\h -> h == "1") |> .unwrap_or false
+  Some (Marker { target, attempt, human })
+
+number : &str -> Option<u32>
+number text = (text.parse () : Result<u32, std::num::ParseIntError>) |> .ok ()
+
+field : &[&str] -> &str -> Option<String>
+field fields key =
+  prefix = "#{key}="
+  fields.iter () |> .find (\f -> f.starts_with (prefix.as_str ())) |> .map (\f -> f[prefix.len () .. f.len ()].to_string ())
+
+-- The body with its marker replaced (or appended when it has none).
+export with_marker : &str -> &Marker -> String
+with_marker body m =
+  case body.find "<!-- equilibrium:" of
+    None -> "#{body.trim_end ()}\n\n#{render m}\n"
+    Some at -> replaced_at body at m
+
+replaced_at : &str -> usize -> &Marker -> String
+replaced_at body at m =
+  rest = &body[at .. body.len ()]
+  end = rest.find "-->" |> .map (\e -> at + e + 3) |> .unwrap_or (body.len ())
+  "#{&body[0 .. at]}#{render m}#{&body[end .. body.len ()]}"
+
+-- The pull request's title.
+export title_of : &Target -> String
+title_of t =
+  case t.bumps.as_slice () of
+    [one] -> "chore(deps): bump #{one.dep.name} to #{one.tag}"
+    _ -> "chore(deps): bump #{t.bumps.len ()} dependencies to their latest releases"
+
+-- The commit message of the update.
+export message_of : &Target -> String
+message_of t =
+  lines = t.bumps.iter () |> .map (\b -> "- #{b.dep.name} → #{b.tag} (#{shown (&b.dependency)}, #{b.dep.manifest})") |> .collect : Vec<String>
+  "#{title_of t}\n\n#{lines.join "\n"}\n\nequilibrium target #{t.hash}\n"
+
+-- The pull request's body: what moves, why, and the marker.
+export pull_body : &Target -> Option<u64> -> u32 -> bool -> String
+pull_body t issue attempt human =
+  rows = t.bumps.iter () |> .map row |> .collect : Vec<String>
+  closes = case issue of
+    Some n -> "\n\nCloses ##{n}."
+    None -> String::new ()
+  m = Marker { target = t.hash.clone (), attempt, human }
+  "equilibrium moves this repository to the latest releases of its dependencies.\n\n| dependency | from | to | manifest |\n|---|---|---|---|\n#{rows.join "\n"}#{closes}\n\n#{render (&m)}\n"
+
+row : &Bump -> String
+row b =
+  from = b.dep.pinned |> .as_ref |> .map (\v -> v.to_string ()) |> .unwrap_or (.to_string "?")
+  "| [#{b.dep.name}](https://github.com/#{shown (&b.dependency)}/releases/tag/#{b.tag}) | #{from} | #{b.to} | `#{b.dep.manifest}` |"
+
+-- The tracking issue's title and body.
+export issue_title : &RepoId -> String
+issue_title _r = .to_string "equilibrium: dependencies behind their latest releases"
+
+export issue_body : &Target -> String
+issue_body t =
+  rows = t.bumps.iter () |> .map row |> .collect : Vec<String>
+  "These dependencies are behind their latest releases. equilibrium opens (or keeps up to date) a pull request that moves them, and closes this issue when it merges.\n\n| dependency | from | to | manifest |\n|---|---|---|---|\n#{rows.join "\n"}\n\n#{render (&Marker { target = t.hash.clone (), attempt = 0, human = false })}\n"
+
+#[cfg(test)]
+bump : &str -> &str -> Bump
+bump name to =
+  dep = crate::model::Dep { ecosystem = crate::model::Ecosystem::Cargo, manifest = .to_string "Cargo.toml", name = name.to_string (), source = crate::model::Source::Git { repo = crate::model::repo_id "o" name, tag = .to_string "v1.0.0" }, pinned = Some (semver::Version::new 1 0 0) }
+  Bump { dep, dependency = crate::model::repo_id "o" name, to = semver::Version::parse to |> .expect "version", tag = "v#{to}" }
+
+test "FNV-1a matches its reference values"
+  assert_eq! \-> fnv "" \-> "cbf29ce484222325"
+  assert_eq! \-> fnv "a" \-> "af63dc4c8601ec8c"
+
+test "the target hash does not depend on the order of the bumps"
+  a = target_of (.to_vec ([bump "x" "1.2.0", bump "y" "2.0.0"]))
+  b = target_of (.to_vec ([bump "y" "2.0.0", bump "x" "1.2.0"]))
+  c = target_of (.to_vec ([bump "x" "1.3.0", bump "y" "2.0.0"]))
+  assert_eq! \-> a.hash \-> b.hash
+  assert_ne! \-> a.hash \-> c.hash
+  assert_eq! \-> a.bumps[0].dep.name \-> "x"
+
+test "a marker survives rendering and parsing, inside any body"
+  m = Marker { target = .to_string "00ff", attempt = 2, human = true }
+  body = "text above\n\n#{render (&m)}\n\ntext below"
+  assert_eq! \-> parse (&body) \-> Some (m.clone ())
+  assert_eq! \-> parse "no marker here" \-> None
+  assert_eq! \-> parse "<!-- equilibrium:attempt=1 -->" \-> None
+
+test "the marker is replaced in place, or appended"
+  m1 = Marker { target = .to_string "aa", attempt = 0, human = false }
+  m2 = Marker { target = .to_string "aa", attempt = 1, human = false }
+  body = "intro\n#{render (&m1)}\noutro"
+  out = with_marker (&body) (&m2)
+  replaced = "intro\n#{render (&m2)}\noutro"
+  appended = "intro\n\n#{render (&m2)}\n"
+  assert_eq! \-> out \-> replaced
+  assert_eq! \-> with_marker "intro\n" (&m2) \-> appended
+
+test "the pull request body carries the bumps, the issue and the marker"
+  t = target_of (.to_vec ([bump "x" "1.2.0"]))
+  body = pull_body (&t) (Some 7) 1 false
+  assert! \-> body.contains "| [x](https://github.com/o/x/releases/tag/v1.2.0) | 1.0.0 | 1.2.0 | `Cargo.toml` |"
+  assert! \-> body.contains "Closes #7."
+  assert_eq! \-> parse (&body) \-> Some (Marker { target = t.hash.clone (), attempt = 1, human = false })
+  assert_eq! \-> title_of (&t) \-> "chore(deps): bump x to v1.2.0"

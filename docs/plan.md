@@ -17,7 +17,7 @@ nothing is behind.
 |---|---|
 | AC1 | **Idempotent.** A pass run right after a completed pass performs zero mutations. |
 | AC2 | **Stateless.** All durable state is on GitHub (branches, markers in PR/issue bodies, labels, tags). Deleting the local cache loses nothing. |
-| AC3 | **Convergent.** On the forge simulator, any acyclic network with green CI reaches equilibrium within `depth + 1` passes after a release. |
+| AC3 | **Convergent.** On the forge simulator, any acyclic network with green CI reaches equilibrium within `3 · depth + 1` passes after a release (a hop is three passes — open, arm auto-merge, release — because each pass acts only on what it observed). |
 | AC4 | **Safe on others' repositories.** No push permission ⇒ fork + PR only; never auto-merge, LLM session or release. |
 | AC5 | **Bounded LLM use.** Max attempts, max concurrency, timeout with kill; exhaustion labels `equilibrium:needs-human` once. |
 | AC6 | **Dry run is pure.** `plan` / `--dry-run` performs zero mutations and prints exactly what `reconcile` would do. |
@@ -84,12 +84,16 @@ a diamond move once. Branch `equilibrium/update`; marker
 |---|---|---|
 | 0 ✅ | repo-bootstrap | skeleton, CI, spikes |
 | 0.5 ✅ | foundations | `error.vlt`, `model.vlt`, module stubs, this document |
-| 1 ∥ | config-model · versions · graph · proc-git · forge | `config.vlt` · `version.vlt` · `graph.vlt` · `proc.vlt`+`git.vlt` · `forge.vlt`+`sim.vlt` |
-| 2 ∥ | eco-cargo · eco-nix · eco-npm · eco-uv · registry | `eco_*.vlt`, `registry.vlt`, `tests/fixtures/<eco>/` |
-| 3 | reconcile-core → cli | `world.vlt`, `planner.vlt`, `executor.vlt`, `cli.vlt`, `app.vlt` |
-| 4 ∥ | agent · release | `agent.vlt`, `release.vlt` |
-| 5 ∥ | watch · convergence-suite | `watch.vlt`, property tests (AC1–AC7) |
-| 6 | dogfood | an `equilibrium.toml` over real repositories |
+| 0.75 ✅ | shared interfaces | `run.vlt`, `caps.vlt` (read/write split), `error.vlt` by disposition, the observed world and the plan in `model.vlt` |
+| 1 ✅ | config-model · versions · graph · proc-git · forge | `config.vlt` · `version.vlt` · `graph.vlt` · `proc.vlt`+`git.vlt`+`agent.vlt`+`out.vlt` · `forge.vlt`+`github.vlt`+`registry.vlt`; `sim.vlt` |
+| 2 ✅ | eco-cargo · eco-nix · eco-npm · eco-uv | `eco.vlt`, `eco_*.vlt` |
+| 3 ✅ | reconcile-core → cli | `marker.vlt`, `planner.vlt`, `observe.vlt`, `executor.vlt`, `policy.vlt`, `report.vlt`, `cli.vlt`, `app.vlt` |
+| 4 ✅ | agent · release | `fix.vlt` (brief, diff guard), `agent.vlt`; releases are the planner's `Publish` and `version.vlt` |
+| 5 ✅ | watch · convergence-suite | `pass.vlt` (watch, and the AC1–AC7 suite on the simulator), `tests/exit_codes.rs` |
+| 6 ◐ | dogfood | `status`/`plan` run read-only against Industrial's repositories; a live `reconcile` is the operator's call |
+
+What was built differs from the first sketch where the architecture addendum
+(`plan-architecture.md`) says so; that document describes the code as it is.
 
 `error.vlt`, `model.vlt`, `lib.rs` and `Cargo.toml` are shared: change them in
 their own pull request, never inside a leaf that runs in parallel with others.
@@ -116,8 +120,34 @@ nix build                      # package; tests run again in checkPhase
     parameters; no `as` casts; keep functions small (compile time grows
     superlinearly with one body's size); never run `voltaic fmt`;
   - errors from plain `cargo build` point into `OUT_DIR/*.rs`; the `.vlt`
-    location is in the build-script diagnostic above them.
+    location is in the build-script diagnostic above them;
+  - `|>` binds looser than `==`, `&&`, `||` and `!`: parenthesise a pipe inside a
+    boolean (`a && (xs |> .any f)`), and an `if … is P` condition cannot hold a
+    pipe at all — bind it first;
+  - an argument that is a call — `Vec::new ()`, `x.clone ()` — must be
+    parenthesised (`f (Vec::new ()) (x.clone ())`), last argument included;
+  - `x |> .field` is a method call, not a field access: bind, then `.field`;
+  - no turbofish on methods (`s.parse::<u32> ()`): ascribe instead,
+    `(s.parse () : Result<u32, _>)`;
+  - a string literal containing `{`/`}` inside `assert!`/`format!` arguments
+    gets its braces doubled: bind it to a name first; a format spec (`{:016x}`)
+    needs a `rust """` hatch;
+  - a pattern path inside a constructor pattern needs parentheses:
+    `Ok (Command::Help)`, and a `case` arm cannot match a three-segment path
+    (`crate::model::Ci::Failing`): import the type;
+  - a function returning `()` ends with a literal `()`; a struct spread is
+    `...p`, not `..p`; `guard`, `given` and `errors` are keywords;
+  - generic type aliases (`type Call<A> = …`) do not parse: write the type out;
+  - an `errors` type derives only `Debug`: a `.to_vec` of errors fails, use
+    `Vec::from ([…])`;
 - toml_edit: replace values in place; `insert` replaces the key and drops the
   comment above it.
 - External commands: the tokio runner (`proc.vlt`), not
-  `id_effect_platform::command` (it captures no output and sets no environment).
+  `id_effect_platform::command` (it captures no output, sets no environment and
+  does not kill on drop). Every child runs in its own process group, killed
+  whole on a timeout or an interrupt, with an environment allowlist and a 1 MiB
+  tail of each output stream.
+- `run_main` polls its root fiber outside tokio: the program is forked onto a
+  fiber of the runtime (`supervised` in `app.vlt`), and the live runner forks
+  each child too. Live-process tests run on `Runtime::global ()`; `run_test`
+  would take a real child's wait for a deadlock.

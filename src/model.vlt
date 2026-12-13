@@ -73,6 +73,193 @@ export data Dep
 export data Edge { export dependee RepoId, export dependency RepoId, export dep Dep }
   deriving (Debug, Clone, PartialEq, Eq)
 
+-- ------------------------------------------------------------ observed
+--
+-- What one pass sees of GitHub. Everything the planner decides on is in these
+-- values and nowhere else, so the planner is a pure function of them.
+
+-- The viewer's permission on a repository, as GitHub's `viewerPermission`.
+export data Permission
+  = Admin
+  | Maintain
+  | Write
+  | Triage
+  | Read
+  | NoAccess
+  deriving (Debug, Clone, Copy, PartialEq, Eq, Hash)
+
+-- Push permission: equilibrium may branch, merge and release there.
+export can_push : Permission -> bool
+can_push p =
+  case p of
+    Admin -> true
+    Maintain -> true
+    Write -> true
+    _ -> false
+
+-- The combined CI state of a commit: GitHub's status-check rollup.
+export data Ci
+  = Passing
+  | Failing
+  | Running
+  | Unchecked
+  deriving (Debug, Clone, Copy, PartialEq, Eq, Hash)
+
+-- A failed check: its name, its page, and its Actions job when it is one (for
+-- the log the agent's brief quotes).
+export data Check { export name String, export url String, export job Option<u64> }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+export data PullState
+  = Open
+  | Merged
+  | Closed
+  deriving (Debug, Clone, Copy, PartialEq, Eq, Hash)
+
+-- What equilibrium writes into its pull request body, and reads back: the
+-- target it moves to (a stable hash of the bumps), the LLM attempts spent on
+-- it, and whether it was handed to a human.
+export data Marker { export target String, export attempt u32, export human bool }
+  deriving (Debug, Clone, PartialEq, Eq, Default)
+
+-- A pull request whose head branch is equilibrium's. `head_owner` is the
+-- owner of the head repository (the viewer's fork for a downstream repo).
+export data Pull
+  { export number u64
+  , export node String
+  , export url String
+  , export state PullState
+  , export head_owner String
+  , export head_sha String
+  , export body String
+  , export marker Option<Marker>
+  , export ci Ci
+  , export failing Vec<Check>
+  , export auto_merge bool
+  , export labels Vec<String>
+  , export merge_commit Option<String>
+  }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- equilibrium's open tracking issue in a repository.
+export data Issue { export number u64, export url String, export body String }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- A commit of the default branch.
+export data Commit { export oid String, export headline String, export body String }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- A GitHub release whose tag is a semver version, and the commit it tags.
+export data Release { export tag String, export version Version, export commit String }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- One repository as one pass sees it.
+--   files     manifest and lock files at `head`, by path (absent: not there);
+--   releases  every non-draft, non-prerelease release with a semver tag;
+--   history   the default branch, newest first, back to the newest release's
+--             commit (exclusive) or a fixed depth;
+--   branch    the head of equilibrium's branch in this repository, if any;
+--   pulls     equilibrium's pull requests here, newest first.
+export data Snapshot
+  { export repo RepoId
+  , export permission Permission
+  , export archived bool
+  , export default_branch String
+  , export head String
+  , export files Vec<(String, String)>
+  , export releases Vec<Release>
+  , export history Vec<Commit>
+  , export branch Option<String>
+  , export pulls Vec<Pull>
+  , export issue Option<Issue>
+  }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- The text of the file at `path` in the snapshot.
+export file_of : &Snapshot -> &str -> Option<String>
+file_of s path = s.files.iter () |> .find (\f -> f.0 == path) |> .map (\f -> f.1.clone ())
+
+-- The newest release, by semver.
+export latest : &Snapshot -> Option<Release>
+latest s = s.releases.iter () |> .max_by (\a b -> a.version.cmp (&b.version)) |> .cloned ()
+
+-- equilibrium's newest pull request here.
+export newest_pull : &Snapshot -> Option<Pull>
+newest_pull s = s.pulls.first () |> .cloned ()
+
+-- Everything one pass observed. `published` is the newest version each
+-- registry package has (key: `registry/package`); `unobserved` the members
+-- that could not be read this pass, and why.
+export data World
+  { export viewer String
+  , export snapshots Vec<Snapshot>
+  , export published Vec<(String, Version)>
+  , export unobserved Vec<(RepoId, String)>
+  }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+export snapshot_of : &World -> &RepoId -> Option<Snapshot>
+snapshot_of w r = w.snapshots.iter () |> .find (\s -> &s.repo == r) |> .cloned ()
+
+-- `registry/package`, the key of `World.published`.
+export package_key : &str -> &str -> String
+package_key registry package = "#{registry}/#{package}"
+
+-- ------------------------------------------------------------ planned
+
+-- One dependency of a dependee moved to its dependency's newest release.
+export data Bump { export dep Dep, export dependency RepoId, export to Version, export tag String }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- Everything one dependee moves to in one pull request, and its stable hash.
+export data Target { export hash String, export bumps Vec<Bump> }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- A mutation. The planner returns these; only the executor performs them.
+--   Update      issue + branch + pull request towards `target`, built on
+--               `head` (the default branch `base`'s commit); `branch` is the
+--               commit equilibrium's branch was observed at (the push lease);
+--               the branch is rewritten when the pull request moves to a new
+--               target; `fork`: through the viewer's fork (downstream);
+--   ArmMerge    GitHub's auto-merge (squash) on a green pull request;
+--   Fix         an LLM session on a red pull request, attempt `attempt`;
+--   NeedsHuman  the label, once, when attempts are spent;
+--   Publish     a semver release of merged, unreleased work.
+export data Action
+  = Update { repo RepoId, base String, head String, branch Option<String>, target Target, fork bool, pull Option<Pull>, issue Option<Issue> }
+  | ArmMerge { repo RepoId, pull Pull }
+  | Fix { repo RepoId, pull Pull, target Target, attempt u32 }
+  | NeedsHuman { repo RepoId, pull Pull, why String }
+  | Publish { repo RepoId, tag String, version Version, commit String, notes String }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- What the planner saw and did nothing about, for the report.
+export data Note
+  = Waiting { repo RepoId, on Vec<RepoId> }
+  | CiRunning { repo RepoId, pull u64 }
+  | TheirTurn { repo RepoId, pull u64 }
+  | Declined { repo RepoId, pull u64 }
+  | Handed { repo RepoId, pull u64 }
+  | Cycle { path Vec<RepoId> }
+  | Unpinned { repo RepoId, dep String, why String }
+  | Unreadable { repo RepoId, why String }
+  | Archived { repo RepoId }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- One pass's plan.
+export data Plan { export actions Vec<Action>, export notes Vec<Note> }
+  deriving (Debug, Clone, PartialEq, Eq, Default)
+
+-- The repository an action is about.
+export action_repo : &Action -> RepoId
+action_repo a =
+  case a of
+    Update { repo, .. } -> repo.clone ()
+    ArmMerge { repo, .. } -> repo.clone ()
+    Fix { repo, .. } -> repo.clone ()
+    NeedsHuman { repo, .. } -> repo.clone ()
+    Publish { repo, .. } -> repo.clone ()
+
 test "owner/name is case-insensitive and tolerates .git"
   assert_eq! \-> parse_repo_id "Industrial/Assay.git" \-> Some (repo_id "industrial" "assay")
   assert_eq! \-> shown (&repo_id "Industrial" "Assay") \-> "industrial/assay"

@@ -1,0 +1,255 @@
+-- Cargo: Cargo.toml dependencies, Cargo.lock versions, `cargo update -p`.
+--
+-- Read with toml_edit's `ImDocument`, which keeps every value's span, so an
+-- edit splices the bytes of one string and leaves the rest of the file as it
+-- was (comments, ordering, quoting, whitespace).
+
+import semver::Version
+import toml_edit::{Item, TableLike}
+import crate::eco::{Site, choose, github_repo, has_file, item_site, lock_text, normalise, parse_toml, toml_locked, unique}
+import crate::model::{Dep, Ecosystem}
+import crate::model::Source::{Git, Registry}
+import crate::run::{Cmd, cmd}
+
+const KINDS : [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"]
+
+-- The dependency tables of a table: `[dependencies]` and its dev and build
+-- kin.
+kinds_in : &dyn TableLike -> Vec<&dyn TableLike>
+kinds_in t = KINDS.iter () |> .filter_map (\k -> t.get k |> .and_then (\i -> i.as_table_like ())) |> .collect
+
+-- Every dependency table of a manifest: top level, `[workspace]`, and each
+-- `[target.<cfg>]`.
+dep_tables : &Item -> Vec<&dyn TableLike>
+dep_tables root =
+  mut out = Vec::new () : Vec<&dyn TableLike>
+  if root.as_table_like () is Some top
+    out.extend (kinds_in top)
+  workspace = root.get "workspace" |> .and_then (\w -> w.as_table_like ())
+  if workspace is Some ws
+    out.extend (kinds_in ws)
+  target = root.get "target" |> .and_then (\t -> t.as_table_like ())
+  if target is Some targets
+    for kv in targets.iter ()
+      if kv.1.as_table_like () is Some t
+        out.extend (kinds_in t)
+  out
+
+site_of : Dep -> (String, usize, usize) -> Site
+site_of dep found = Site { dep, start = found.1, end = found.2 }
+
+dep_named : &str -> &str -> crate::model::Source -> Dep
+dep_named path key source = Dep { ecosystem = Ecosystem::Cargo, manifest = path.to_string (), name = key.to_string (), source, pinned = None }
+
+-- `key = "1.2"`, or the `version` of a table: a crates.io dependency.
+registry_site : &str -> &str -> &str -> &str -> &Item -> Option<Site>
+registry_site text path key package item =
+  found = (item_site text item)?
+  source = Registry { registry = .to_string "crates.io", package = normalise Ecosystem::Cargo package, requirement = found.0.clone () }
+  Some (site_of (dep_named path key source) found)
+
+-- `{ git = "https://github.com/o/r", tag = "v1.2.0" }` (or `rev`, `branch`).
+git_site : &str -> &str -> &str -> &dyn TableLike -> &str -> Option<Site>
+git_site text path key t url =
+  repo = (github_repo url)?
+  item = (t.get "tag" |> .or (t.get "rev") |> .or (t.get "branch"))?
+  found = (item_site text item)?
+  source = Git { repo, tag = found.0.clone () }
+  Some (site_of (dep_named path key source) found)
+
+-- A dependency written as a table. Path, workspace-inherited and
+-- alternative-registry dependencies are not equilibrium's.
+table_site : &str -> &str -> &str -> &dyn TableLike -> Option<Site>
+table_site text path key t =
+  local = t.contains_key "workspace" || t.contains_key "path" || t.contains_key "registry"
+  git = t.get "git" |> .and_then (\g -> g.as_str ())
+  if local
+    None
+  else if git is Some url
+    git_site text path key t url
+  else
+    version = (t.get "version")?
+    package = t.get "package" |> .and_then (\p -> p.as_str ()) |> .unwrap_or key
+    registry_site text path key package version
+
+dep_site : &str -> &str -> &str -> &Item -> Option<Site>
+dep_site text path key item =
+  if item.is_str ()
+    registry_site text path key key item
+  else
+    t = (item.as_table_like ())?
+    table_site text path key t
+
+-- Every dependency of a Cargo.toml, with the bytes an edit rewrites.
+export sites : &str -> &str -> Result<Vec<Site>, String>
+sites path text =
+  doc = (parse_toml text)?
+  mut out = Vec::new () : Vec<Site>
+  for t in dep_tables (doc.as_item ())
+    for kv in t.iter ()
+      if dep_site text path kv.0 kv.1 is Some s
+        out.push s
+  Ok out
+
+-- What Cargo.lock (beside the manifest, else at the root) locks `package` to.
+export locked : &[(String, String)] -> &str -> &str -> &str -> Option<Version>
+locked files manifest package requirement =
+  text = (lock_text files manifest "Cargo.lock")?
+  choose (toml_locked (&text) Ecosystem::Cargo package) requirement
+
+-- The package a dependency key names: its `package` when renamed.
+package_for : &Item -> &str -> String
+package_for root key =
+  mut found = key.to_string ()
+  for t in dep_tables root
+    renamed = t.get key |> .and_then (\i -> i.get "package") |> .and_then (\p -> p.as_str ())
+    if renamed is Some p
+      found := p.to_string ()
+  found
+
+-- `cargo update -p <package>…` for the changed dependencies, when a
+-- Cargo.lock is beside the manifest or at the root.
+export relock : &[(String, String)] -> &str -> Vec<String> -> Option<Cmd>
+relock files manifest names =
+  if !(has_file files manifest "Cargo.lock" true)
+    None
+  else
+    text = crate::eco::file_in files manifest |> .unwrap_or_default
+    packages = case parse_toml (&text) of
+      Ok doc -> names.iter () |> .map (\n -> package_for (doc.as_item ()) n) |> .collect
+      Err _ -> names
+    mut c = cmd "cargo" (&["update"])
+    for p in unique packages
+      c.args.push (.to_string "-p")
+      c.args.push p
+    Some c
+
+-- The crate a Cargo.toml publishes: `[package].name`, unless
+-- `publish = false`.
+export package_name : &str -> Option<String>
+package_name text =
+  doc = (parse_toml text |> .ok ())?
+  pkg = (doc.as_item ().get "package")?
+  publish = pkg.get "publish" |> .and_then (\p -> p.as_bool ())
+  unpublished = publish == Some false
+  if unpublished
+    None
+  else
+    crate::eco::str_at pkg "name"
+
+rust """
+  #[cfg(test)]
+  pub const MANIFEST: &str = r#"# the crate
+[package]
+name = "my_crate"
+version = "0.1.0"
+
+[dependencies]
+# pinned on purpose
+serde = "1.0"   # trailing
+toml_edit = { version = '^0.22.1', features = ["parse"] }
+renamed = { version = "~2.1", package = "Real_Name" }
+assay = { git = "https://github.com/Industrial/assay.git", tag = "v1.2.0" }
+edge = { git = "https://github.com/o/edge", branch = "main" }
+local = { path = "../local" }
+shared = { workspace = true }
+elsewhere = { git = "https://gitlab.com/o/x", tag = "v1.0.0" }
+private = { version = "1", registry = "corp" }
+
+[dev-dependencies]
+serde = "1.0"
+
+[dependencies.tabled]
+version = ">=0.3, <0.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[workspace.dependencies]
+anyhow = "1"
+"#;
+
+  #[cfg(test)]
+  pub const LOCK: &str = r#"version = 4
+
+[[package]]
+name = "serde"
+version = "1.0.210"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "libc"
+version = "0.2.150"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "libc"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+"""
+
+#[cfg(test)]
+files_of : Vec<(&str, &str)> -> Vec<(String, String)>
+files_of fs = fs.iter () |> .map (\f -> (f.0.to_string (), f.1.to_string ())) |> .collect
+
+#[cfg(test)]
+find : &[Dep] -> &str -> Dep
+find deps name = deps.iter () |> .find (\d -> d.name == name) |> .cloned () |> .expect name
+
+#[cfg(test)]
+pin : &[Dep] -> &str -> Option<Version>
+pin deps name =
+  d = find deps name
+  d.pinned
+
+test "every Cargo dependency form, and the ones skipped"
+  found = sites "Cargo.toml" MANIFEST |> .expect "parses"
+  names = unique (found.iter () |> .map (\s -> s.dep.name.clone ()) |> .collect)
+  assert_eq! \-> names \-> .to_vec ([.to_string "anyhow", .to_string "assay", .to_string "edge", .to_string "libc", .to_string "renamed", .to_string "serde", .to_string "tabled", .to_string "toml_edit"])
+  renamed = found.iter () |> .find (\s -> s.dep.name == "renamed") |> .expect "renamed"
+  assert_eq! \-> renamed.dep.source.clone () \-> Registry { registry = .to_string "crates.io", package = .to_string "real-name", requirement = .to_string "~2.1" }
+  assay = found.iter () |> .find (\s -> s.dep.name == "assay") |> .expect "assay"
+  assert_eq! \-> assay.dep.source.clone () \-> Git { repo = crate::model::repo_id "industrial" "assay", tag = .to_string "v1.2.0" }
+  assert_eq! \-> &MANIFEST[assay.start .. assay.end] \-> "v1.2.0"
+  assert! \-> sites "Cargo.toml" "[dependencies\nx = 1" |> .is_err
+
+test "pinned: the lock beside the manifest, else the requirement"
+  files = files_of (.to_vec ([("Cargo.toml", MANIFEST), ("Cargo.lock", LOCK)]))
+  parsed = crate::eco::deps_in (&files)
+  deps = parsed.0
+  assert_eq! \-> pin (&deps) "serde" \-> Some (Version::new 1 0 210)
+  assert_eq! \-> pin (&deps) "libc" \-> Some (Version::new 0 2 150)
+  assert_eq! \-> pin (&deps) "toml_edit" \-> Some (Version::new 0 22 1)
+  assert_eq! \-> pin (&deps) "assay" \-> Some (Version::new 1 2 0)
+  assert_eq! \-> pin (&deps) "edge" \-> None
+  assert_eq! \-> deps.iter () |> .filter (\d -> d.name == "serde") |> .count () \-> 1
+
+test "an edit changes the one value and nothing else"
+  files = files_of (.to_vec ([("Cargo.toml", MANIFEST)]))
+  parsed = crate::eco::deps_in (&files)
+  deps = parsed.0
+  to = Version::new 1 5 0
+  out = crate::eco::edit (&find (&deps) "toml_edit") MANIFEST (&to) "v1.5.0" |> .expect "edited"
+  assert_eq! \-> out \-> MANIFEST.replace "'^0.22.1'" "'^1.5.0'"
+  out2 = crate::eco::edit (&find (&deps) "assay") MANIFEST (&to) "v1.5.0" |> .expect "edited"
+  assert_eq! \-> out2 \-> MANIFEST.replace "tag = \"v1.2.0\"" "tag = \"v1.5.0\""
+  out3 = crate::eco::edit (&find (&deps) "serde") MANIFEST (&to) "v1.5.0" |> .expect "edited"
+  assert_eq! \-> out3 \-> MANIFEST.replace "serde = \"1.0\"" "serde = \"1.5.0\""
+  out4 = crate::eco::edit (&find (&deps) "tabled") MANIFEST (&to) "v1.5.0" |> .expect "edited"
+  assert_eq! \-> out4 \-> MANIFEST.replace ">=0.3, <0.5" ">=1.5.0"
+
+test "relock: cargo update -p per changed package, only with a lock"
+  files = files_of (.to_vec ([("Cargo.toml", MANIFEST), ("Cargo.lock", LOCK)]))
+  parsed = crate::eco::deps_in (&files)
+  deps = parsed.0
+  c = crate::eco::relock (&find (&deps) "serde") (&files) (.to_vec ([.to_string "serde", .to_string "renamed"])) |> .expect "a command"
+  assert_eq! \-> crate::run::shown (&c) \-> "cargo update -p Real_Name -p serde"
+  assert_eq! \-> c.cwd \-> Some (.to_string ".")
+  bare = files_of (.to_vec ([("Cargo.toml", MANIFEST)]))
+  assert_eq! \-> crate::eco::relock (&find (&deps) "serde") (&bare) (.to_vec ([.to_string "serde"])) \-> None
+
+test "the crate a manifest publishes"
+  assert_eq! \-> package_name MANIFEST \-> Some (.to_string "my_crate")
+  assert_eq! \-> package_name "[package]\nname = \"x\"\npublish = false\n" \-> None
+  assert_eq! \-> package_name "[workspace]\n" \-> None

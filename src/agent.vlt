@@ -1,0 +1,153 @@
+-- The live `Agent` capability (caps.vlt): one LLM CLI session in a work tree,
+-- from a command template (`claude -p {brief}` and the like).
+--
+-- The brief is written beside the work tree (`<dir>.brief.md`), never inside
+-- it, so it is never committed; it is removed however the session ends. The
+-- session runs in the work tree, bounded by its limit (the runner kills the
+-- whole process group when it runs out), with the runner's allowlisted
+-- environment and nothing added: no token (plan-architecture.md §13). Give
+-- it a runner built with `proc::live (proc::default_env ())`, never one whose
+-- allowlist names GH_TOKEN or GITHUB_TOKEN.
+
+import std::sync::Arc
+import std::time::Duration
+import id_effect::{Effect, HNil, fail, sync}
+import crate::caps::{Agent, AgentTool}
+import crate::error::EqError
+import crate::run::{Cmd, Ran, Runners, tail_lines}
+
+-- `command` is the template: the program, then its arguments, in which
+-- `{brief}` is the brief's text and `{brief_file}` the path of its file.
+export data Live { export runner Runners, export command Vec<String> }
+  deriving (Clone)
+
+export live : Live -> AgentTool
+live l = AgentTool (Arc::new l)
+
+-- Where the brief for the work tree `dir` goes: beside it.
+export brief_path : &str -> String
+brief_path dir = "#{dir.trim_end_matches '/'}.brief.md"
+
+-- One template argument with the placeholders filled in.
+export filled : &str -> &str -> &str -> String
+filled arg brief file = arg.replace "{brief_file}" file |> .replace "{brief}" brief
+
+-- The session's command, or Config when the template is empty.
+export session_cmd : &[String] -> &str -> &str -> &str -> Duration -> Result<Cmd, EqError>
+session_cmd template brief file dir limit =
+  program = (template.first () |> .ok_or (EqError::Config (.to_string "the agent command is empty")))?
+  args = template.iter () |> .skip 1 |> .map (\a -> filled a brief file) |> .collect : Vec<String>
+  Ok (Cmd { program = program.clone (), args, cwd = Some (dir.to_string ()), env = Vec::new (), timeout = Some limit })
+
+-- How a session that ran ended.
+export verdict : Ran -> Result<(), EqError>
+verdict r =
+  if r.code == 0
+    Ok ()
+  else
+    Err (EqError::Agent ("exited #{r.code}: #{tail_lines (&r.stderr) 20}"))
+
+-- The runner's failures, as the agent's: running out of time spends the attempt.
+export as_agent : EqError -> Duration -> EqError
+as_agent e limit =
+  case e of
+    EqError::Transient _ -> EqError::Agent ("timed out after #{crate::proc::seconds limit}")
+    other -> other
+
+written : String -> String -> Effect<(), EqError, HNil>
+written file brief =
+  sync (move \-> std::fs::write (&file) (&brief) |> .map_err (\e -> EqError::Agent ("writing #{file}: #{e}"))) |> .flat_map (\r -> crate::error::lifted r)
+
+ran_session : Live -> String -> String -> String -> Duration -> Effect<(), EqError, HNil>
+ran_session l brief file dir limit =
+  case session_cmd (&l.command) (&brief) (&file) (&dir) limit of
+    Err e -> fail e
+    Ok c -> l.runner.0.run c |> .map_err (move \e -> as_agent e limit) |> .flat_map (\r -> crate::error::lifted (verdict r))
+
+session_of : Live -> String -> String -> Duration -> Effect<(), EqError, HNil>
+session_of l brief dir limit =
+  file = brief_path (&dir)
+  (f1, f2) = (file.clone (), file.clone ())
+  body = written file (brief.clone ()) |> .flat_map (move \_ -> ran_session l brief f1 dir limit)
+  body.ensuring (sync (move \-> remove_brief (&f2)))
+
+remove_brief : &str -> ()
+remove_brief file =
+  std::fs::remove_file file |> .ok ()
+  ()
+
+instance Agent Live
+  session : &self -> String -> String -> Duration -> Effect<(), EqError, HNil>
+  session self brief dir limit = session_of (self.clone ()) brief dir limit
+
+-- ------------------------------------------------------------ tests
+
+test "the template is filled and the brief lives beside the work tree"
+  assert_eq! \-> brief_path "/c/work/" \-> "/c/work.brief.md"
+  template = .to_vec ([.to_string "claude", .to_string "-p", .to_string "{brief}", .to_string "--file={brief_file}"])
+  c = session_cmd (&template) "fix it" "/c/w.brief.md" "/c/w" (Duration::from_secs 60) |> .expect "a command"
+  assert_eq! \-> c.program \-> "claude"
+  assert_eq! \-> c.args \-> .to_vec ([.to_string "-p", .to_string "fix it", .to_string "--file=/c/w.brief.md"])
+  assert_eq! \-> c.cwd \-> Some (.to_string "/c/w")
+  assert! \-> c.env.is_empty ()
+  empty = session_cmd (&[]) "b" "f" "d" (Duration::from_secs 1)
+  assert! \-> matches! (empty, Err (EqError::Config (_)))
+
+test "a failed session is an Agent error with the end of stderr"
+  e = verdict (crate::proc::ran 2 "" "boom") |> .unwrap_err
+  assert_eq! \-> e.to_string () \-> "agent: exited 2: boom"
+
+#[cfg(test)]
+scratch : &str -> String
+scratch name =
+  root = std::env::temp_dir () |> .join ("equilibrium-agent-#{name}-#{std::process::id ()}") |> .to_string_lossy |> .to_string
+  std::fs::remove_dir_all (&root) |> .ok ()
+  std::fs::create_dir_all ("#{root}/work") |> .expect "dirs"
+  root
+
+#[cfg(test)]
+agent_of : &str -> AgentTool
+agent_of script = live (Live { runner = crate::proc::live (crate::proc::default_env ()), command = .to_vec ([.to_string "sh", .to_string "-c", script.to_string ()]) })
+
+#[cfg(test)]
+alive : &str -> bool
+alive pid =
+  case std::fs::read_to_string ("/proc/#{pid}/stat") of
+    Err _ -> false
+    Ok stat -> !(stat.contains ") Z ")
+
+test "a session edits the work tree, reads its brief, gets no token, and the brief is removed"
+  root = scratch "edit"
+  dir = "#{root}/work"
+  a = agent_of "cat {brief_file} > fixed.txt; echo \"${GH_TOKEN-none} ${GITHUB_TOKEN-none}\" > env.txt"
+  id_effect::testing::expect_exit_success (id_effect::Runtime::global () |> .block_on (a.0.session (.to_string "make CI green") (dir.clone ()) (Duration::from_secs 30)))
+  assert_eq! \-> std::fs::read_to_string ("#{dir}/fixed.txt") |> .expect "the agent wrote" \-> "make CI green"
+  assert_eq! \-> std::fs::read_to_string ("#{dir}/env.txt") |> .expect "the agent wrote" \-> "none none\n"
+  assert! \-> !(std::path::Path::new (&brief_path (&dir)) |> .exists)
+  std::fs::remove_dir_all (&root) |> .ok ()
+
+test "a session that exits non-zero fails as Agent, and the brief is removed"
+  root = scratch "fail"
+  dir = "#{root}/work"
+  a = agent_of "echo nope >&2; exit 4"
+  e = id_effect::testing::expect_exit_failure (id_effect::Runtime::global () |> .block_on (a.0.session (.to_string "b") (dir.clone ()) (Duration::from_secs 30)))
+  assert_eq! \-> e.to_string () \-> "agent: exited 4: nope"
+  assert! \-> !(std::path::Path::new (&brief_path (&dir)) |> .exists)
+  std::fs::remove_dir_all (&root) |> .ok ()
+
+test "a session past its limit is killed with its group and fails as Agent"
+  root = scratch "slow"
+  dir = "#{root}/work"
+  a = agent_of "sleep 30 & echo $! > ../grandchild.pid; sleep 30"
+  started = std::time::Instant::now ()
+  e = id_effect::testing::expect_exit_failure (id_effect::Runtime::global () |> .block_on (a.0.session (.to_string "b") (dir.clone ()) (Duration::from_millis 500)))
+  assert! \-> started.elapsed () < Duration::from_secs 10
+  assert_eq! \-> e.to_string () \-> "agent: timed out after 0.5s"
+  pid = std::fs::read_to_string ("#{root}/grandchild.pid") |> .expect "pid" |> .trim |> .to_string
+  mut tries = 0
+  while alive (&pid) && tries < 50
+    std::thread::sleep (Duration::from_millis 100)
+    tries := tries + 1
+  assert! \-> !(alive (&pid))
+  assert! \-> !(std::path::Path::new (&brief_path (&dir)) |> .exists)
+  std::fs::remove_dir_all (&root) |> .ok ()

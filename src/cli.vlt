@@ -1,0 +1,173 @@
+-- The command line, parsed purely before anything runs: a usage error is
+-- exit 2 and nothing has happened yet (run_main maps only 0/1/101/130).
+
+import std::time::Duration
+import crate::model::{RepoId, parse_repo_id}
+import crate::config::duration
+
+export data Format
+  = Text
+  | Json
+  | Dot
+  deriving (Debug, Clone, Copy, PartialEq, Eq)
+
+-- What the arguments ask for. `config` is the configuration file.
+export data Command
+  = Status { config String, format Format }
+  | Planned { config String, format Format }
+  | Reconcile { config String, dry_run bool, only Option<RepoId>, strict bool }
+  | Watch { config String, interval Option<Duration> }
+  | Example
+  | Help
+  | Version
+  deriving (Debug, Clone, PartialEq, Eq)
+
+export const USAGE : &str = """equilibrium — drive a network of repositories to dependency equilibrium
+
+usage:
+  equilibrium status    [--config FILE] [--json | --dot]
+  equilibrium plan      [--config FILE] [--json]
+  equilibrium reconcile [--config FILE] [--dry-run] [--only OWNER/REPO] [--fail-on-needs-human]
+  equilibrium watch     [--config FILE] [--interval DURATION]
+  equilibrium example-config
+  equilibrium --help | --version
+
+The configuration file defaults to $EQUILIBRIUM_CONFIG, else ./equilibrium.toml.
+
+exit codes: 0 done, 1 the pass failed, 2 usage, 101 a bug, 130 interrupted"""
+
+-- Options common to every subcommand, gathered while walking the arguments.
+data Opts
+  { config Option<String>
+  , json bool
+  , dot bool
+  , dry_run bool
+  , only Option<RepoId>
+  , strict bool
+  , interval Option<Duration>
+  }
+  deriving (Debug, Clone, Default)
+
+-- `default_config` is what --config falls back to.
+export parse : &[String] -> String -> Result<Command, String>
+parse args default_config =
+  case args.first () |> .map (\a -> a.as_str ()) of
+    None -> Ok Help
+    Some "--help" -> Ok Help
+    Some "-h" -> Ok Help
+    Some "help" -> Ok Help
+    Some "--version" -> Ok Version
+    Some "example-config" -> Ok Example
+    Some sub -> sub_command (sub.to_string ()) (&args[1 .. args.len ()]) default_config
+
+sub_command : String -> &[String] -> String -> Result<Command, String>
+sub_command sub rest default_config =
+  o = (options rest)?
+  config = o.config.clone () |> .unwrap_or default_config
+  (allowed (&sub) (&o))?
+  case sub.as_str () of
+    "status" -> Ok (Status { config, format = format_of (&o) })
+    "plan" -> Ok (Planned { config, format = format_of (&o) })
+    "reconcile" -> Ok (Reconcile { config, dry_run = o.dry_run, only = o.only, strict = o.strict })
+    "watch" -> Ok (Watch { config, interval = o.interval })
+    _ -> Err ("unknown command: #{sub}")
+
+format_of : &Opts -> Format
+format_of o =
+  if o.json
+    Json
+  else if o.dot
+    Dot
+  else
+    Text
+
+-- Each option belongs to some subcommands only.
+allowed : &str -> &Opts -> Result<(), String>
+allowed sub o =
+  bad = if o.json && sub != "status" && sub != "plan"
+    Some "--json"
+  else if o.dot && sub != "status"
+    Some "--dot"
+  else if o.json && o.dot
+    Some "--dot (with --json)"
+  else if (o.dry_run || o.only.is_some () || o.strict) && sub != "reconcile"
+    Some "--dry-run/--only/--fail-on-needs-human"
+  else if o.interval.is_some () && sub != "watch"
+    Some "--interval"
+  else
+    None
+  case bad of
+    Some flag -> Err ("#{flag} does not apply to `#{sub}`")
+    None -> Ok ()
+
+options : &[String] -> Result<Opts, String>
+options rest =
+  mut o = Opts::default ()
+  mut i = 0
+  while i < rest.len ()
+    a = rest[i].as_str ()
+    takes = takes_value a
+    value = if takes
+      Some ((rest.get (i + 1) |> .cloned () |> .ok_or ("#{a} needs a value"))?)
+    else
+      None
+    o := (applied o a value)?
+    i := i + 1
+    if takes
+      i := i + 1
+  Ok o
+
+takes_value : &str -> bool
+takes_value a = a == "--config" || a == "--only" || a == "--interval"
+
+applied : Opts -> &str -> Option<String> -> Result<Opts, String>
+applied o a value =
+  v = value |> .unwrap_or_default
+  case a of
+    "--config" -> Ok (Opts { config = Some v, ...o })
+    "--json" -> Ok (Opts { json = true, ...o })
+    "--dot" -> Ok (Opts { dot = true, ...o })
+    "--dry-run" -> Ok (Opts { dry_run = true, ...o })
+    "--fail-on-needs-human" -> Ok (Opts { strict = true, ...o })
+    "--only" -> only_of o (&v)
+    "--interval" -> interval_of o (&v)
+    _ -> Err ("unknown option: #{a}")
+
+only_of : Opts -> &str -> Result<Opts, String>
+only_of o v =
+  r = (parse_repo_id v |> .ok_or ("--only wants OWNER/REPO, not #{v}"))?
+  Ok (Opts { only = Some r, ...o })
+
+interval_of : Opts -> &str -> Result<Opts, String>
+interval_of o v =
+  d = (duration v |> .map_err (\e -> "--interval: #{e}"))?
+  Ok (Opts { interval = Some d, ...o })
+
+#[cfg(test)]
+args : &[&str] -> Vec<String>
+args xs = xs.iter () |> .map (\s -> s.to_string ()) |> .collect
+
+#[cfg(test)]
+parsed : &[&str] -> Result<Command, String>
+parsed xs = parse (&args xs) (.to_string "equilibrium.toml")
+
+test "no arguments and --help are help; --version and example-config are theirs"
+  assert_eq! \-> parsed (&[]) \-> Ok Help
+  assert_eq! \-> parsed (&["--help"]) \-> Ok Help
+  assert_eq! \-> parsed (&["--version"]) \-> Ok Version
+  assert_eq! \-> parsed (&["example-config"]) \-> Ok Example
+
+test "each subcommand with its options"
+  assert_eq! \-> parsed (&["status", "--json"]) \-> Ok (Status { config = .to_string "equilibrium.toml", format = Json })
+  assert_eq! \-> parsed (&["status", "--dot", "--config", "x.toml"]) \-> Ok (Status { config = .to_string "x.toml", format = Dot })
+  assert_eq! \-> parsed (&["plan"]) \-> Ok (Planned { config = .to_string "equilibrium.toml", format = Text })
+  assert_eq! \-> parsed (&["reconcile", "--dry-run", "--only", "Industrial/Assay", "--fail-on-needs-human"]) \-> Ok (Reconcile { config = .to_string "equilibrium.toml", dry_run = true, only = Some (crate::model::repo_id "industrial" "assay"), strict = true })
+  assert_eq! \-> parsed (&["watch", "--interval", "15m"]) \-> Ok (Watch { config = .to_string "equilibrium.toml", interval = Some (Duration::from_secs 900) })
+
+test "usage errors name what is wrong"
+  assert! \-> parsed (&["frobnicate"]) |> .unwrap_err |> .contains "frobnicate"
+  assert! \-> parsed (&["status", "--dry-run"]) |> .unwrap_err |> .contains "--dry-run"
+  assert! \-> parsed (&["plan", "--dot"]) |> .unwrap_err |> .contains "--dot"
+  assert! \-> parsed (&["reconcile", "--only", "nope"]) |> .unwrap_err |> .contains "OWNER/REPO"
+  assert! \-> parsed (&["watch", "--interval"]) |> .unwrap_err |> .contains "needs a value"
+  assert! \-> parsed (&["status", "--bogus"]) |> .unwrap_err |> .contains "--bogus"

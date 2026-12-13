@@ -46,11 +46,12 @@ checked c r =
   if r.code == 0
     Ok r
   else
-    Err (EqError::Command ("#{shown c} exited #{r.code}:\n#{tail_lines (&r.stderr) 20}"))
+    Err (EqError::Repo ("#{shown c} exited #{r.code}:\n#{tail_lines (&r.stderr) 20}"))
 
 -- Runs a command to completion. A non-zero exit is not an error here — it is
--- `Ran.code`, and `checked` turns it into one. Not starting, or running out of
--- `Cmd.timeout` (the child is then killed), is `EqError::Command`.
+-- `Ran.code`, and `checked` turns it into one. Not starting is `EqError::Command`;
+-- running out of `Cmd.timeout` (the whole process group is then killed) is
+-- `EqError::Transient`.
 export class Runner
   run : &self -> Cmd -> Effect<Ran, EqError, HNil>
 

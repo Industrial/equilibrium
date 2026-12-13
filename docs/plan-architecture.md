@@ -12,6 +12,10 @@ and its satellites in `~/.cargo/registry`, and against the Voltaic tools in
 Industrial/nixos-dotfiles `rust/tools/*`. Claims that are not yet proven are
 marked **spike** and have an entry in §16.
 
+**Built.** §19 records what the implementation decided where this plan left a
+choice open, how each spike came out, and where the code departs from the
+text above.
+
 ---
 
 ## 1. Verdict on plan.md
@@ -393,7 +397,7 @@ LLM session (`agent.vlt`, AC5):
 | Manifest discovery once per default-branch SHA | the tree listing is fetched only when the SHA changed (watch keeps a disposable map) |
 | Bare mirrors + worktrees | no full clone per pass; worktrees share objects |
 | `Cache` (core) for registry facts within a pass | a crate depended on by 20 repos is checked once |
-| ETags in `watch` (`If-None-Match`) for REST reads | a 304 does not count against the primary rate limit |
+| ~~ETags in `watch`~~ | does not apply to GraphQL (§19) |
 | Bounded `for_each_par` (§7) | throughput without tripping secondary limits |
 | `World` held behind `Arc`, planner works on borrowed data | no deep clones per dependee |
 | Small Voltaic function bodies | compile time grows superlinearly with body size (plan.md) |
@@ -520,3 +524,61 @@ commands" gains the process-group and env rules; the exit-code line; `--dry-run`
 2. Voltaic 2.0.0: recommended to stay on 0.3.0 now and migrate in one PR between
    waves 3 and 4, once the code exists to measure the cost.
 3. id_effect 3.0.0: revisit when `_cli`, `_platform` and `_resilience` publish 3.x.
+
+---
+
+## 19. As built (2026-12-13)
+
+### Decisions taken
+
+| Question | Decision | Why |
+|---|---|---|
+| Registries: `id_effect_platform` HTTP or `curl`? (§18.1) | `curl` through the `Runner` (`registry.vlt`) | Three GET endpoints do not pay for reqwest + rustls, and they inherit the runner's timeout, process-group kill and env allowlist. |
+| `id_effect_config` for `Secret` | not used | The token is read once at the edge and passed only into `gh`'s `Cmd.env`; `forge::Live` derives `Clone` but not `Debug`, so it cannot be printed. |
+| `Schema` + `schema-serde` (S2) | not used | GitHub's and the registries' JSON is decoded by pure, table-tested decoders over `serde_json::Value` (`github.vlt`, `registry.vlt`); nothing past them sees a `Value`. |
+| `proptest`, `run_state_machine`, `explore_interleavings` | not used | AC3 is checked as a property with a seeded generator over random DAGs (`pass.vlt`); the other ACs as scenarios on the simulator. A model-based test and interleaving exploration are follow-ups. |
+| Errors: boundary enums (§6) | one `EqError` by disposition, plus `Disposition` | Every caller decides by disposition only; per-boundary enums added types without adding decisions. |
+| Voltaic 2.0.0 (§18.2) | still 0.3.0 | Unchanged; equilibrium itself reports this as drift (dogfood). |
+| AC3 bound | `3 · depth + 1` passes | A hop is three passes (open, arm, release); plan.md updated. |
+
+### Spikes
+
+| # | Outcome |
+|---|---|
+| S1 | Confirmed: without a fork, a child spawned under `run_main` finds no reactor. `app.vlt`'s `supervised` forks the program, and the live runner forks every child onto its own fiber as well. |
+| S2 | Not needed (see above). |
+| S3 | One GraphQL query per repository costs **1 point** (recorded as `tests/fixtures/github/snapshot-equilibrium.txt`). |
+| S4 | Passed: a grandchild dies with its group on a timeout and on an interrupt (`proc.vlt` tests, and the binary's SIGTERM test). |
+| S5 | `github::classify` maps `--include` output to dispositions, every row tested. |
+
+### Departures from the text above
+
+- **ETags (§12)** do not apply: observation is GraphQL (POST), which GitHub
+  does not answer with ETags. A snapshot costs one point; a quiet `watch` tick
+  over n repositories costs n points.
+- **Circuit breaker (§8)**: one, for GitHub, opened only by calls that stayed
+  *transient* through their retries (a 404 says nothing about GitHub's
+  health), shared by observation and mutations (`policy.vlt`). Registry
+  failures do not abort anything: an unknown published version only makes the
+  dependee wait.
+- **SIGTERM (§5.6)**: the signal raises SIGINT, so it takes run_main's
+  interrupt path (exit 130, finalizers run) instead of a race of its own.
+- **Releases**: equilibrium releases a repository only when it has released
+  before (it never invents a first version) and only work it merged itself
+  (a merged equilibrium pull request since the newest release). It creates
+  the tag and the GitHub release; publishing to a registry is not done.
+- **Dependencies in subdirectories** are read when listed in the repository's
+  `manifests` (Cargo workspaces, monorepos); discovery is not automatic.
+- **Downstream repositories** get a pull request from the viewer's fork and no
+  tracking issue (an issue in someone else's repository is noise).
+- `Metrics (§11)`: spans are in (`pass`, `observe`, one per dependee with its
+  repository and action); counters are not.
+
+### Test inventory
+
+- 157 inline tests: every pure module table-tested; the forge, git, runner and
+  agent live code over scripted or real local processes; the acceptance suite
+  (AC1–AC7, a diamond, faults and rate limits, declined pull requests, AC3 on
+  30 random networks) on the simulator in virtual time.
+- 5 binary tests (`tests/exit_codes.rs`): exits 0, 1 (configuration, auth),
+  2 (usage) and 130 (SIGTERM during a pass, the child group gone).

@@ -210,6 +210,8 @@ version = "0.1.0"
 dependencies = [
  "id_effect",
  "id_effect_cli",
+ "id_effect_resilience",
+ "libc",
  "semver",
  "serde_json",
  "tokio",
@@ -486,6 +488,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "id_effect_resilience"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c53dbd53f40fdb95d3ed0e9ca7d0f5ecc1f6465a678224c742acfaad0b707407"
+dependencies = [
+ "id_effect",
 ]
 
 [[package]]
