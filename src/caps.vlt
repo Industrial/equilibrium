@@ -27,11 +27,20 @@ import crate::run::Runners
 --   snapshot  one repository as one pass sees it (model.vlt), with the files
 --             at `paths` (plus the root manifests and lock files, which every
 --             snapshot reads);
---   log_tail  the last lines of an Actions job's log, for the agent's brief.
+--   log_tail  the last lines of an Actions job's log, for the agent's brief;
+--   contents  at the default branch's head: the subdirectories of each of
+--             `dirs` and the texts of `files` (absent ones left out), in one
+--             query (workspace discovery, #6).
 export class ForgeRead
   viewer : &self -> Effect<String, EqError, HNil>
   snapshot : &self -> RepoId -> Vec<String> -> Effect<Snapshot, EqError, HNil>
   log_tail : &self -> RepoId -> u64 -> Effect<String, EqError, HNil>
+  contents : &self -> RepoId -> Vec<String> -> Vec<String> -> Effect<Contents, EqError, HNil>
+
+-- What `contents` found: each listed directory's subdirectories, and the
+-- files that exist.
+export data Contents { export dirs Vec<(String, Vec<String>)>, export files Vec<(String, String)> }
+  deriving (Debug, Clone, PartialEq, Eq, Default)
 
 export newtype ForgeReader = ForgeReader (export Arc<dyn ForgeRead + Send + Sync>)
 

@@ -22,15 +22,17 @@
 --   closed unmerged, same target                Declined (until the next release)
 --   merged equilibrium work, unreleased, owned  Publish
 
-import crate::model::{Action, Bump, Ci, Dep, Edge, Note, Plan, Pull, PullState, RepoId, Snapshot, Source, Target, World, can_push, latest, newest_pull, package_key, snapshot_of}
+import crate::model::{Action, Bump, Ci, Dep, Edge, Note, Plan, Pull, PullState, Release, RepoId, Snapshot, Source, Target, World, can_push, latest, newest_pull, package_key, snapshot_of}
+import crate::publish::{Publication, already_there, publications_of}
 import crate::graph::{Graph, blocked, build, cycles, dependencies_of, in_cycle, waves}
 import crate::marker::{parse, target_of}
 import crate::version::{Level, next_version, notes_of, release_level, tag_of}
 import crate::eco::{Package, deps_of, normalise, packages_of}
 
--- A configured repository: whether equilibrium may release it, and extra
+-- A configured repository: whether equilibrium may release it, whether it
+-- publishes its packages after a release, and extra
 -- manifest paths beyond the root ones.
-export data Member { export repo RepoId, export release bool, export manifests Vec<String> }
+export data Member { export repo RepoId, export release bool, export manifests Vec<String>, export publish bool }
   deriving (Debug, Clone, PartialEq, Eq)
 
 export data Settings { export max_attempts u32 }
@@ -104,7 +106,9 @@ edges_of members snapshots =
   (edges, notes)
 
 -- The registry packages whose newest published version the observer must
--- read: every registry dependency that resolves to a member.
+-- read: every registry dependency that resolves to a member, and every
+-- package a publishing member publishes (to see whether its release is
+-- published yet).
 export wanted : &[Member] -> &[Snapshot] -> Vec<(String, String)>
 wanted members snapshots =
   found = edges_of members snapshots
@@ -114,7 +118,20 @@ wanted members snapshots =
       key = (registry.clone (), package.clone ())
       if !out.contains (&key)
         out.push key
+  for p in publishing members snapshots
+    key = (p.package.registry.clone (), p.package.name.clone ())
+    if !out.contains (&key)
+      out.push key
   out.sort ()
+  out
+
+-- What the publishing members publish.
+publishing : &[Member] -> &[Snapshot] -> Vec<Publication>
+publishing members snapshots =
+  mut out = Vec::new ()
+  for s in snapshots
+    if member_of members (&s.repo) is Some m
+      out.extend (publications_of m.publish s)
   out
 
 -- ------------------------------------------------------------ behind
@@ -217,13 +234,46 @@ update s t p =
     None
   Action::Update { repo = s.repo.clone (), base = s.default_branch.clone (), head = s.head.clone (), branch = s.branch.clone (), target = t, fork = !owned, pull = p, issue }
 
--- The release of merged, unreleased work: the next version by its commits.
-export publish_of : &Snapshot -> Action
-publish_of s =
+-- The release of merged, unreleased work: the next version by its commits,
+-- and what it publishes when the member publishes (the release is at the
+-- head, so the head's manifests are the release's).
+export publish_of : &Member -> &Snapshot -> Action
+publish_of m s =
   prev = latest s |> .map (\r -> r.version)
   level = release_level (&s.history) |> .unwrap_or Level::Patch
   v = next_version (prev.as_ref ()) level
-  Action::Publish { repo = s.repo.clone (), tag = tag_of (&v), version = v, commit = s.head.clone (), notes = notes_of (&s.history) }
+  Action::Publish { repo = s.repo.clone (), tag = tag_of (&v), version = v, commit = s.head.clone (), notes = notes_of (&s.history), packages = publications_of m.publish s }
+
+-- A publishing member whose newest release is its head and names a version
+-- a registry does not have yet (a publish that failed or was interrupted
+-- after its release): those packages, published again under the same
+-- release (the release itself is an ensure, already there).
+export unpublished : &Member -> &World -> &Snapshot -> Vec<Publication>
+unpublished m w s =
+  case latest s of
+    None -> Vec::new ()
+    Some r -> unpublished_at m w s (&r)
+
+unpublished_at : &Member -> &World -> &Snapshot -> &Release -> Vec<Publication>
+unpublished_at m w s r =
+  if !m.release || s.archived || r.commit != s.head
+    Vec::new ()
+  else
+    publications_of m.publish s |> .into_iter |> .filter (\p -> registry_behind w p) |> .collect
+
+registry_behind : &World -> &Publication -> bool
+registry_behind w p =
+  if p.version.is_none ()
+    false
+  else
+    key = package_key (&p.package.registry) (&p.package.name)
+    newest = w.published.iter () |> .filter (\x -> x.0 == key) |> .map (\x -> x.1.clone ()) |> .max ()
+    !(already_there p newest)
+
+republish_of : &Snapshot -> Vec<Publication> -> Option<Action>
+republish_of s packages =
+  r = (latest s)?
+  Some (Action::Publish { repo = s.repo.clone (), tag = r.tag, version = r.version, commit = r.commit, notes = String::new (), packages })
 
 none : (Vec<Action>, Vec<Note>)
 none = (Vec::new (), Vec::new ())
@@ -318,14 +368,22 @@ decide_member a w st m s =
   edges = behind_edges a (&m.repo)
   waiting = waiting_on a (&m.repo)
   if release_pending m s
-    act (publish_of s)
+    act (publish_of m s)
   else if edges.is_empty ()
-    none ()
+    republished s (unpublished m w s)
   else if !waiting.is_empty ()
     note (Note::Waiting { repo = m.repo.clone (), on = waiting })
   else
     bumps = edges.iter () |> .filter_map (\e -> bump_of w e) |> .collect : Vec<Bump>
     on_bumps a st s edges bumps
+
+republished : &Snapshot -> Vec<Publication> -> (Vec<Action>, Vec<Note>)
+republished s stale =
+  if stale.is_empty ()
+    return none ()
+  case republish_of s stale of
+    Some a -> act a
+    None -> none ()
 
 on_bumps : &Analysis -> &Settings -> &Snapshot -> Vec<Edge> -> Vec<Bump> -> (Vec<Action>, Vec<Note>)
 on_bumps _a st s edges bumps =

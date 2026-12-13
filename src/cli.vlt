@@ -15,8 +15,8 @@ export data Format
 export data Command
   = Status { config String, format Format }
   | Planned { config String, format Format }
-  | Reconcile { config String, dry_run bool, only Option<RepoId>, strict bool }
-  | Watch { config String, interval Option<Duration> }
+  | Reconcile { config String, dry_run bool, only Option<RepoId>, strict bool, json bool }
+  | Watch { config String, interval Option<Duration>, json bool }
   | Example
   | Help
   | Version
@@ -27,8 +27,8 @@ export const USAGE : &str = """equilibrium — drive a network of repositories t
 usage:
   equilibrium status    [--config FILE] [--json | --dot]
   equilibrium plan      [--config FILE] [--json]
-  equilibrium reconcile [--config FILE] [--dry-run] [--only OWNER/REPO] [--fail-on-needs-human]
-  equilibrium watch     [--config FILE] [--interval DURATION]
+  equilibrium reconcile [--config FILE] [--dry-run] [--only OWNER/REPO] [--fail-on-needs-human] [--json]
+  equilibrium watch     [--config FILE] [--interval DURATION] [--json]
   equilibrium example-config
   equilibrium --help | --version
 
@@ -68,8 +68,8 @@ sub_command sub rest default_config =
   case sub.as_str () of
     "status" -> Ok (Status { config, format = format_of (&o) })
     "plan" -> Ok (Planned { config, format = format_of (&o) })
-    "reconcile" -> Ok (Reconcile { config, dry_run = o.dry_run, only = o.only, strict = o.strict })
-    "watch" -> Ok (Watch { config, interval = o.interval })
+    "reconcile" -> Ok (Reconcile { config, dry_run = o.dry_run, only = o.only, strict = o.strict, json = o.json })
+    "watch" -> Ok (Watch { config, interval = o.interval, json = o.json })
     _ -> Err ("unknown command: #{sub}")
 
 format_of : &Opts -> Format
@@ -84,7 +84,7 @@ format_of o =
 -- Each option belongs to some subcommands only.
 allowed : &str -> &Opts -> Result<(), String>
 allowed sub o =
-  bad = if o.json && sub != "status" && sub != "plan"
+  bad = if o.json && sub != "status" && sub != "plan" && sub != "reconcile" && sub != "watch"
     Some "--json"
   else if o.dot && sub != "status"
     Some "--dot"
@@ -161,8 +161,13 @@ test "each subcommand with its options"
   assert_eq! \-> parsed (&["status", "--json"]) \-> Ok (Status { config = .to_string "equilibrium.toml", format = Json })
   assert_eq! \-> parsed (&["status", "--dot", "--config", "x.toml"]) \-> Ok (Status { config = .to_string "x.toml", format = Dot })
   assert_eq! \-> parsed (&["plan"]) \-> Ok (Planned { config = .to_string "equilibrium.toml", format = Text })
-  assert_eq! \-> parsed (&["reconcile", "--dry-run", "--only", "Industrial/Assay", "--fail-on-needs-human"]) \-> Ok (Reconcile { config = .to_string "equilibrium.toml", dry_run = true, only = Some (crate::model::repo_id "industrial" "assay"), strict = true })
-  assert_eq! \-> parsed (&["watch", "--interval", "15m"]) \-> Ok (Watch { config = .to_string "equilibrium.toml", interval = Some (Duration::from_secs 900) })
+  assert_eq! \-> parsed (&["reconcile", "--dry-run", "--only", "Industrial/Assay", "--fail-on-needs-human"]) \-> Ok (Reconcile { config = .to_string "equilibrium.toml", dry_run = true, only = Some (crate::model::repo_id "industrial" "assay"), strict = true, json = false })
+  assert_eq! \-> parsed (&["watch", "--interval", "15m"]) \-> Ok (Watch { config = .to_string "equilibrium.toml", interval = Some (Duration::from_secs 900), json = false })
+
+test "a pass reports as JSON with --json"
+  assert_eq! \-> parsed (&["reconcile", "--json"]) \-> Ok (Reconcile { config = .to_string "equilibrium.toml", dry_run = false, only = None, strict = false, json = true })
+  assert_eq! \-> parsed (&["watch", "--json"]) \-> Ok (Watch { config = .to_string "equilibrium.toml", interval = None, json = true })
+  assert! \-> parsed (&["reconcile", "--json", "--dot"]) |> .unwrap_err |> .contains "--dot"
 
 test "usage errors name what is wrong"
   assert! \-> parsed (&["frobnicate"]) |> .unwrap_err |> .contains "frobnicate"

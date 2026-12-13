@@ -245,24 +245,59 @@ str_at item key = item.get key |> .and_then (\v -> v.as_str ()) |> .map (\s -> s
 
 -- Every `[[package]]` named `package` in a Cargo.lock or uv.lock, as its
 -- version and whether its source is a registry.
+--
+-- A lock file is parsed once per process and kept as its rows (name, version,
+-- from a registry): a workspace has one big Cargo.lock that every member's
+-- every dependency is looked up in, and parsing it per lookup made a large
+-- workspace take minutes (#6).
 export toml_locked : &str -> Ecosystem -> &str -> Vec<(Version, bool)>
 toml_locked text eco package =
+  rows = lock_rows text
+  rows.iter () |> .filter (\r -> normalise eco (&r.0) == package) |> .filter_map (\r -> loose (&r.1) |> .map (\v -> (v, r.2))) |> .collect
+
+-- Every `[[package]]` of a lock text: name, version, from a registry.
+lock_rows_of : &str -> Vec<(String, String, bool)>
+lock_rows_of text =
   case parse_toml text of
     Err _ -> Vec::new ()
-    Ok doc -> lock_entries (doc.as_item ()) eco package
+    Ok doc -> rows_in (doc.as_item ())
 
-lock_entries : &Item -> Ecosystem -> &str -> Vec<(Version, bool)>
-lock_entries root eco package =
-  mut out = Vec::new () : Vec<(Version, bool)>
+rows_in : &Item -> Vec<(String, String, bool)>
+rows_in root =
+  mut out = Vec::new () : Vec<(String, String, bool)>
   tables = root.get "package" |> .and_then (\p -> p.as_array_of_tables ())
   if tables is Some pkgs
     for t in pkgs.iter ()
       name = t.get "name" |> .and_then (\n -> n.as_str ()) |> .unwrap_or ""
-      version = t.get "version" |> .and_then (\v -> v.as_str ()) |> .and_then (\v -> loose v)
-      if normalise eco name == package
-        if version is Some v
-          out.push ((v, from_registry (t.get "source")))
+      version = t.get "version" |> .and_then (\v -> v.as_str ()) |> .unwrap_or ""
+      out.push ((name.to_string (), version.to_string (), from_registry (t.get "source")))
   out
+
+rust """
+  /// `lock_rows_of`, memoised by the text's hash (at most 64 lock texts are
+  /// kept; the cache is dropped whole when it fills).
+  fn lock_rows(text: &str) -> std::sync::Arc<Vec<(String, String, bool)>> {
+      use std::collections::HashMap;
+      use std::hash::{Hash, Hasher};
+      use std::sync::{Arc, Mutex, OnceLock};
+      type Rows = Arc<Vec<(String, String, bool)>>;
+      static CACHE: OnceLock<Mutex<HashMap<(u64, usize), Rows>>> = OnceLock::new();
+      let mut h = std::collections::hash_map::DefaultHasher::new();
+      text.hash(&mut h);
+      let key = (h.finish(), text.len());
+      let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+      if let Some(rows) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+          return rows.clone();
+      }
+      let rows = Arc::new(lock_rows_of(text));
+      let mut held = cache.lock().unwrap_or_else(|p| p.into_inner());
+      if held.len() >= 64 {
+          held.clear();
+      }
+      held.insert(key, rows.clone());
+      rows
+  }
+"""
 
 from_registry : Option<&Item> -> bool
 from_registry source =

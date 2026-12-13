@@ -320,17 +320,22 @@ node_of r n = "PR_#{r.owner}_#{r.name}_#{n}"
 issue_of : &SimRepo -> Option<Issue>
 issue_of r = r.issues.iter () |> .rev () |> .find (\i -> i.open && (i.labels.iter () |> .any (\l -> l == "equilibrium"))) |> .map (\i -> Issue { number = i.number, url = "https://github.com/#{shown (&r.repo)}/issues/#{i.number}", body = i.body.clone () })
 
-snapshot_in : &State -> &SimRepo -> Snapshot
-snapshot_in st r =
+snapshot_in : &State -> &SimRepo -> &[String] -> Snapshot
+snapshot_in st r paths =
   head = head_of r
   mut pulls = r.pulls.iter () |> .filter (\p -> p.head_branch == BRANCH) |> .map (\p -> pull_of st r p) |> .collect : Vec<Pull>
   pulls.reverse ()
-  Snapshot { repo = r.repo.clone (), permission = r.permission, archived = r.archived, default_branch = r.default_branch.clone (), head = head.oid.clone (), files = head.files.clone (), releases = r.releases.clone (), history = history_of r, branch = branch_of r BRANCH |> .map (\c -> c.oid), pulls, issue = issue_of r }
+  Snapshot { repo = r.repo.clone (), permission = r.permission, archived = r.archived, default_branch = r.default_branch.clone (), head = head.oid.clone (), files = read_files (&head.files) paths, releases = r.releases.clone (), history = history_of r, branch = branch_of r BRANCH |> .map (\c -> c.oid), pulls, issue = issue_of r }
 
-snapshot_now : &mut State -> RepoId -> Result<Snapshot, EqError>
-snapshot_now st r =
+-- What a snapshot reads, as the live forge does: the root manifests and lock
+-- files, and `paths`.
+read_files : &[(String, String)] -> &[String] -> Vec<(String, String)>
+read_files all paths = all.iter () |> .filter (\f -> crate::eco::ROOT_FILES.contains (&f.0.as_str ()) || paths.contains (&f.0)) |> .cloned () |> .collect
+
+snapshot_now : &mut State -> RepoId -> Vec<String> -> Result<Snapshot, EqError>
+snapshot_now st r paths =
   i = (found st (&r))?
-  Ok (snapshot_in st (&st.repos[i]))
+  Ok (snapshot_in st (&st.repos[i]) (&paths))
 
 instance ForgeRead Sim
   viewer : &self -> Effect<String, EqError, HNil>
@@ -339,12 +344,43 @@ instance ForgeRead Sim
     suspend (move \-> lifted (on (&sim) "viewer" (\st -> Ok (st.viewer.clone ()))))
 
   snapshot : &self -> RepoId -> Vec<String> -> Effect<Snapshot, EqError, HNil>
-  snapshot self r _paths =
+  snapshot self r paths =
     sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "snapshot" (move \st -> snapshot_now st r)))
+    suspend (move \-> lifted (on (&sim) "snapshot" (move \st -> snapshot_now st r paths)))
 
   log_tail : &self -> RepoId -> u64 -> Effect<String, EqError, HNil>
   log_tail self _r _job = succeed (.to_string "error[E0425]: cannot find value `x` in this scope\ntest result: FAILED")
+
+  contents : &self -> RepoId -> Vec<String> -> Vec<String> -> Effect<crate::caps::Contents, EqError, HNil>
+  contents self r dirs files =
+    sim = self.clone ()
+    suspend (move \-> lifted (on (&sim) "contents" (move \st -> contents_in st r dirs files)))
+
+-- The subdirectories of `dirs` and the texts of `files`, at the head.
+contents_in : &mut State -> RepoId -> Vec<String> -> Vec<String> -> Result<crate::caps::Contents, EqError>
+contents_in st r dirs files =
+  i = (found st (&r))?
+  head = head_of (&st.repos[i])
+  listed = dirs.iter () |> .map (\d -> (d.clone (), subdirs_in (&head.files) d)) |> .collect
+  texts = head.files.iter () |> .filter (\f -> files.contains (&f.0)) |> .cloned () |> .collect
+  Ok (crate::caps::Contents { dirs = listed, files = texts })
+
+subdirs_in : &[(String, String)] -> &str -> Vec<String>
+subdirs_in files dir =
+  prefix = if dir.is_empty ()
+    String::new ()
+  else
+    "#{dir}/"
+  mut out : Vec<String> = Vec::new ()
+  for f in files
+    if f.0.starts_with (prefix.as_str ())
+      rest = &f.0[prefix.len () .. f.0.len ()]
+      if rest.split_once '/' is Some parts
+        name = parts.0.to_string ()
+        if !(out.contains (&name))
+          out.push name
+  out.sort ()
+  out
 
 -- ------------------------------------------------------------ writing
 
@@ -855,3 +891,41 @@ test "red CI lasts as many runs as asked, then goes green"
   assert_eq! \-> green.pulls[0].ci \-> Ci::Passing
   id_effect::testing::run_test (sim.discard dir)
   ()
+
+-- ------------------------------------------------------------ for the model-based test (model_tests.vlt)
+
+-- Someone other than equilibrium commits on the repository's equilibrium
+-- branch (a file `HUMAN` grows a line): whether there was a branch to push
+-- to. Not a mutation of equilibrium's, so not in the log.
+export human_push : &Sim -> &str -> bool
+human_push sim name =
+  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
+  at = repo_index (&g) (&id_of name)
+  case at of
+    None -> false
+    Some i -> pushed_by_human (&mut g) i
+
+pushed_by_human : &mut State -> usize -> bool
+pushed_by_human st i =
+  case branch_of (&st.repos[i]) BRANCH of
+    None -> false
+    Some head ->
+      oid = fresh_oid st
+      before = head.files.iter () |> .find (\f -> f.0 == "HUMAN") |> .map (\f -> f.1.clone ()) |> .unwrap_or_default
+      grown = (.to_string "HUMAN", "#{before}pushed\n")
+      files = overlaid (&head.files) (std::slice::from_ref (&grown))
+      st.repos[i].branches.retain (\b -> b.0 != BRANCH)
+      st.repos[i].branches.push ((BRANCH.to_string (), SimCommit { oid, headline = .to_string "chore: a human's commit", body = String::new (), files }))
+      true
+
+-- Every planned fault and rate limit dropped.
+export clear_faults : &Sim -> ()
+clear_faults sim =
+  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
+  g.faults.clear ()
+  g.limits.clear ()
+  ()
+
+-- An independent copy of the world (what-if checks leave the original alone).
+export copied : &Sim -> Sim
+copied sim = Sim { state = Arc::new (Mutex::new (state_of sim)) }

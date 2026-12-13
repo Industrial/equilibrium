@@ -20,8 +20,8 @@ import crate::config::{Config, EXAMPLE}
 import crate::error::EqError
 import crate::executor::Outcome
 import crate::model::{Action, Note, Plan}
-import crate::pass::{Setup, bugs_in, only_for, planned, reconcile, setup_of, status, watch}
-import crate::report::{dot_of, outcomes_text, plan_json, plan_text, rows, status_json, status_text}
+import crate::pass::{Passed, Setup, bugs_in, only_for, planned, reconcile, setup_of, status, watch}
+import crate::report::{compact, dot_of, outcomes_text, pass_json, plan_json, plan_text, rows, status_json, status_text, summary_text}
 
 export const VERSION : &str = env! "CARGO_PKG_VERSION"
 
@@ -97,8 +97,13 @@ writes_of c =
   agent = crate::agent::live (crate::agent::Live { runner = runner.clone (), command = c.agent.command.clone () })
   WriteCaps { forge = crate::forge::writer (forge_of c), git, runner, agent, bounds = bounds c.agent.concurrency c.git_jobs }
 
+-- The registry tokens publishing needs, read here and nowhere else; they
+-- reach only the publish command that uses each (publish.vlt).
 setup : &Config -> Setup
-setup c = setup_of c ("#{cache_root c}/work")
+setup c =
+  mut s = setup_of c ("#{cache_root c}/work")
+  s.exec.tokens := crate::publish::tokens_from (\v -> std::env::var v |> .ok ())
+  s
 
 -- ------------------------------------------------------------ commands
 
@@ -135,15 +140,26 @@ plan_rendered p format =
 
 -- A pass's ending: its plan and outcomes said; a defect in any dependee is
 -- the pass's defect (exit 101) once every other dependee has run; with
--- `strict`, a pull request handed to a human fails the pass (exit 1).
-ended : ReadCaps -> bool -> Plan -> Vec<Outcome> -> Effect<(), Failure, HNil>
-ended caps strict p outcomes =
-  text = "#{plan_text (&p)}\n#{outcomes_text (&outcomes)}"
+-- `strict`, a pull request handed to a human fails the pass (exit 1). The
+-- pass's counters close the text; `--json` prints it all as one object.
+ended : ReadCaps -> bool -> bool -> Passed -> Effect<(), Failure, HNil>
+ended caps strict json done =
+  text = passed_text (&done) json
+  p = done.plan
+  outcomes = done.outcomes
   bugs = bugs_in (&outcomes)
   handing = p.actions.iter () |> .any is_handing
   handed_note = p.notes.iter () |> .any is_handed
   handed = strict && (handing || handed_note)
   say caps text |> .flat_map (move \_u -> verdict bugs handed)
+
+-- A pass as text (plan, outcomes, the counters' line) or as JSON.
+export passed_text : &Passed -> bool -> String
+passed_text done json =
+  if json
+    pass_json (&done.plan) (&done.outcomes) (&done.metrics)
+  else
+    "#{plan_text (&done.plan)}#{outcomes_text (&done.outcomes)}#{summary_text (&done.metrics)}"
 
 verdict : Vec<Outcome> -> bool -> Effect<(), Failure, HNil>
 verdict bugs handed =
@@ -166,36 +182,53 @@ is_handed n =
     Note::Handed { .. } -> true
     _ -> false
 
-reconcile_of : Config -> bool -> Option<crate::model::RepoId> -> bool -> Effect<(), Failure, HNil>
-reconcile_of c dry_run only strict =
+reconcile_of : Config -> bool -> Option<crate::model::RepoId> -> bool -> bool -> Effect<(), Failure, HNil>
+reconcile_of c dry_run only strict json =
   if dry_run
-    plan_of c Format::Text only
+    plan_of c (json_or_text json) only
   else
     reads = reads_of (&c)
     shown = reads.clone ()
-    reconcile reads (writes_of (&c)) (setup (&c)) only |> .map_err failure |> .flat_map (move \po -> ended shown strict po.0 po.1)
+    reconcile reads (writes_of (&c)) (setup (&c)) only |> .map_err failure |> .flat_map (move \done -> ended shown strict json done)
 
-watch_of : Config -> Option<Duration> -> Effect<(), Failure, HNil>
-watch_of c interval =
+json_or_text : bool -> Format
+json_or_text json =
+  if json
+    Format::Json
+  else
+    Format::Text
+
+watch_of : Config -> Option<Duration> -> bool -> Effect<(), Failure, HNil>
+watch_of c interval json =
   every = interval |> .unwrap_or c.interval
   reads = reads_of (&c)
   out = reads.out.clone ()
-  report = move \r -> watched (out.clone ()) r
+  report = move \r -> watched (out.clone ()) json r
   watch reads (writes_of (&c)) (setup (&c)) every report |> .map (\_n -> ()) |> .widen
 
-watched : crate::caps::OutTool -> Result<(Plan, Vec<Outcome>), EqError> -> Effect<(), id_effect::Never, HNil>
-watched out r =
+-- One watch tick, said: its text and counters, or with `--json` one line
+-- of JSON per tick.
+watched : crate::caps::OutTool -> bool -> Result<Passed, EqError> -> Effect<(), id_effect::Never, HNil>
+watched out json r =
   case r of
-    Ok done -> out.0.say ("#{plan_text (&done.0)}#{outcomes_text (&done.1)}" |> .trim_end |> .to_string)
+    Ok done -> out.0.say (tick_text (&done) json)
     Err e -> out.0.warn ("pass failed: #{e}")
+
+tick_text : &Passed -> bool -> String
+tick_text done json =
+  text = passed_text done json
+  if json
+    compact (&text)
+  else
+    text.trim_end ().to_string ()
 
 program : Command -> Config -> Effect<(), Failure, HNil>
 program cmd c =
   case cmd of
     Command::Status { format, .. } -> status_of c format
     Command::Planned { format, .. } -> plan_of c format None
-    Command::Reconcile { dry_run, only, strict, .. } -> reconcile_of c dry_run only strict
-    Command::Watch { interval, .. } -> watch_of c interval
+    Command::Reconcile { dry_run, only, strict, json, .. } -> reconcile_of c dry_run only strict json
+    Command::Watch { interval, json, .. } -> watch_of c interval json
     _ -> succeed (())
 
 -- ------------------------------------------------------------ main

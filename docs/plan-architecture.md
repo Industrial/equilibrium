@@ -536,7 +536,7 @@ commands" gains the process-group and env rules; the exit-code line; `--dry-run`
 | Registries: `id_effect_platform` HTTP or `curl`? (§18.1) | `curl` through the `Runner` (`registry.vlt`) | Three GET endpoints do not pay for reqwest + rustls, and they inherit the runner's timeout, process-group kill and env allowlist. |
 | `id_effect_config` for `Secret` | not used | The token is read once at the edge and passed only into `gh`'s `Cmd.env`; `forge::Live` derives `Clone` but not `Debug`, so it cannot be printed. |
 | `Schema` + `schema-serde` (S2) | not used | GitHub's and the registries' JSON is decoded by pure, table-tested decoders over `serde_json::Value` (`github.vlt`, `registry.vlt`); nothing past them sees a `Value`. |
-| `proptest`, `run_state_machine`, `explore_interleavings` | not used | AC3 is checked as a property with a seeded generator over random DAGs (`pass.vlt`); the other ACs as scenarios on the simulator. A model-based test and interleaving exploration are follow-ups. |
+| `proptest`, `StateMachine`, `assert_interleavings` | used (dev) | `model_tests.vlt`: a model-based test (release, red CI, tick, pass, human push, closed PR, crash mid-pass; 200 sequences, shrinking) with AC1/AC4 checked after every command and convergence after any disturbance; interleavings of concurrent dependee jobs over 64 seeds with the bounds asserted. AC3 is also a seeded property over random DAGs (`pass.vlt`). |
 | Errors: boundary enums (§6) | one `EqError` by disposition, plus `Disposition` | Every caller decides by disposition only; per-boundary enums added types without adding decisions. |
 | Voltaic 2.0.0 (§18.2) | still 0.3.0 | Unchanged; equilibrium itself reports this as drift (dogfood). |
 | AC3 bound | `3 · depth + 1` passes | A hop is three passes (open, arm, release); plan.md updated. |
@@ -566,19 +566,58 @@ commands" gains the process-group and env rules; the exit-code line; `--dry-run`
 - **Releases**: equilibrium releases a repository only when it has released
   before (it never invents a first version) and only work it merged itself
   (a merged equilibrium pull request since the newest release). It creates
-  the tag and the GitHub release; publishing to a registry is not done.
-- **Dependencies in subdirectories** are read when listed in the repository's
-  `manifests` (Cargo workspaces, monorepos); discovery is not automatic.
+  the tag and the GitHub release, then — with `[[repo]] publish = true`
+  (needs `release = true`) — publishes each package the release's manifests
+  name (`publish.vlt`): `cargo publish`; `npm publish --userconfig <npmrc>`
+  for npm and bun; `uv build --out-dir dist` + `uv publish dist/*`; flakes
+  have no registry. The planner lists the packages and the version each
+  manifest names in `Action::Publish.packages` (so `plan` prints exactly what
+  will be published, AC6); equilibrium does not bump manifest versions, so
+  the published version is the manifest's, not the tag's. Each package runs in
+  a work tree of the release commit (`in_worktree`), cwd the manifest's
+  directory, 15 min per command. Tokens (`CARGO_REGISTRY_TOKEN`, `NPM_TOKEN`
+  → `NODE_AUTH_TOKEN` read by an npmrc that holds only `${NODE_AUTH_TOKEN}`,
+  `UV_PUBLISH_TOKEN`) are read at the edge into `Exec.tokens` (a `Tokens`
+  whose Debug shows only set/unset) and reach only the uploading command's
+  `Cmd.env`. A missing token fails the action *before* the release, so the
+  release stays pending. Idempotent: a version `Registry.newest` already has
+  is skipped with no command, and a run that fails with "already
+  exists"/"previously published" is success. A publishing member whose newest
+  release is its head and whose manifest version a registry lacks (a publish
+  lost after its release) gets `Publish` again for that release (the release
+  is an ensure), only when it is not behind on anything; the observer reads
+  those packages' versions (`planner::wanted`). Downstream repositories never
+  publish (AC4).
+- **Workspaces** (Cargo `[workspace].members`, package.json `workspaces`, uv
+  `[tool.uv.workspace]`) are discovered: `workspace.vlt` reads the patterns,
+  observe lists `dir/*` globs and fetches the members' manifests through
+  `ForgeRead.contents` — two more queries for a workspace, none otherwise.
+  `manifests` remains for anything else. Lock files are parsed once per text
+  (a workspace's one Cargo.lock is consulted for every member's dependency).
 - **Downstream repositories** get a pull request from the viewer's fork and no
   tracking issue (an issue in someone else's repository is noise).
-- `Metrics (§11)`: spans are in (`pass`, `observe`, one per dependee with its
-  repository and action); counters are not.
+- `Metrics (§11)`: spans (`pass`, `observe`, one per dependee with its
+  repository and action) and counters (`metrics.vlt`), in an id_effect
+  `MetricRegistry` of each pass's own (so a `watch` tick starts at zero):
+  actions by kind (a `Frequency`) and how many failed, GitHub calls (every
+  attempt, reads and writes), rate-limited calls (GitHub's, and git
+  fetches/pushes it limits: each a wait, or a failure past `max_wait`), agent
+  sessions, and the pass's duration (a histogram on the executor's clock).
+  Counted by wrapping the capabilities for the pass (`CountedRead`,
+  `CountedWrite`, `CountedGit`, `CountedAgent`), so caps.vlt is unchanged;
+  outcomes are counted in `executor::execute`. `reconcile` returns a `Passed`
+  (plan, outcomes, `PassMetrics`); its text ends with one summary line
+  (`report::summary_text`), each `watch` tick too, and `reconcile --json` /
+  `watch --json` (one line per tick) print plan, outcomes and metrics as one
+  object (`report::pass_json`).
 
 ### Test inventory
 
-- 157 inline tests: every pure module table-tested; the forge, git, runner and
+- 183 inline tests: every pure module table-tested; the forge, git, runner and
   agent live code over scripted or real local processes; the acceptance suite
   (AC1–AC7, a diamond, faults and rate limits, declined pull requests, AC3 on
-  30 random networks) on the simulator in virtual time.
+  30 random networks; publishing, its tokens and idempotence; pass metrics;
+  workspace discovery) on the simulator in virtual time; the model-based test
+  and the interleavings (`model_tests.vlt`).
 - 5 binary tests (`tests/exit_codes.rs`): exits 0, 1 (configuration, auth),
   2 (usage) and 130 (SIGTERM during a pass, the child group gone).
