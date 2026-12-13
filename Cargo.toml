@@ -15,6 +15,9 @@ build = "build.rs"
 # One id_effect version per build (types from two versions do not unify): pinned exactly.
 id_effect = "=0.13.0"
 id_effect_cli = "=0.13.0"
+# A circuit breaker per external service, on the executor clock (testable in
+# virtual time). Depends on id_effect only.
+id_effect_resilience = "=0.13.0"
 # GitHub API responses (gh api) and --json output.
 serde_json = "1"
 # Config parsing and format-preserving manifest edits (Cargo.toml, pyproject.toml).
@@ -23,7 +26,10 @@ toml_edit = "0.22"
 semver = "1"
 # External commands (git, gh, relock tools, the LLM CLI) as tokio children on
 # id_effect's runtime: awaited on the reactor, killed when dropped (timeouts).
-tokio = { version = "1", features = ["process", "time"] }
+tokio = { version = "1", features = ["process", "time", "signal"] }
+# killpg for a child's whole process group (an LLM CLI or cargo spawns
+# grandchildren that kill_on_drop alone would leave running).
+libc = "0.2"
 
 # Voltaic as a library: build.rs compiles src/*.vlt into OUT_DIR. Pinned
 # exactly (never 0.2.0: it miscompiles).

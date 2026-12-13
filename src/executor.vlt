@@ -1,0 +1,374 @@
+-- The executor: the planner's actions, performed. The only code that holds
+-- WriteCaps. Each action is one dependee's, so actions run `jobs` at a time
+-- with no two touching the same repository; each action's outcome is a value,
+-- so one failing dependee never stops the others, and a defect (a bug) is
+-- reported as one instead of being mistaken for a dependee's failure.
+--
+-- Every GitHub mutation is an ensure, made one at a time (Bounds.forge_write)
+-- with a pause after it, retried when transient and waiting out a rate limit
+-- (policy.vlt). git network work is bounded by Bounds.git, LLM sessions by
+-- Bounds.agent. Work trees are resources: removed on every exit, interrupts
+-- included.
+--
+-- The order inside an update is issue → branch → pull request → label, each
+-- step an ensure, so a pass interrupted between any two converges next pass.
+
+import std::sync::Arc
+import std::time::Duration
+import id_effect::{Concurrency, Effect, HNil, Never, acquire_use_release, effect, for_each_par, sleep, succeed}
+import crate::caps::{ForgeReader, Lease, Opened, PullDraft, WriteCaps}
+import crate::error::{EqError, lifted}
+import crate::policy::{guarded, patient}
+import crate::marker::{BRANCH, issue_body, issue_title, message_of, parse, pull_body, title_of, with_marker}
+import crate::model::{Action, Bump, Marker, Pull, PullState, RepoId, Target, action_repo}
+import crate::eco::{edit, lock_files_for, relock}
+import crate::fix::{brief, refusal}
+import crate::run::{Cmd, checked}
+
+-- How the executor goes.
+--   work          the root of its work trees;
+--   label         the label on its issues and pull requests;
+--   viewer        the login pushing to forks;
+--   pause         after each GitHub mutation (GitHub asks for ≥ 1 s);
+--   relock        the limit on one relock command.
+export data Exec
+  { export work String
+  , export label String
+  , export viewer String
+  , export jobs usize
+  , export max_attempts u32
+  , export agent_timeout Duration
+  , export max_wait Duration
+  , export pause Duration
+  , export relock Duration
+  , export breaker id_effect_resilience::CircuitBreaker
+  }
+  deriving (Debug, Clone)
+
+export const NEEDS_HUMAN : &str = "equilibrium:needs-human"
+
+export data Status
+  = Done String
+  | Failed String
+  | Bug String
+  deriving (Debug, Clone, PartialEq, Eq)
+
+export data Outcome { export repo RepoId, export kind String, export status Status }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+export kind_of : &Action -> String
+kind_of a =
+  case a of
+    Action::Update { fork, .. } -> update_kind (*fork)
+    Action::ArmMerge { .. } -> .to_string "arm auto-merge"
+    Action::Fix { .. } -> .to_string "agent fix"
+    Action::NeedsHuman { .. } -> .to_string "needs human"
+    Action::Publish { .. } -> .to_string "release"
+
+update_kind : bool -> String
+update_kind fork =
+  if fork
+    .to_string "update (fork)"
+  else
+    .to_string "update"
+
+-- The span attributes of one action.
+spanned : &Action -> Vec<(String, String)>
+spanned a = .to_vec ([(.to_string "repo", crate::model::shown (&action_repo a)), (.to_string "action", kind_of a)])
+
+-- ------------------------------------------------------------ the pass
+
+-- Every action, `jobs` at a time; never fails.
+export execute : WriteCaps -> ForgeReader -> Exec -> Vec<Action> -> Effect<Vec<Outcome>, Never, HNil>
+execute caps reader ex actions =
+  jobs = ex.jobs
+  for_each_par actions (move \a -> settled (a.clone ()) (perform (caps.clone ()) (reader.clone ()) (ex.clone ()) (a.clone ()) |> .with_span_attrs "dependee" (spanned (&a)))) (Concurrency::Bounded jobs)
+
+settled : Action -> Effect<String, EqError, HNil> -> Effect<Outcome, Never, HNil>
+settled a eff = eff.exit () |> .map (move \exit -> outcome_of (&a) (exit.into_result ()))
+
+outcome_of : &Action -> Result<String, id_effect::Cause<EqError>> -> Outcome
+outcome_of a r =
+  status = case r of
+    Ok what -> Done what
+    Err cause -> failed_with cause
+  Outcome { repo = action_repo a, kind = kind_of a, status }
+
+failed_with : id_effect::Cause<EqError> -> Status
+failed_with cause =
+  shown_cause = "#{cause:?}"
+  case cause.fail_option () of
+    Some e -> Failed (e.to_string ())
+    None -> Bug shown_cause
+
+perform : WriteCaps -> ForgeReader -> Exec -> Action -> Effect<String, EqError, HNil>
+perform caps reader ex a =
+  case a of
+    Action::Update { repo, base, head, branch, target, fork, pull, issue } -> updated caps ex (Job { repo, base, head, branch, target, fork, pull, issue })
+    Action::ArmMerge { repo, pull } -> armed caps ex repo pull
+    Action::Fix { repo, pull, target, attempt } -> fixed caps reader ex repo pull target attempt
+    Action::NeedsHuman { repo, pull, why } -> handed caps ex repo pull why
+    Action::Publish { repo, tag, commit, notes, .. } -> published caps ex repo tag commit notes
+
+-- ------------------------------------------------------------ steps
+
+-- A GitHub mutation: one at a time, patient, then the pause.
+mutation : given <A: Send + 'static> WriteCaps -> Exec -> Arc<dyn Fn() -> Effect<A, EqError, HNil> + Send + Sync> -> Effect<A, EqError, HNil>
+mutation caps ex make =
+  pause = ex.pause
+  step = guarded (ex.breaker.clone ()) (patient ex.max_wait make) |> .flat_map (move \a -> sleep pause |> .map (move \_u -> a))
+  caps.bounds.forge_write.with_permit step
+
+-- git network work: bounded and patient.
+networked : given <A: Send + 'static> WriteCaps -> Exec -> Arc<dyn Fn() -> Effect<A, EqError, HNil> + Send + Sync> -> Effect<A, EqError, HNil>
+networked caps ex make = caps.bounds.git.with_permit (patient ex.max_wait make)
+
+-- The work tree of `repo` at `rev` in `dir` for the length of `body`.
+in_worktree : given <A: Send + 'static> WriteCaps -> Exec -> RepoId -> String -> String -> (impl FnOnce (String) -> Effect<A, EqError, HNil> + Send + 'static) -> Effect<A, EqError, HNil>
+in_worktree caps ex repo rev dir body =
+  git = caps.git.clone ()
+  done = caps.git.clone ()
+  d = dir.clone ()
+  call = Arc::new (move \-> fresh_checkout (git.clone ()) (repo.clone ()) (rev.clone ()) (d.clone ()))
+  acquire = networked caps ex call |> .map (move \_u -> dir)
+  acquire_use_release acquire body (move \d _kind -> done.0.discard d)
+
+-- A checkout into a directory cleared first (a retried attempt may have left
+-- one behind).
+fresh_checkout : crate::caps::GitTool -> RepoId -> String -> String -> Effect<(), EqError, HNil>
+fresh_checkout git repo rev dir =
+  g = git.clone ()
+  (git.0.discard (dir.clone ()) |> .widen) |> .flat_map (move \_u -> g.0.checkout repo rev dir)
+
+export work_dir : &str -> &RepoId -> &str -> String
+work_dir work r what = "#{work}/#{r.owner}--#{r.name}--#{what}"
+
+-- ------------------------------------------------------------ update
+
+-- The update's edits, applied to the files of the work tree.
+apply_edits : &str -> &Target -> Result<(), EqError>
+apply_edits dir t =
+  for b in t.bumps.iter ()
+    (apply_edit dir b)?
+  Ok ()
+
+apply_edit : &str -> &Bump -> Result<(), EqError>
+apply_edit dir b =
+  path = "#{dir}/#{b.dep.manifest}"
+  text = (std::fs::read_to_string (&path) |> .map_err (\e -> EqError::Repo ("reading #{b.dep.manifest}: #{e}")))?
+  changed = (edit (&b.dep) (&text) (&b.to) (&b.tag) |> .map_err (\e -> EqError::Repo ("editing #{b.dep.manifest}: #{e}")))?
+  std::fs::write (&path) changed |> .map_err (\e -> EqError::Repo ("writing #{b.dep.manifest}: #{e}"))
+
+-- The lock files next to a manifest, as they are in the work tree.
+locks_of : &str -> &str -> Vec<(String, String)>
+locks_of dir manifest = lock_files_for manifest |> .into_iter |> .filter_map (\p -> std::fs::read_to_string ("#{dir}/#{p}") |> .ok () |> .map (\t -> (p, t))) |> .collect
+
+-- One relock command per manifest that has a lock file.
+export relocks : &str -> &Target -> std::time::Duration -> Vec<Cmd>
+relocks dir t limit =
+  mut manifests : Vec<String> = t.bumps.iter () |> .map (\b -> b.dep.manifest.clone ()) |> .collect
+  manifests.sort ()
+  manifests.dedup ()
+  manifests.iter () |> .filter_map (\m -> relock_of dir t m limit) |> .collect
+
+relock_of : &str -> &Target -> &str -> std::time::Duration -> Option<Cmd>
+relock_of dir t manifest limit =
+  here = t.bumps.iter () |> .filter (\b -> b.dep.manifest == manifest) |> .collect : Vec<&Bump>
+  first = (here.first ())?
+  names = here.iter () |> .map (\b -> b.dep.name.clone ()) |> .collect : Vec<String>
+  mut c = (relock (&first.dep) (&locks_of dir manifest) names)?
+  sub = (c.cwd.clone ()) |> .unwrap_or (.to_string ".")
+  c.cwd := Some ("#{dir}/#{sub}")
+  c.timeout := Some limit
+  Some c
+
+relocked : WriteCaps -> Vec<Cmd> -> Effect<Vec<()>, EqError, HNil>
+relocked caps cmds =
+  for_each_par cmds (move \c -> ran_checked (caps.clone ()) c) Concurrency::Sequential
+
+ran_checked : WriteCaps -> Cmd -> Effect<(), EqError, HNil>
+ran_checked caps c =
+  shown = c.clone ()
+  caps.runner.0.run c |> .flat_map (move \r -> lifted (checked (&shown) r |> .map (\_r -> ())))
+
+-- Edit, relock, commit and push in the work tree: whether a commit went out.
+edited_and_pushed : WriteCaps -> Exec -> Target -> RepoId -> Lease -> String -> Effect<bool, EqError, HNil>
+edited_and_pushed caps ex t remote lease dir =
+  effect!
+    ~lifted(apply_edits(&dir, &t));
+    ~relocked(caps.clone(), relocks(&dir, &t, ex.relock));
+    let sha = ~caps.git.0.commit(dir.clone(), message_of(&t));
+    match sha {
+      None => false,
+      Some(_) => {
+        let g = caps.git.clone();
+        let (d, r, l) = (dir.clone(), remote.clone(), lease.clone());
+        ~networked(caps.clone(), ex.clone(), Arc::new(move || g.0.push(d.clone(), r.clone(), BRANCH.to_string(), l.clone())));
+        true
+      }
+    }
+
+-- The push lease: the observed branch head in our own repository; anything in
+-- the viewer's fork.
+lease_of : bool -> Option<String> -> Lease
+lease_of fork branch =
+  if fork
+    Lease::Anything
+  else
+    case branch of
+      Some sha -> Lease::At sha
+      None -> Lease::Absent
+
+-- The tracking issue (our own repositories only): its number.
+tracked : WriteCaps -> Exec -> RepoId -> Target -> Option<crate::model::Issue> -> Effect<u64, EqError, HNil>
+tracked caps ex repo t issue =
+  f = caps.forge.clone ()
+  g = caps.forge.clone ()
+  (r1, r2) = (repo.clone (), repo.clone ())
+  label = ex.label.clone ()
+  existing = issue |> .map (\i -> i.number)
+  body = issue_body (&t)
+  title = issue_title (&repo)
+  labelled = mutation (caps.clone ()) (ex.clone ()) (Arc::new (move \-> f.0.ensure_label (r1.clone ()) (label.clone ()) (.to_string "0e8a16") (.to_string "equilibrium: dependencies behind their latest releases")))
+  opened = mutation caps ex (Arc::new (move \-> g.0.ensure_issue (r2.clone ()) existing (title.clone ()) (body.clone ())))
+  labelled |> .flat_map (move \_u -> opened) |> .map (\i -> i.number)
+
+open_number : Option<Pull> -> Option<u64>
+open_number p = p |> .filter (\x -> x.state == PullState::Open) |> .map (\x -> x.number)
+
+-- An update's fields (Action::Update), as one value.
+export data Job
+  { export repo RepoId
+  , export base String
+  , export head String
+  , export branch Option<String>
+  , export target Target
+  , export fork bool
+  , export pull Option<Pull>
+  , export issue Option<crate::model::Issue>
+  }
+  deriving (Debug, Clone)
+
+updated : WriteCaps -> Exec -> Job -> Effect<String, EqError, HNil>
+updated caps ex job =
+  effect!
+    let Job { repo, base: _, head, branch, target: t, fork, pull: _, issue } = job.clone();
+    let remote = if fork {
+      let f = caps.forge.clone();
+      let r = repo.clone();
+      ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.fork(r.clone())))
+    } else {
+      repo.clone()
+    };
+    let dir = work_dir(&ex.work, &repo, &t.hash);
+    let (c, e, tt, rem) = (caps.clone(), ex.clone(), t.clone(), remote.clone());
+    let lease = lease_of(fork, branch.clone());
+    let pushed = ~in_worktree(caps.clone(), ex.clone(), repo.clone(), head.clone(), dir, move |d| edited_and_pushed(c, e, tt, rem, lease, d));
+    let issue_number = if fork { None } else { Some(~tracked(caps.clone(), ex.clone(), repo.clone(), t.clone(), issue.clone())) };
+    let opened = ~pulled(caps.clone(), ex.clone(), job, remote.owner.clone(), issue_number);
+    if !fork {
+      let f = caps.forge.clone();
+      let (r, n, l) = (repo.clone(), opened.number, ex.label.clone());
+      ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.add_labels(r.clone(), n, vec![l.clone()])));
+    }
+    if pushed { format!("{} → {}", opened.url, t.hash) } else { format!("{} (branch already at {})", opened.url, t.hash) }
+
+-- The pull request, opened or refreshed (attempts reset: a new target).
+-- `owner`: the owner of the repository the branch was pushed to.
+pulled : WriteCaps -> Exec -> Job -> String -> Option<u64> -> Effect<Opened, EqError, HNil>
+pulled caps ex job owner issue =
+  head = if job.fork
+    "#{owner}:#{BRANCH}"
+  else
+    BRANCH.to_string ()
+  existing = open_number (job.pull.clone ())
+  repo = job.repo.clone ()
+  draft = PullDraft { base = job.base.clone (), head, title = title_of (&job.target), body = pull_body (&job.target) issue 0 false, existing }
+  f = caps.forge.clone ()
+  mutation caps ex (Arc::new (move \-> f.0.ensure_pull (repo.clone ()) (draft.clone ())))
+
+-- ------------------------------------------------------------ the rest
+
+armed : WriteCaps -> Exec -> RepoId -> Pull -> Effect<String, EqError, HNil>
+armed caps ex repo p =
+  f = caps.forge.clone ()
+  node = p.node.clone ()
+  url = p.url.clone ()
+  mutation caps ex (Arc::new (move \-> f.0.arm_merge (repo.clone ()) (node.clone ()))) |> .map (move \_u -> "auto-merge armed on #{url}")
+
+published : WriteCaps -> Exec -> RepoId -> String -> String -> String -> Effect<String, EqError, HNil>
+published caps ex repo tag commit notes =
+  f = caps.forge.clone ()
+  shown_tag = tag.clone ()
+  mutation caps ex (Arc::new (move \-> f.0.release (repo.clone ()) (tag.clone ()) (commit.clone ()) (notes.clone ()))) |> .map (move \_u -> "released #{shown_tag}")
+
+-- The pull request's marker with `change` applied (target kept).
+marked : &Pull -> u32 -> bool -> String
+marked p attempt human =
+  m = parse (&p.body) |> .unwrap_or_default
+  with_marker (&p.body) (&Marker { target = m.target, attempt, human })
+
+handed : WriteCaps -> Exec -> RepoId -> Pull -> String -> Effect<String, EqError, HNil>
+handed caps ex repo p why =
+  effect!
+    let (f1, f2, f3) = (caps.forge.clone(), caps.forge.clone(), caps.forge.clone());
+    let (r1, r2, r3) = (repo.clone(), repo.clone(), repo.clone());
+    ~mutation(caps.clone(), ex.clone(), Arc::new(move || f1.0.ensure_label(r1.clone(), NEEDS_HUMAN.to_string(), "d93f0b".to_string(), "equilibrium gave up: a human is needed".to_string())));
+    let n = p.number;
+    ~mutation(caps.clone(), ex.clone(), Arc::new(move || f2.0.add_labels(r2.clone(), n, vec![NEEDS_HUMAN.to_string()])));
+    let attempt = parse(&p.body).map(|m| m.attempt).unwrap_or(0);
+    let body = marked(&p, attempt, true);
+    ~mutation(caps.clone(), ex.clone(), Arc::new(move || f3.0.edit_body(r3.clone(), n, body.clone())));
+    format!("{} handed to a human: {why}", p.url)
+
+-- The end of each failing check's log, for the brief (a log that cannot be
+-- read is left out, not a failure).
+logs_of : ForgeReader -> RepoId -> Pull -> Effect<Vec<(String, String)>, Never, HNil>
+logs_of reader repo p =
+  jobs = p.failing.iter () |> .filter_map (\c -> c.job |> .map (\j -> (c.name.clone (), j))) |> .collect : Vec<(String, u64)>
+  for_each_par jobs (move \job -> log_of (reader.clone ()) (repo.clone ()) job) Concurrency::Sequential |> .map (\all -> all |> .into_iter |> .flatten |> .collect)
+
+log_of : ForgeReader -> RepoId -> (String, u64) -> Effect<Option<(String, String)>, Never, HNil>
+log_of reader repo job =
+  name = job.0.clone ()
+  reader.0.log_tail repo job.1 |> .map (move \text -> Some ((name, text))) |> .catch (\_e -> succeed None)
+
+-- One agent attempt in a work tree of the pull request's head: the session,
+-- the guard, and — when the guard passes — the fix committed and pushed.
+-- Whatever happens, the attempt is spent (written into the marker).
+fixed : WriteCaps -> ForgeReader -> Exec -> RepoId -> Pull -> Target -> u32 -> Effect<String, EqError, HNil>
+fixed caps reader ex repo p t attempt =
+  effect!
+    let logs = ~logs_of(reader.clone(), repo.clone(), p.clone()).widen::<EqError>();
+    let text = brief(&repo, &t, &p, attempt, ex.max_attempts, &logs);
+    let dir = work_dir(&ex.work, &repo, &format!("fix-{attempt}"));
+    let (c, e, r, pp) = (caps.clone(), ex.clone(), repo.clone(), p.clone());
+    let verdict = ~in_worktree(caps.clone(), ex.clone(), repo.clone(), p.head_sha.clone(), dir, move |d| attempted(c, e, r, pp, attempt, text, d));
+    let f = caps.forge.clone();
+    let (r2, n, body) = (repo.clone(), p.number, marked(&p, attempt, false));
+    ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.edit_body(r2.clone(), n, body.clone())));
+    ~lifted(verdict.map(|what| format!("{} attempt {attempt}: {what}", p.url)))
+
+-- The session and what comes of it, as a result (so the attempt is always
+-- recorded by the caller).
+attempted : WriteCaps -> Exec -> RepoId -> Pull -> u32 -> String -> String -> Effect<Result<String, EqError>, EqError, HNil>
+attempted caps ex repo p attempt text dir =
+  effect!
+    let session = ~caps.bounds.agent.with_permit(caps.agent.0.session(text, dir.clone(), ex.agent_timeout)).exit::<EqError>();
+    match session.into_result() {
+      Err(cause) => Err(EqError::Agent(cause.fail_option().map(|e| e.to_string()).unwrap_or_else(|| "the session died".to_string()))),
+      Ok(()) => {
+        let changes = ~caps.git.0.changes(dir.clone());
+        match refusal(&changes) {
+          Some(why) => Err(EqError::Agent(format!("refused: {why}"))),
+          None => {
+            let message = format!("fix: make CI pass with the updated dependencies\n\nequilibrium agent attempt {attempt}\n");
+            ~caps.git.0.commit(dir.clone(), message);
+            let g = caps.git.clone();
+            let (d, r, sha) = (dir.clone(), repo.clone(), p.head_sha.clone());
+            ~networked(caps.clone(), ex.clone(), Arc::new(move || g.0.push(d.clone(), r.clone(), BRANCH.to_string(), Lease::At(sha.clone()))));
+            Ok(format!("{} file(s) changed and pushed", changes.len()))
+          }
+        }
+      }
+    }

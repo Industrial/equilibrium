@@ -16,15 +16,21 @@
     packages = forAllSystems (pkgs: let
       equilibrium = pkgs.rustPlatform.buildRustPackage {
         pname = "equilibrium";
-        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+        inherit ((builtins.fromTOML (builtins.readFile ./Cargo.toml)).package) version;
         src = pkgs.lib.fileset.toSource {
           root = ./.;
-          fileset = pkgs.lib.fileset.unions [./Cargo.toml ./Cargo.lock ./build.rs ./src];
+          fileset = pkgs.lib.fileset.unions [./Cargo.toml ./Cargo.lock ./build.rs ./src ./tests];
         };
         cargoLock.lockFile = ./Cargo.lock;
         # Tests run git and sh; git wants a writable HOME.
         nativeCheckInputs = [pkgs.git];
         preCheck = ''export HOME="$TMPDIR"'';
+        # gh, git and curl are what equilibrium drives; they are found on the
+        # user's PATH first, these only when the user has none.
+        nativeBuildInputs = [pkgs.makeWrapper];
+        postInstall = ''
+          wrapProgram $out/bin/equilibrium --suffix PATH : ${pkgs.lib.makeBinPath [pkgs.gh pkgs.git pkgs.curl]}
+        '';
         meta = {
           description = "Drive a network of repositories to dependency equilibrium";
           homepage = "https://github.com/Industrial/equilibrium";
@@ -38,7 +44,7 @@
     });
 
     checks = forAllSystems (pkgs: {
-      equilibrium = self.packages.${pkgs.stdenv.hostPlatform.system}.equilibrium;
+      inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) equilibrium;
     });
 
     devShells = forAllSystems (pkgs: {

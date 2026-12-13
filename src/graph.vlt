@@ -1,3 +1,299 @@
--- The dependency graph: identities, edges, topological waves, cycles, settledness.
+-- The dependency graph: its repositories and edges, who depends on whom,
+-- cycles, the repositories a cycle blocks, and the topological waves of the
+-- rest. Pure; every answer is sorted, so it is the same for the same graph.
 --
--- Owned by leaf-graph. Stub until that leaf lands.
+-- Internally a node is its index in `nodes`, and `adjacency` lists each
+-- node's distinct dependencies by index, ascending.
+
+import std::collections::VecDeque
+import crate::model::{Edge, RepoId, shown}
+
+-- `nodes` sorted and distinct; every edge between two of them, never a node
+-- to itself. Several edges may join one pair: one per dependency declared.
+export data Graph { export nodes Vec<RepoId>, export edges Vec<Edge> }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- The graph over `nodes`. Edges that leave it, or that join a node to
+-- itself, are dropped; the rest are ordered by (dependee, dependency),
+-- keeping the given order within a pair.
+export build : Vec<RepoId> -> Vec<Edge> -> Graph
+build nodes edges =
+  mut ns = nodes
+  ns.sort ()
+  ns.dedup ()
+  mut es = edges |> .into_iter |> .filter (\e -> kept (&ns) e) |> .collect : Vec<Edge>
+  es.sort_by (\a b -> a.dependee.cmp (&b.dependee) |> .then (a.dependency.cmp (&b.dependency)))
+  Graph { nodes = ns, edges = es }
+
+-- An edge between two of `nodes` (sorted), not a node to itself.
+kept : &[RepoId] -> &Edge -> bool
+kept nodes e =
+  from = nodes.binary_search (&e.dependee) |> .is_ok
+  to = nodes.binary_search (&e.dependency) |> .is_ok
+  from && to && e.dependee != e.dependency
+
+index_of : &Graph -> &RepoId -> Option<usize>
+index_of g r = g.nodes.iter () |> .position (\n -> n == r)
+
+-- What `r` depends on, distinct and sorted.
+export dependencies_of : &Graph -> &RepoId -> Vec<RepoId>
+dependencies_of g r =
+  mut out = g.edges.iter () |> .filter (\e -> &e.dependee == r) |> .map (\e -> e.dependency.clone ()) |> .collect : Vec<RepoId>
+  out.sort ()
+  out.dedup ()
+  out
+
+-- What depends on `r`, distinct and sorted.
+export dependees_of : &Graph -> &RepoId -> Vec<RepoId>
+dependees_of g r =
+  mut out = g.edges.iter () |> .filter (\e -> &e.dependency == r) |> .map (\e -> e.dependee.clone ()) |> .collect : Vec<RepoId>
+  out.sort ()
+  out.dedup ()
+  out
+
+-- Each node's distinct dependencies, by index, ascending.
+adjacency : &Graph -> Vec<Vec<usize>>
+adjacency g =
+  mut adj = Vec::new () : Vec<Vec<usize>>
+  for _i in 0 .. g.nodes.len ()
+    adj.push (Vec::new ())
+  for e in &g.edges
+    if index_of g (&e.dependee) is Some a
+      if index_of g (&e.dependency) is Some b
+        adj[a].push b
+  for list in adj.iter_mut ()
+    list.sort ()
+    list.dedup ()
+  adj
+
+-- The nodes reachable from `start` by one edge or more (`start` itself only
+-- when it is on a cycle).
+reach : &[Vec<usize>] -> usize -> Vec<bool>
+reach adj start =
+  mut seen = adj.iter () |> .map (\_ -> false) |> .collect : Vec<bool>
+  mut stack = adj[start].clone ()
+  while !(stack.is_empty ())
+    n = stack.pop () |> .unwrap_or start
+    if !(seen[n])
+      seen[n] := true
+      stack.extend (adj[n].iter () |> .copied)
+  seen
+
+-- reaches[i][j]: j is reachable from i.
+reaches : &[Vec<usize>] -> Vec<Vec<bool>>
+reaches adj = (0 .. adj.len ()) |> .map (\i -> reach adj i) |> .collect
+
+-- One answer per question, from the adjacency and reachability computed once.
+data Shape { adj Vec<Vec<usize>>, reaches Vec<Vec<bool>>, cyclic Vec<bool>, blocked Vec<bool> }
+
+shape_of : &Graph -> Shape
+shape_of g =
+  adj = adjacency g
+  r = reaches (&adj)
+  n = adj.len ()
+  cyclic = (0 .. n) |> .map (\i -> r[i][i]) |> .collect : Vec<bool>
+  blocked = (0 .. n) |> .map (\i -> !(cyclic[i]) && reaches_any (&r[i]) (&cyclic)) |> .collect : Vec<bool>
+  Shape { adj, reaches = r, cyclic, blocked }
+
+-- Some node in `targets` is reachable (`from` is one node's reachability).
+reaches_any : &[bool] -> &[bool] -> bool
+reaches_any from targets = from.iter () |> .zip (targets.iter ()) |> .any (\p -> *p.0 && *p.1)
+
+picked : &Graph -> &[bool] -> Vec<RepoId>
+picked g which = g.nodes.iter () |> .zip (which.iter ()) |> .filter (\p -> *p.1) |> .map (\p -> p.0.clone ()) |> .collect
+
+-- Every node on some cycle, sorted.
+export in_cycle : &Graph -> Vec<RepoId>
+in_cycle g =
+  s = shape_of g
+  picked g (&s.cyclic)
+
+-- Every node off the cycles that depends on one, directly or not, sorted.
+export blocked : &Graph -> Vec<RepoId>
+blocked g =
+  s = shape_of g
+  picked g (&s.blocked)
+
+-- One cycle per strongly connected component of more than one node: from
+-- the component's smallest node, the shortest way round back to it through
+-- the component (ties broken by the smaller next node), as the list of nodes
+-- it passes. The edge from the last back to the first closes it. Sorted by
+-- first node.
+export cycles : &Graph -> Vec<Vec<RepoId>>
+cycles g =
+  s = shape_of g
+  n = s.adj.len ()
+  mut out = Vec::new () : Vec<Vec<RepoId>>
+  for i in 0 .. n
+    member = (0 .. n) |> .map (\j -> s.reaches[i][j] && s.reaches[j][i]) |> .collect : Vec<bool>
+    first = member.iter () |> .position (\m -> *m)
+    if s.cyclic[i] && first == Some i
+      path = cycle_from (&s.adj) (&member) i
+      out.push (path.iter () |> .map (\k -> g.nodes[*k].clone ()) |> .collect)
+  out
+
+-- The shortest way from `a` back to `a` through `member` nodes (a
+-- breadth-first search over ascending neighbours), as the nodes it passes.
+cycle_from : &[Vec<usize>] -> &[bool] -> usize -> Vec<usize>
+cycle_from adj member a =
+  mut prev = adj.iter () |> .map (\_ -> None) |> .collect : Vec<Option<usize>>
+  mut queue = VecDeque::new () : VecDeque<usize>
+  queue.push_back a
+  mut last = None : Option<usize>
+  while last.is_none () && !(queue.is_empty ())
+    x = queue.pop_front () |> .unwrap_or a
+    for y in adj[x].iter () |> .copied
+      if last.is_none () && y == a
+        last := Some x
+      else if member[y] && y != a && prev[y].is_none ()
+        prev[y] := Some x
+        queue.push_back y
+  mut path = Vec::new () : Vec<usize>
+  mut cur = last |> .unwrap_or a
+  while cur != a
+    path.push cur
+    cur := prev[cur] |> .unwrap_or a
+  path.push a
+  path.reverse ()
+  path
+
+-- Topological layers of the nodes neither on a cycle nor blocked by one:
+-- wave 0 depends on nothing, wave k+1 only on waves up to k. Each sorted.
+export waves : &Graph -> Vec<Vec<RepoId>>
+waves g =
+  s = shape_of g
+  free = (0 .. s.adj.len ()) |> .map (\i -> !(s.cyclic[i]) && !(s.blocked[i])) |> .collect : Vec<bool>
+  mut placed = free.iter () |> .map (\_ -> false) |> .collect : Vec<bool>
+  mut out = Vec::new () : Vec<Vec<RepoId>>
+  mut wave = next_wave (&s.adj) (&free) (&placed)
+  while !(wave.is_empty ())
+    for i in wave.iter () |> .copied
+      placed[i] := true
+    out.push (wave.iter () |> .map (\i -> g.nodes[*i].clone ()) |> .collect)
+    wave := next_wave (&s.adj) (&free) (&placed)
+  out
+
+-- The free nodes not yet placed whose dependencies all are.
+next_wave : &[Vec<usize>] -> &[bool] -> &[bool] -> Vec<usize>
+next_wave adj free placed = (0 .. adj.len ()) |> .filter (\i -> free[*i] && !(placed[*i]) && all_placed (&adj[*i]) placed) |> .collect
+
+all_placed : &[usize] -> &[bool] -> bool
+all_placed deps placed = deps.iter () |> .all (\d -> placed[*d])
+
+-- How many hops a release takes to cross the graph: waves - 1, and 0 for an
+-- empty graph.
+export depth : &Graph -> usize
+depth g = waves g |> .len |> .saturating_sub 1
+
+-- Graphviz: every node, then one arrow per dependee → dependency pair.
+export dot : &Graph -> String
+dot g =
+  mut out = .to_string "digraph equilibrium {\n"
+  for n in &g.nodes
+    out.push_str (&("  \"#{shown n}\";\n"))
+  mut pairs = g.edges.iter () |> .map (\e -> (shown (&e.dependee), shown (&e.dependency))) |> .collect : Vec<(String, String)>
+  pairs.dedup ()
+  for p in &pairs
+    out.push_str (&("  \"#{p.0}\" -> \"#{p.1}\";\n"))
+  out.push_str "}\n"
+  out
+
+#[cfg(test)]
+import crate::model::{Dep, Ecosystem, Source, repo_id}
+
+#[cfg(test)]
+r : &str -> RepoId
+r name = repo_id "o" name
+
+#[cfg(test)]
+dep_named : &str -> Dep
+dep_named name = Dep { ecosystem = Ecosystem::Cargo, manifest = .to_string "Cargo.toml", name = name.to_string (), source = Source::Registry { registry = .to_string "crates.io", package = name.to_string (), requirement = .to_string "1" }, pinned = None }
+
+-- `a` depends on `b`.
+#[cfg(test)]
+edge : &str -> &str -> Edge
+edge a b = Edge { dependee = r a, dependency = r b, dep = dep_named b }
+
+#[cfg(test)]
+rs : &[&str] -> Vec<RepoId>
+rs names = names.iter () |> .map (\n -> r n) |> .collect
+
+#[cfg(test)]
+graph_of : &[&str] -> Vec<Edge> -> Graph
+graph_of names edges = build (rs names) edges
+
+test "build sorts and dedups nodes, drops foreign and self edges"
+  g = graph_of (&["c", "a", "b", "a"]) (.to_vec ([edge "b" "a", edge "a" "a", edge "a" "zz", edge "zz" "a", edge "a" "b"]))
+  assert_eq! \-> g.nodes \-> rs (&["a", "b", "c"])
+  assert_eq! \-> g.edges \-> .to_vec ([edge "a" "b", edge "b" "a"])
+
+test "several edges between one pair are kept, and listed once"
+  mut second = edge "a" "b"
+  second.dep.name := .to_string "b-macros"
+  g = graph_of (&["a", "b"]) (.to_vec ([edge "a" "b", second.clone ()]))
+  assert_eq! \-> g.edges.len () \-> 2
+  assert_eq! \-> g.edges[1] \-> second
+  assert_eq! \-> dependencies_of (&g) (&r "a") \-> rs (&["b"])
+  assert_eq! \-> dependees_of (&g) (&r "b") \-> rs (&["a"])
+  assert_eq! \-> waves (&g) \-> .to_vec ([rs (&["b"]), rs (&["a"])])
+  assert_eq! \-> dot (&g) |> .matches "->" |> .count \-> 1
+
+test "a diamond: two hops, the middle moves together"
+  g = graph_of (&["top", "left", "right", "base"]) (.to_vec ([edge "top" "left", edge "top" "right", edge "left" "base", edge "right" "base"]))
+  assert_eq! \-> waves (&g) \-> .to_vec ([rs (&["base"]), rs (&["left", "right"]), rs (&["top"])])
+  assert_eq! \-> depth (&g) \-> 2
+  assert_eq! \-> dependencies_of (&g) (&r "top") \-> rs (&["left", "right"])
+  assert_eq! \-> dependees_of (&g) (&r "base") \-> rs (&["left", "right"])
+  assert! \-> cycles (&g) |> .is_empty
+  assert! \-> in_cycle (&g) |> .is_empty
+  assert! \-> blocked (&g) |> .is_empty
+
+test "a chain is one wave per link"
+  g = graph_of (&["a", "b", "c", "d"]) (.to_vec ([edge "d" "c", edge "c" "b", edge "b" "a"]))
+  assert_eq! \-> waves (&g) \-> .to_vec ([rs (&["a"]), rs (&["b"]), rs (&["c"]), rs (&["d"])])
+  assert_eq! \-> depth (&g) \-> 3
+
+test "unconnected nodes are all wave 0, and the empty graph has no waves"
+  g = graph_of (&["b", "a"]) (Vec::new ())
+  assert_eq! \-> waves (&g) \-> .to_vec ([rs (&["a", "b"])])
+  assert_eq! \-> depth (&g) \-> 0
+  e = build (Vec::new ()) (Vec::new ())
+  assert! \-> waves (&e) |> .is_empty
+  assert_eq! \-> depth (&e) \-> 0
+  empty = "digraph equilibrium {\n}\n"
+  assert_eq! \-> dot (&e) \-> empty
+
+test "a cycle of two is reported and leaves no waves"
+  g = graph_of (&["a", "b"]) (.to_vec ([edge "b" "a", edge "a" "b"]))
+  assert_eq! \-> cycles (&g) \-> .to_vec ([rs (&["a", "b"])])
+  assert_eq! \-> in_cycle (&g) \-> rs (&["a", "b"])
+  assert! \-> waves (&g) |> .is_empty
+  assert_eq! \-> depth (&g) \-> 0
+
+test "a cycle of three follows its edges from its smallest node"
+  g = graph_of (&["a", "b", "c"]) (.to_vec ([edge "a" "c", edge "c" "b", edge "b" "a"]))
+  assert_eq! \-> cycles (&g) \-> .to_vec ([rs (&["a", "c", "b"])])
+  assert_eq! \-> in_cycle (&g) \-> rs (&["a", "b", "c"])
+
+test "a node depending on a cycle is blocked; the rest still waves"
+  g = graph_of (&["x", "y", "user", "top", "free", "lib"]) (.to_vec ([edge "x" "y", edge "y" "x", edge "y" "lib", edge "user" "x", edge "top" "user", edge "free" "lib"]))
+  assert_eq! \-> cycles (&g) \-> .to_vec ([rs (&["x", "y"])])
+  assert_eq! \-> blocked (&g) \-> rs (&["top", "user"])
+  assert_eq! \-> waves (&g) \-> .to_vec ([rs (&["lib"]), rs (&["free"])])
+  assert_eq! \-> depth (&g) \-> 1
+
+test "two separate cycles, ordered by their first node"
+  g = graph_of (&["p", "q", "a", "b", "c"]) (.to_vec ([edge "q" "p", edge "p" "q", edge "a" "b", edge "b" "c", edge "c" "a"]))
+  assert_eq! \-> cycles (&g) \-> .to_vec ([rs (&["a", "b", "c"]), rs (&["p", "q"])])
+
+test "a component with two loops through its smallest node gives the shortest"
+  g = graph_of (&["a", "b", "c", "d"]) (.to_vec ([edge "a" "b", edge "b" "c", edge "c" "a", edge "a" "d", edge "d" "a"]))
+  assert_eq! \-> cycles (&g) \-> .to_vec ([rs (&["a", "d"])])
+  assert_eq! \-> in_cycle (&g) \-> rs (&["a", "b", "c", "d"])
+
+test "dot lists every node and each dependee -> dependency once"
+  g = graph_of (&["b", "a", "c"]) (.to_vec ([edge "a" "b", edge "a" "b", edge "b" "c"]))
+  -- Bound first: a literal with braces inside an assert's arguments comes
+  -- out with the braces doubled.
+  want = "digraph equilibrium {\n  \"o/a\";\n  \"o/b\";\n  \"o/c\";\n  \"o/a\" -> \"o/b\";\n  \"o/b\" -> \"o/c\";\n}\n"
+  assert_eq! \-> dot (&g) \-> want

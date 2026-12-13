@@ -1,0 +1,113 @@
+-- How equilibrium calls the outside world (plan-architecture.md §8): a call
+-- that fails transiently is retried on `transient` (three more attempts,
+-- exponential, jittered); a call GitHub rate-limits waits as long as GitHub
+-- says — on the executor's clock, so tests wait no real time — when that is
+-- no longer than `max_wait`, and then gets the same retries once more.
+-- Anything else fails at once with its disposition intact.
+
+import std::sync::Arc
+import std::time::Duration
+import id_effect::{Effect, HNil, Or, fail, sleep, succeed}
+import id_effect_resilience::CircuitBreaker
+import crate::error::{Disposition, EqError, disposition, transient}
+
+
+export patient : given <A: Send + 'static> Duration -> Arc<dyn Fn() -> Effect<A, EqError, HNil> + Send + Sync> -> Effect<A, EqError, HNil>
+patient max_wait make =
+  first = make.clone ()
+  Effect::retry_or_else (move \-> first ()) (transient ()) (move \e _out -> waited max_wait make e)
+
+waited : given <A: Send + 'static> Duration -> Arc<dyn Fn() -> Effect<A, EqError, HNil> + Send + Sync> -> EqError -> Effect<A, EqError, HNil>
+waited max_wait make e =
+  case disposition (&e) of
+    Disposition::WaitFor secs -> waited_for max_wait make e secs
+    _ -> fail e
+
+waited_for : given <A: Send + 'static> Duration -> Arc<dyn Fn() -> Effect<A, EqError, HNil> + Send + Sync> -> EqError -> u64 -> Effect<A, EqError, HNil>
+waited_for max_wait make e secs =
+  if secs <= max_wait.as_secs ()
+    sleep (Duration::from_secs secs) |> .flat_map (move \_u -> Effect::retry (move \-> make ()) (transient ()))
+  else
+    fail e
+
+-- The breaker for GitHub: open after 5 consecutive calls that stayed
+-- transient through their retries, probing again 5 minutes later. One per
+-- process, so `watch` stops hammering a GitHub that is down.
+export github_breaker : CircuitBreaker
+github_breaker = CircuitBreaker::new 5 (Duration::from_secs 300)
+
+-- `eff` behind the breaker. Only transient failures count towards opening it
+-- (a 404 or a lost lease says nothing about GitHub's health); an open breaker
+-- fails at once, transiently.
+export guarded : given <A: Send + 'static> CircuitBreaker -> Effect<A, EqError, HNil> -> Effect<A, EqError, HNil>
+guarded breaker eff =
+  sorted = eff |> .map (\a -> Ok a) |> .catch (\e -> counted_only e)
+  breaker.call sorted |> .map_err opened |> .flat_map (\r -> crate::error::lifted r)
+
+counted_only : given <A: Send + 'static> EqError -> Effect<Result<A, EqError>, EqError, HNil>
+counted_only e =
+  if crate::error::retryable (&e)
+    fail e
+  else
+    succeed (Err e)
+
+opened : Or<id_effect_resilience::CircuitBreakerError, EqError> -> EqError
+opened o =
+  case o of
+    Or::Left _ -> EqError::Transient (.to_string "GitHub is failing: circuit open, not calling it for a while")
+    Or::Right e -> e
+
+#[cfg(test)]
+counted : Arc<std::sync::atomic::AtomicU32> -> Vec<EqError> -> Arc<dyn Fn() -> Effect<u32, EqError, HNil> + Send + Sync>
+counted n failures =
+  shared = Arc::new failures
+  Arc::new (move \-> step (n.clone ()) (shared.clone ()))
+
+#[cfg(test)]
+step : Arc<std::sync::atomic::AtomicU32> -> Arc<Vec<EqError>> -> Effect<u32, EqError, HNil>
+step n failures = id_effect::suspend (move \-> attempt_of n failures)
+
+#[cfg(test)]
+attempt_of : Arc<std::sync::atomic::AtomicU32> -> Arc<Vec<EqError>> -> Effect<u32, EqError, HNil>
+attempt_of n failures =
+  i = n.fetch_add 1 std::sync::atomic::Ordering::SeqCst
+  at = usize::try_from i |> .unwrap_or usize::MAX
+  case failures.get at of
+    Some e -> fail (crate::error::again e)
+    None -> id_effect::succeed i
+
+test "the breaker opens on transient failures only, and then fails fast"
+  b = CircuitBreaker::new 2 (Duration::from_secs 300)
+  n = Arc::new (std::sync::atomic::AtomicU32::new 0)
+  not_found = counted (n.clone ()) (Vec::from ([EqError::Repo (.to_string "404"), EqError::Repo (.to_string "404"), EqError::Repo (.to_string "404")]))
+  for _i in 0 .. 3
+    id_effect::testing::expect_exit_failure (id_effect::testing::run_test (guarded (b.clone ()) (not_found ())))
+  assert_eq! \-> n.load std::sync::atomic::Ordering::SeqCst \-> 3
+  m = Arc::new (std::sync::atomic::AtomicU32::new 0)
+  down = counted (m.clone ()) (Vec::from ([EqError::Transient (.to_string "502"), EqError::Transient (.to_string "502"), EqError::Transient (.to_string "502")]))
+  thrice = id_effect::for_each_par (.to_vec ([1, 2, 3])) (move \_i -> guarded (b.clone ()) (down ()) |> .exit) id_effect::Concurrency::Sequential : Effect<Vec<id_effect::Exit<u32, EqError>>, id_effect::Never, HNil>
+  exits = id_effect::testing::expect_exit_success (id_effect::testing::run_test thrice)
+  assert_eq! \-> exits.len () \-> 3
+  assert_eq! \-> m.load std::sync::atomic::Ordering::SeqCst \-> 2
+
+test "transient failures are retried, then the call succeeds"
+  n = Arc::new (std::sync::atomic::AtomicU32::new 0)
+  call = counted (n.clone ()) (Vec::from ([EqError::Transient (.to_string "502"), EqError::Transient (.to_string "502")]))
+  r = id_effect::testing::expect_exit_success (id_effect::testing::run_test (patient (Duration::from_secs 60) call))
+  assert_eq! \-> r \-> 2
+
+test "a rate limit within max_wait is waited out on the executor clock"
+  n = Arc::new (std::sync::atomic::AtomicU32::new 0)
+  call = counted (n.clone ()) (Vec::from ([EqError::RateLimited 30 (.to_string "secondary rate limit")]))
+  r = id_effect::testing::expect_exit_success (id_effect::testing::run_test (patient (Duration::from_secs 60) call))
+  assert_eq! \-> r \-> 1
+
+test "a rate limit beyond max_wait, or a repository error, fails at once"
+  n = Arc::new (std::sync::atomic::AtomicU32::new 0)
+  call = counted (n.clone ()) (Vec::from ([EqError::RateLimited 3600 (.to_string "primary")]))
+  e = id_effect::testing::expect_exit_failure (id_effect::testing::run_test (patient (Duration::from_secs 60) call))
+  assert! \-> e.to_string () |> .contains "3600"
+  m = Arc::new (std::sync::atomic::AtomicU32::new 0)
+  repo = counted (m.clone ()) (Vec::from ([EqError::Repo (.to_string "404")]))
+  id_effect::testing::expect_exit_failure (id_effect::testing::run_test (patient (Duration::from_secs 60) repo))
+  assert_eq! \-> m.load std::sync::atomic::Ordering::SeqCst \-> 1

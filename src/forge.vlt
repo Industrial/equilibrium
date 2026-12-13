@@ -1,3 +1,519 @@
--- The Forge capability (GitHub): live via gh/GraphQL, Recording and DryRun doubles.
+-- The Forge capabilities (GitHub), live: `ForgeRead` and `ForgeWrite` over
+-- `gh api --include`, run through a `Runners` value (never directly). This
+-- file is thin effects: build the command, run it, classify the answer and
+-- decode it, all three pure in github.vlt.
 --
--- Owned by leaf-forge. Stub until that leaf lands.
+-- Every gh command gets a 30 s limit and, when the edge read a token, the
+-- token as GH_TOKEN (and nowhere else). Arguments are passed as `-f k=v`
+-- (raw strings: no `@file` reading, no number coercion), so no value is ever
+-- interpreted; `-F` only for literal booleans.
+--
+-- Every write is an *ensure* (caps.vlt): "already there" is success.
+
+import std::sync::Arc
+import std::time::{Duration, SystemTime, UNIX_EPOCH}
+import id_effect::{Effect, HNil, fail, sleep, succeed}
+import crate::caps::{ForgeRead, ForgeReader, ForgeWrite, ForgeWriter, Opened, PullDraft}
+import crate::error::{EqError, lifted}
+import crate::error::EqError::{Repo, Transient}
+import crate::github::{ARM, VIEWER, classify, decode_snapshot, first_opened, found, opened_of, plain, repo_of, rest_issue_of, snapshot_paths, snapshot_query, viewer_of, within}
+import crate::model::{Issue, RepoId, Snapshot, shown}
+import crate::run::{Cmd, Runners, tail_lines}
+
+-- The live forge: `gh` is the gh program, `token` the GitHub token (None:
+-- gh's own login), `label` the tracking issue's label. No Debug: it holds
+-- the token.
+export data Live { export runner Runners, export gh String, export token Option<String>, export label String }
+  deriving (Clone)
+
+-- How long one gh call may take.
+export const GH_LIMIT : u64 = 30
+
+-- How many times, and how far apart, a new fork is looked for.
+export const FORK_TRIES : u32 = 10
+export const FORK_PAUSE : u64 = 3
+
+-- The lines of an Actions log the agent's brief quotes.
+export const LOG_LINES : usize = 200
+
+-- A literal `()` argument reads as a zero-argument call.
+const UNIT : () = ()
+
+now_secs : u64
+now_secs = SystemTime::now () |> .duration_since UNIX_EPOCH |> .map (\d -> d.as_secs ()) |> .unwrap_or 0
+
+strings : &[&str] -> Vec<String>
+strings xs = xs.iter () |> .map (\s -> s.to_string ()) |> .collect
+
+-- `-f key=value`: a raw string field.
+field : &str -> &str -> Vec<String>
+field key value = .to_vec ([.to_string "-f", "#{key}=#{value}"])
+
+-- `repos/owner/name` and what follows.
+export repo_path : &RepoId -> &str -> String
+repo_path repo rest = "repos/#{repo.owner}/#{repo.name}#{rest}"
+
+-- `gh api --include args…`, with the token and the time limit.
+export gh_cmd : &Live -> Vec<String> -> Cmd
+gh_cmd l args =
+  mut all = strings (&["api", "--include"])
+  all.extend args
+  env = case &l.token of
+    Some t -> .to_vec ([(.to_string "GH_TOKEN", t.clone ())])
+    None -> Vec::new ()
+  Cmd { program = l.gh.clone (), args = all, cwd = None, env, timeout = Some (Duration::from_secs GH_LIMIT) }
+
+-- The call as a message names it: method and path, never the field values
+-- (bodies, queries).
+described : &[String] -> String
+described args =
+  words = args.iter () |> .take_while (\a -> a.as_str () != "-f" && a.as_str () != "-F") |> .cloned |> .collect : Vec<String>
+  "gh api #{words.join (" ")}"
+
+-- One call: run it, classify the answer; an error names the call.
+call : &Live -> Vec<String> -> Effect<String, EqError, HNil>
+call l args =
+  what = described (&args)
+  l.runner.0.run (gh_cmd l args) |> .flat_map (move \ran -> lifted (classify (&ran) (now_secs ()) |> .map_err (\e -> within (&what) e)))
+
+-- One call where a 404 is an answer (None).
+probe : &Live -> Vec<String> -> Effect<Option<String>, EqError, HNil>
+probe l args =
+  what = described (&args)
+  l.runner.0.run (gh_cmd l args) |> .flat_map (move \ran -> lifted (found (&ran) (now_secs ()) |> .map_err (\e -> within (&what) e)))
+
+-- `-X method path` and the fields.
+rest : &str -> String -> Vec<Vec<String>> -> Vec<String>
+rest method path fields =
+  mut args = .to_vec ([.to_string "-X", method.to_string (), path])
+  for f in fields
+    args.extend f
+  args
+
+graphql : &str -> Vec<Vec<String>> -> Vec<String>
+graphql query fields =
+  mut args = .to_vec ([.to_string "graphql"])
+  args.extend (field "query" query)
+  for f in fields
+    args.extend f
+  args
+
+-- "Already there" is success: a Conflict from an ensure is Ok.
+already : EqError -> Effect<(), EqError, HNil>
+already e =
+  case e of
+    EqError::Conflict _ -> succeed UNIT
+    other -> fail other
+
+-- ------------------------------------------------------------ reads
+
+viewer_live : &Live -> Effect<String, EqError, HNil>
+viewer_live l = call l (graphql VIEWER (Vec::new ())) |> .flat_map (\body -> lifted (viewer_of (&body)))
+
+-- The snapshot: one GraphQL query (S3), the root files plus `paths`.
+snapshot_live : &Live -> RepoId -> Vec<String> -> Effect<Snapshot, EqError, HNil>
+snapshot_live l repo paths =
+  all = snapshot_paths (&paths)
+  query = snapshot_query (&all) (&l.label)
+  args = graphql (&query) (.to_vec ([field "owner" (&repo.owner), field "name" (&repo.name)]))
+  call l args |> .flat_map (move \body -> lifted (decode_snapshot (&repo) (&all) (&body)))
+
+-- The end of a job's log, escape sequences removed. gh refuses to print a
+-- body with escape sequences unless told to.
+log_tail_live : &Live -> RepoId -> u64 -> Effect<String, EqError, HNil>
+log_tail_live l repo job =
+  path = repo_path (&repo) (&"/actions/jobs/#{job}/logs")
+  args = .to_vec ([.to_string "--allow-escape-sequences", path])
+  call l args |> .map (\log -> tail_lines (&plain (&log)) LOG_LINES)
+
+instance ForgeRead Live
+  viewer : &self -> Effect<String, EqError, HNil>
+  viewer self = viewer_live self
+  snapshot : &self -> RepoId -> Vec<String> -> Effect<Snapshot, EqError, HNil>
+  snapshot self repo paths = snapshot_live self repo paths
+  log_tail : &self -> RepoId -> u64 -> Effect<String, EqError, HNil>
+  log_tail self repo job = log_tail_live self repo job
+
+export reader : Live -> ForgeReader
+reader l = ForgeReader (Arc::new l)
+
+-- ------------------------------------------------------------ writes
+
+label_live : &Live -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
+label_live l repo name color description =
+  hex = color.trim_start_matches '#'
+  args = rest "POST" (repo_path (&repo) "/labels") (.to_vec ([field "name" (&name), field "color" hex, field "description" (&description)]))
+  call l args |> .map (\_ -> ()) |> .catch already
+
+issue_live : &Live -> RepoId -> Option<u64> -> String -> String -> Effect<Issue, EqError, HNil>
+issue_live l repo existing title body =
+  texts = .to_vec ([field "title" (&title), field "body" (&body)])
+  args = case existing of
+    Some n -> rest "PATCH" (repo_path (&repo) (&"/issues/#{n}")) texts
+    None ->
+      mut with_label = texts
+      with_label.push (field "labels[]" (&l.label))
+      rest "POST" (repo_path (&repo) "/issues") with_label
+  call l args |> .flat_map (\b -> lifted (rest_issue_of (&b)))
+
+-- `owner:branch`: a head in the same repository is qualified with its owner.
+export qualified_head : &RepoId -> &str -> String
+qualified_head repo head =
+  if head.contains ':'
+    head.to_string ()
+  else
+    "#{repo.owner}:#{head}"
+
+-- The open pull request whose head is `head`: the one a lost race made.
+open_for : Live -> RepoId -> String -> Effect<Opened, EqError, HNil>
+open_for l repo head =
+  wanted = qualified_head (&repo) (&head)
+  args = rest "GET" (repo_path (&repo) "/pulls") (.to_vec ([field "head" (&wanted), field "state" "open"]))
+  call (&l) args |> .flat_map (move \b -> lifted (first_opened (&b) |> .and_then (\o -> o.ok_or (Repo ("no open pull request from #{wanted}, yet GitHub says one exists")))))
+
+pull_live : &Live -> RepoId -> PullDraft -> Effect<Opened, EqError, HNil>
+pull_live l repo draft =
+  case draft.existing of
+    Some n ->
+      args = rest "PATCH" (repo_path (&repo) (&"/pulls/#{n}")) (.to_vec ([field "title" (&draft.title), field "body" (&draft.body)]))
+      call l args |> .flat_map (\b -> lifted (opened_of (&b)))
+    None -> create_pull l repo draft
+
+create_pull : &Live -> RepoId -> PullDraft -> Effect<Opened, EqError, HNil>
+create_pull l repo draft =
+  fields = .to_vec ([field "title" (&draft.title), field "head" (&draft.head), field "base" (&draft.base), field "body" (&draft.body), .to_vec ([.to_string "-F", .to_string "maintainer_can_modify=true"])])
+  args = rest "POST" (repo_path (&repo) "/pulls") fields
+  again = l.clone ()
+  head = draft.head.clone ()
+  call l args |> .flat_map (\b -> lifted (opened_of (&b))) |> .catch (move \e -> raced again repo head e)
+
+raced : Live -> RepoId -> String -> EqError -> Effect<Opened, EqError, HNil>
+raced l repo head e =
+  case e of
+    EqError::Conflict _ -> open_for l repo head
+    other -> fail other
+
+labels_live : &Live -> RepoId -> u64 -> Vec<String> -> Effect<(), EqError, HNil>
+labels_live l repo number labels =
+  if labels.is_empty ()
+    succeed UNIT
+  else
+    fields = labels.iter () |> .map (\x -> field "labels[]" x) |> .collect
+    call l (rest "POST" (repo_path (&repo) (&"/issues/#{number}/labels")) fields) |> .map (\_ -> ())
+
+body_live : &Live -> RepoId -> u64 -> String -> Effect<(), EqError, HNil>
+body_live l repo number body =
+  call l (rest "PATCH" (repo_path (&repo) (&"/pulls/#{number}")) (.to_vec ([field "body" (&body)]))) |> .map (\_ -> ())
+
+-- GitHub's refusal to arm a pull request that could merge right now: it is
+-- left open, never merged from here (vbump GH-314).
+export clean_refusal : &str -> bool
+clean_refusal why = why.contains "clean status"
+
+-- Auto-merge on already: nothing to do.
+export armed_already : &str -> bool
+armed_already why = why.to_lowercase ().contains "already enabled"
+
+left_alone : EqError -> Effect<(), EqError, HNil>
+left_alone e =
+  why = e.to_string ()
+  if clean_refusal (&why) || armed_already (&why)
+    succeed UNIT
+  else
+    fail e
+
+arm_live : &Live -> RepoId -> String -> Effect<(), EqError, HNil>
+arm_live l repo node =
+  shown_repo = shown (&repo)
+  call l (graphql ARM (.to_vec ([field "id" (&node)]))) |> .map (\_ -> ()) |> .catch left_alone |> .map_err (move \e -> within (&shown_repo) e)
+
+-- The fork, once GitHub has made it: GitHub answers the fork request at
+-- once and makes the repository later, so it is looked for `tries` times,
+-- FORK_PAUSE seconds apart (on the executor's clock).
+ready : Live -> RepoId -> u32 -> Effect<RepoId, EqError, HNil>
+ready l fork tries =
+  args = .to_vec ([repo_path (&fork) ""])
+  next = l.clone ()
+  probe (&l) args |> .flat_map (move \seen -> or_again next fork tries seen)
+
+or_again : Live -> RepoId -> u32 -> Option<String> -> Effect<RepoId, EqError, HNil>
+or_again l fork tries seen =
+  if seen.is_some ()
+    succeed fork
+  else if tries <= 1
+    fail (Transient ("the fork #{shown (&fork)} is not there yet"))
+  else
+    sleep (Duration::from_secs FORK_PAUSE) |> .flat_map (move \_ -> ready l fork (tries - 1))
+
+fork_live : &Live -> RepoId -> Effect<RepoId, EqError, HNil>
+fork_live l repo =
+  again = l.clone ()
+  call l (rest "POST" (repo_path (&repo) "/forks") (Vec::new ())) |> .flat_map (\b -> lifted (repo_of (&b))) |> .flat_map (move \fork -> ready again fork FORK_TRIES)
+
+release_live : &Live -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
+release_live l repo tag commit notes =
+  again = l.clone ()
+  probe l (.to_vec ([repo_path (&repo) (&"/releases/tags/#{tag}")])) |> .flat_map (move \seen -> release_unless again repo tag commit notes seen)
+
+release_unless : Live -> RepoId -> String -> String -> String -> Option<String> -> Effect<(), EqError, HNil>
+release_unless l repo tag commit notes seen =
+  if seen.is_some ()
+    succeed UNIT
+  else
+    fields = .to_vec ([field "tag_name" (&tag), field "target_commitish" (&commit), field "name" (&tag), field "body" (&notes)])
+    call (&l) (rest "POST" (repo_path (&repo) "/releases") fields) |> .map (\_ -> ()) |> .catch already
+
+instance ForgeWrite Live
+  ensure_label : &self -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
+  ensure_label self repo name color description = label_live self repo name color description
+  ensure_issue : &self -> RepoId -> Option<u64> -> String -> String -> Effect<Issue, EqError, HNil>
+  ensure_issue self repo existing title body = issue_live self repo existing title body
+  ensure_pull : &self -> RepoId -> PullDraft -> Effect<Opened, EqError, HNil>
+  ensure_pull self repo draft = pull_live self repo draft
+  add_labels : &self -> RepoId -> u64 -> Vec<String> -> Effect<(), EqError, HNil>
+  add_labels self repo number labels = labels_live self repo number labels
+  edit_body : &self -> RepoId -> u64 -> String -> Effect<(), EqError, HNil>
+  edit_body self repo number body = body_live self repo number body
+  arm_merge : &self -> RepoId -> String -> Effect<(), EqError, HNil>
+  arm_merge self repo node = arm_live self repo node
+  fork : &self -> RepoId -> Effect<RepoId, EqError, HNil>
+  fork self repo = fork_live self repo
+  release : &self -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
+  release self repo tag commit notes = release_live self repo tag commit notes
+
+export writer : Live -> ForgeWriter
+writer l = ForgeWriter (Arc::new l)
+
+-- ------------------------------------------------------------ test double
+
+-- A scripted Runner for tests: each reply is (needle, Ran); a command gets
+-- the first reply whose needle is in its arguments (joined by spaces). A
+-- reply that is not the last one for its needle is used once, so a script
+-- can answer the same call differently over time. Every command is recorded.
+-- Shared with registry.vlt's tests.
+#[cfg(test)]
+export data Scripted { export replies Arc<std::sync::Mutex<Vec<(String, crate::run::Ran)>>>, export calls Arc<std::sync::Mutex<Vec<Cmd>>> }
+  deriving (Clone, Default)
+
+#[cfg(test)]
+export scripted : Vec<(&str, crate::run::Ran)> -> Scripted
+scripted replies =
+  owned = replies |> .into_iter |> .map (\r -> (r.0.to_string (), r.1)) |> .collect
+  Scripted { replies = Arc::new (std::sync::Mutex::new owned), calls = Arc::default () }
+
+#[cfg(test)]
+reply_of : &Scripted -> Cmd -> crate::run::Ran
+reply_of s c =
+  line = c.args.join " "
+  mut ran = crate::run::Ran { code = 127, stdout = String::new (), stderr = "no script for: #{line}" }
+  if s.calls.lock () is Ok held
+    mut g = held
+    g.push c
+  if s.replies.lock () is Ok held
+    mut g = held
+    matching = g.iter () |> .filter (\r -> line.contains (r.0.as_str ())) |> .count
+    at = g.iter () |> .position (\r -> line.contains (r.0.as_str ()))
+    if at is Some i
+      ran := g[i].1.clone ()
+      if matching > 1
+        g.remove i
+  ran
+
+#[cfg(test)]
+instance crate::run::Runner Scripted
+  run : &self -> Cmd -> Effect<crate::run::Ran, EqError, HNil>
+  run self c =
+    s = self.clone ()
+    id_effect::suspend (move \-> succeed (reply_of (&s) c))
+
+-- Every command run so far.
+#[cfg(test)]
+export calls_of : &Scripted -> Vec<Cmd>
+calls_of s = s.calls.lock () |> .map (\g -> g.clone ()) |> .unwrap_or_default
+
+-- `gh api --include` output: a status line, a header, a blank line, the body.
+#[cfg(test)]
+export answer : u16 -> &str -> crate::run::Ran
+answer code body =
+  exit = if code / 100 == 2
+    0
+  else
+    1
+  crate::run::Ran { code = exit, stdout = "HTTP/2.0 #{code} Status\nContent-Type: application/json\n\n#{body}", stderr = String::new () }
+
+#[cfg(test)]
+live_over : &Scripted -> Live
+live_over s = Live { runner = Runners (Arc::new (s.clone ())), gh = .to_string "gh", token = Some (.to_string "t0ken"), label = .to_string "equilibrium" }
+
+#[cfg(test)]
+r_of : &Scripted -> Arc<dyn ForgeRead + Send + Sync>
+r_of s =
+  r = reader (live_over s)
+  r.0
+
+#[cfg(test)]
+w_of : &Scripted -> Arc<dyn ForgeWrite + Send + Sync>
+w_of s =
+  w = writer (live_over s)
+  w.0
+
+#[cfg(test)]
+here : RepoId
+here = crate::model::repo_id "o" "r"
+
+#[cfg(test)]
+lines_of : &Scripted -> Vec<String>
+lines_of s = calls_of s |> .iter |> .map (\c -> c.args.join " ") |> .collect
+
+#[cfg(test)]
+ok_of : given <A: Send + 'static> Effect<A, EqError, HNil> -> A
+ok_of eff =
+  case id_effect::testing::run_test eff |> .into_result of
+    Ok a -> a
+    Err cause -> panic! \-> "expected success, got #{cause:?}"
+
+#[cfg(test)]
+err_of : given <A: Send + 'static> Effect<A, EqError, HNil> -> String
+err_of eff =
+  case id_effect::testing::run_test eff |> .into_result of
+    Ok _ -> .to_string "Ok"
+    Err cause -> cause.fail_option () |> .map (\e -> crate::github::kind_of (&e)) |> .unwrap_or (.to_string "defect")
+
+test "a snapshot is one GraphQL call: variables as raw fields, the token, 30 s"
+  recorded = std::fs::read_to_string "tests/fixtures/github/snapshot-equilibrium.txt" |> .expect "fixture"
+  s = scripted (.to_vec ([("graphql", crate::run::Ran { code = 0, stdout = recorded, stderr = String::new () })]))
+  r = reader (live_over (&s))
+  snap = ok_of (r.0.snapshot (crate::model::repo_id "industrial" "equilibrium") (.to_vec ([.to_string "sub/Cargo.toml"])))
+  assert_eq! \-> snap.default_branch \-> "main"
+  calls = calls_of (&s)
+  assert_eq! \-> calls.len () \-> 1
+  c = &calls[0]
+  assert_eq! \-> c.program \-> "gh"
+  assert_eq! \-> (c.args[0].as_str (), c.args[1].as_str (), c.args[2].as_str ()) \-> ("api", "--include", "graphql")
+  assert! \-> c.args.contains (&.to_string "owner=industrial") && c.args.contains (&.to_string "name=equilibrium")
+  f9 = "f9: object(expression: \"HEAD:sub/Cargo.toml\")"
+  assert! \-> c.args.iter () |> .any (\a -> a.contains f9)
+  assert_eq! \-> c.env \-> .to_vec ([(.to_string "GH_TOKEN", .to_string "t0ken")])
+  assert_eq! \-> c.timeout \-> Some (Duration::from_secs 30)
+
+test "no token: gh's own login, no GH_TOKEN"
+  s = scripted (.to_vec ([("graphql", answer 200 "{\"data\":{\"viewer\":{\"login\":\"Me\"}}}")]))
+  l = Live { token = None, ...live_over (&s) }
+  rl = reader l
+  assert_eq! \-> ok_of (rl.0.viewer ()) \-> "me"
+  assert! \-> calls_of (&s) |> .first |> .map (\c -> c.env.is_empty ()) |> .unwrap_or false
+
+test "a rate-limited or failed read keeps its kind, named by the call"
+  spent = crate::run::Ran { code = 1, stdout = .to_string "HTTP/2.0 403 Forbidden\nX-Ratelimit-Remaining: 0\nX-Ratelimit-Reset: 1\n\n{\"message\":\"API rate limit exceeded\"}", stderr = String::new () }
+  s = scripted (.to_vec ([("graphql", spent)]))
+  assert_eq! \-> err_of (r_of (&s) |> .snapshot (here ()) (Vec::new ())) \-> "RateLimited 1"
+  down = scripted (.to_vec ([("graphql", crate::run::Ran { code = 1, stdout = String::new (), stderr = .to_string "error connecting to api.github.com" })]))
+  assert_eq! \-> err_of (r_of (&down) |> .viewer ()) \-> "Transient"
+
+test "the log tail: the job's log, escape sequences gone, its last lines"
+  log = (0 .. 250) |> .map (\i -> "\u{1b}[36mline #{i}\u{1b}[0m") |> .collect : Vec<String>
+  s = scripted (.to_vec ([("actions/jobs/42/logs", crate::run::Ran { code = 0, stdout = "HTTP/1.1 200 OK\nContent-Type: text/plain\n\n#{log.join ("\n")}", stderr = String::new () })]))
+  tail = ok_of (r_of (&s) |> .log_tail (here ()) 42)
+  assert_eq! \-> tail.lines () |> .count \-> 200
+  assert! \-> tail.starts_with "line 50\n" && tail.ends_with "line 249"
+  assert! \-> lines_of (&s) |> .first |> .map (\l -> l.contains "--allow-escape-sequences repos/o/r/actions/jobs/42/logs") |> .unwrap_or false
+
+test "a label that exists already is success"
+  exists = "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"Label\",\"code\":\"already_exists\",\"field\":\"name\"}]}"
+  s = scripted (.to_vec ([("labels", answer 422 exists)]))
+  ok_of (w_of (&s) |> .ensure_label (here ()) (.to_string "equilibrium") (.to_string "#0e8a16") (.to_string "managed"))
+  line = lines_of (&s) |> .remove 0
+  assert_eq! \-> line \-> "api --include -X POST repos/o/r/labels -f name=equilibrium -f color=0e8a16 -f description=managed"
+  bad = scripted (.to_vec ([("labels", answer 422 "{\"message\":\"Validation Failed\"}")]))
+  assert_eq! \-> err_of (w_of (&bad) |> .ensure_label (here ()) (.to_string "x") (.to_string "fff") (.to_string "")) \-> "Repo"
+
+test "an issue is refreshed when it exists, else created with the label"
+  issue = "{\"number\":3,\"html_url\":\"https://github.com/o/r/issues/3\",\"body\":\"b\"}"
+  s = scripted (.to_vec ([("issues", answer 201 issue)]))
+  w = writer (live_over (&s))
+  made = ok_of (w.0.ensure_issue (here ()) None (.to_string "Update dependencies") (.to_string "b"))
+  assert_eq! \-> made.number \-> 3
+  ok_of (w.0.ensure_issue (here ()) (Some 3) (.to_string "t") (.to_string "b"))
+  lines = lines_of (&s)
+  assert_eq! \-> lines[0] \-> "api --include -X POST repos/o/r/issues -f title=Update dependencies -f body=b -f labels[]=equilibrium"
+  assert_eq! \-> lines[1] \-> "api --include -X PATCH repos/o/r/issues/3 -f title=t -f body=b"
+
+#[cfg(test)]
+draft : Option<u64> -> PullDraft
+draft existing = PullDraft { base = .to_string "main", head = .to_string "equilibrium/update", title = .to_string "t", body = .to_string "@not-a-file", existing }
+
+test "a pull request is created; one that exists already is found and returned"
+  pull = "{\"number\":9,\"node_id\":\"PR_9\",\"html_url\":\"https://github.com/o/r/pull/9\"}"
+  s = scripted (.to_vec ([("-X POST repos/o/r/pulls", answer 201 pull)]))
+  opened = ok_of (w_of (&s) |> .ensure_pull (here ()) (draft None))
+  assert_eq! \-> opened \-> Opened { number = 9, node = .to_string "PR_9", url = .to_string "https://github.com/o/r/pull/9" }
+  assert_eq! \-> lines_of (&s) |> .remove 0 \-> "api --include -X POST repos/o/r/pulls -f title=t -f head=equilibrium/update -f base=main -f body=@not-a-file -F maintainer_can_modify=true"
+  exists = "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"PullRequest\",\"code\":\"custom\",\"message\":\"A pull request already exists for o:equilibrium/update.\"}]}"
+  listed = "[{\"number\":8,\"node_id\":\"PR_8\",\"html_url\":\"u8\"}]"
+  raced = scripted (.to_vec ([("-X POST repos/o/r/pulls", answer 422 exists), ("-X GET repos/o/r/pulls", answer 200 listed)]))
+  found_one = ok_of (w_of (&raced) |> .ensure_pull (here ()) (draft None))
+  assert_eq! \-> found_one.number \-> 8
+  assert_eq! \-> lines_of (&raced) |> .remove 1 \-> "api --include -X GET repos/o/r/pulls -f head=o:equilibrium/update -f state=open"
+  gone = scripted (.to_vec ([("-X POST repos/o/r/pulls", answer 422 exists), ("-X GET repos/o/r/pulls", answer 200 "[]")]))
+  assert_eq! \-> err_of (w_of (&gone) |> .ensure_pull (here ()) (draft None)) \-> "Repo"
+
+test "an existing pull request is refreshed; labels and body are edited"
+  pull = "{\"number\":9,\"node_id\":\"PR_9\",\"html_url\":\"u\"}"
+  s = scripted (.to_vec ([("pulls/9", answer 200 pull), ("issues/9/labels", answer 200 "[]")]))
+  w = writer (live_over (&s))
+  refreshed = ok_of (w.0.ensure_pull (here ()) (draft (Some 9)))
+  assert_eq! \-> refreshed.number \-> 9
+  ok_of (w.0.add_labels (here ()) 9 (.to_vec ([.to_string "a", .to_string "equilibrium:needs-human"])))
+  ok_of (w.0.add_labels (here ()) 9 (Vec::new ()))
+  ok_of (w.0.edit_body (here ()) 9 (.to_string "new"))
+  lines = lines_of (&s)
+  assert_eq! \-> lines.len () \-> 3
+  assert_eq! \-> lines[0] \-> "api --include -X PATCH repos/o/r/pulls/9 -f title=t -f body=@not-a-file"
+  assert_eq! \-> lines[1] \-> "api --include -X POST repos/o/r/issues/9/labels -f labels[]=a -f labels[]=equilibrium:needs-human"
+  assert_eq! \-> lines[2] \-> "api --include -X PATCH repos/o/r/pulls/9 -f body=new"
+
+#[cfg(test)]
+gql_error : &str -> crate::run::Ran
+gql_error message = crate::run::Ran { code = 1, stdout = "HTTP/2.0 200 OK\n\n{\"data\":null,\"errors\":[{\"type\":\"UNPROCESSABLE\",\"message\":\"#{message}\"}]}", stderr = message.to_string () }
+
+test "auto-merge is armed by the squash mutation; a clean or armed pull request is left alone; never merged"
+  s = scripted (.to_vec ([("graphql", answer 200 "{\"data\":{\"enablePullRequestAutoMerge\":{\"clientMutationId\":null}}}")]))
+  ok_of (w_of (&s) |> .arm_merge (here ()) (.to_string "PR_9"))
+  c = calls_of (&s) |> .remove 0
+  mutation = "query=mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) { clientMutationId } }"
+  assert! \-> c.args.contains (&mutation.to_string ()) && c.args.contains (&.to_string "id=PR_9")
+  clean = scripted (.to_vec ([("graphql", gql_error "Pull request is in clean status")]))
+  ok_of (w_of (&clean) |> .arm_merge (here ()) (.to_string "PR_9"))
+  on = scripted (.to_vec ([("graphql", gql_error "Pull request Auto merge is already enabled")]))
+  ok_of (w_of (&on) |> .arm_merge (here ()) (.to_string "PR_9"))
+  denied = scripted (.to_vec ([("graphql", gql_error "Resource not accessible by integration")]))
+  assert_eq! \-> err_of (w_of (&denied) |> .arm_merge (here ()) (.to_string "PR_9")) \-> "Repo"
+  for sc in .to_vec ([s, clean, on, denied])
+    assert! \-> !(lines_of (&sc) |> .iter |> .any (\l -> l.contains "merge" && !(l.contains "enablePullRequestAutoMerge")))
+
+test "a fork is looked for until GitHub has made it, on the executor's clock"
+  forked = "{\"full_name\":\"Me/r\"}"
+  s = scripted (.to_vec ([("/forks", answer 202 forked), ("repos/me/r", answer 404 "{\"message\":\"Not Found\"}"), ("repos/me/r", answer 404 "{\"message\":\"Not Found\"}"), ("repos/me/r", answer 200 forked)]))
+  started = std::time::Instant::now ()
+  fork = ok_of (w_of (&s) |> .fork (here ()))
+  assert_eq! \-> fork \-> crate::model::repo_id "me" "r"
+  assert! \-> started.elapsed () < Duration::from_secs 2
+  lines = lines_of (&s)
+  assert_eq! \-> lines.len () \-> 4
+  assert_eq! \-> lines[0] \-> "api --include -X POST repos/o/r/forks"
+  assert_eq! \-> lines[3] \-> "api --include repos/me/r"
+  never = scripted (.to_vec ([("/forks", answer 202 forked), ("repos/me/r", answer 404 "{}")]))
+  assert_eq! \-> err_of (w_of (&never) |> .fork (here ())) \-> "Transient"
+  assert_eq! \-> lines_of (&never) |> .len \-> 11
+
+test "a release is made only when its tag has none"
+  s = scripted (.to_vec ([("releases/tags/v1.2.0", answer 200 "{\"id\":1}")]))
+  w = writer (live_over (&s))
+  ok_of (w.0.release (here ()) (.to_string "v1.2.0") (.to_string "abc") (.to_string "notes"))
+  assert_eq! \-> lines_of (&s) |> .len \-> 1
+  fresh = scripted (.to_vec ([("releases/tags/v1.2.0", answer 404 "{\"message\":\"Not Found\"}"), ("-X POST repos/o/r/releases", answer 201 "{\"id\":2}")]))
+  ok_of (w_of (&fresh) |> .release (here ()) (.to_string "v1.2.0") (.to_string "abc") (.to_string "notes"))
+  lines = lines_of (&fresh)
+  assert_eq! \-> lines[1] \-> "api --include -X POST repos/o/r/releases -f tag_name=v1.2.0 -f target_commitish=abc -f name=v1.2.0 -f body=notes"
+  denied = scripted (.to_vec ([("releases/tags/v1.2.0", answer 401 "{\"message\":\"Bad credentials\"}")]))
+  assert_eq! \-> err_of (w_of (&denied) |> .release (here ()) (.to_string "v1.2.0") (.to_string "abc") (.to_string "notes")) \-> "Auth"

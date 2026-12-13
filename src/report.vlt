@@ -1,0 +1,207 @@
+-- What equilibrium prints: pure renderings of values the pass already holds,
+-- so `--json` and the text can never disagree (both come from one value),
+-- and `plan` prints exactly the actions `reconcile` would perform (AC6).
+
+import crate::model::{Action, Note, Plan, RepoId, World, can_push, latest, shown, snapshot_of}
+import crate::planner::{Analysis, Member}
+import crate::executor::{Outcome, Status, kind_of}
+import crate::graph::dot
+
+-- One member's line in `status`.
+export data Row
+  { export repo String
+  , export role String
+  , export release String
+  , export state String
+  , export behind Vec<String>
+  , export pull String
+  }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+role_of : &World -> &Analysis -> &RepoId -> String
+role_of w a r =
+  case snapshot_of w r of
+    None -> .to_string "unreadable"
+    Some s -> role_text (can_push s.permission) (crate::graph::dependencies_of (&a.graph) r |> .is_empty)
+
+role_text : bool -> bool -> String
+role_text push no_deps =
+  if push
+    .to_string "owned"
+  else if no_deps
+    .to_string "upstream"
+  else
+    .to_string "downstream"
+
+behind_of : &Analysis -> &RepoId -> Vec<String>
+behind_of a r = a.behind.iter () |> .filter (\b -> &b.0.dependee == r) |> .map (\b -> behind_line (&b.0) (&b.1)) |> .collect
+
+behind_line : &crate::model::Edge -> &semver::Version -> String
+behind_line e to =
+  from = e.dep.pinned |> .as_ref |> .map (\v -> v.to_string ()) |> .unwrap_or (.to_string "?")
+  "#{e.dep.name} #{from} → #{to} (#{shown (&e.dependency)})"
+
+state_of : &Analysis -> &RepoId -> &[String] -> String
+state_of a r behind =
+  if crate::graph::in_cycle (&a.graph) |> .contains r
+    .to_string "in a cycle"
+  else if a.settled.contains r
+    .to_string "settled"
+  else if behind.is_empty ()
+    .to_string "waiting"
+  else
+    .to_string "behind"
+
+pull_of : &World -> &RepoId -> String
+pull_of w r =
+  case snapshot_of w r |> .and_then (\s -> crate::model::newest_pull (&s)) of
+    None -> String::new ()
+    Some p -> "#{p.url} (#{p.state:?}, CI #{p.ci:?})"
+
+export rows : &[Member] -> &World -> &Analysis -> Vec<Row>
+rows members w a = members.iter () |> .map (\m -> row_of w a (&m.repo)) |> .collect
+
+row_of : &World -> &Analysis -> &RepoId -> Row
+row_of w a r =
+  behind = behind_of a r
+  release = snapshot_of w r |> .and_then (\s -> latest (&s)) |> .map (\x -> x.tag) |> .unwrap_or (.to_string "-")
+  Row { repo = shown r, role = role_of w a r, release, state = state_of a r (&behind), behind, pull = pull_of w r }
+
+-- `status` as text: one line per member, its drift under it.
+export status_text : &[Row] -> &[Note] -> String
+status_text rows notes =
+  mut out = String::new ()
+  for r in rows
+    out.push_str (&row_line r)
+    for b in r.behind.iter ()
+      out.push_str ("    behind: #{b}\n" |> .as_str)
+  for n in notes
+    out.push_str ("note: #{note_text n}\n" |> .as_str)
+  settled = rows.iter () |> .filter (\r -> r.state == "settled") |> .count
+  out.push_str ("#{settled}/#{rows.len ()} settled\n" |> .as_str)
+  out
+
+row_line : &Row -> String
+row_line r =
+  pull = if r.pull.is_empty ()
+    String::new ()
+  else
+    "  #{r.pull}"
+  "#{r.repo}  #{r.role}  #{r.release}  #{r.state}#{pull}\n"
+
+export dot_of : &Analysis -> String
+dot_of a = dot (&a.graph)
+
+export note_text : &Note -> String
+note_text n =
+  case n of
+    Note::Waiting { repo, on } -> "#{shown repo} waits on #{names on}"
+    Note::CiRunning { repo, pull } -> "#{shown repo}##{pull}: CI running"
+    Note::TheirTurn { repo, pull } -> "#{shown repo}##{pull}: with its maintainers"
+    Note::Declined { repo, pull } -> "#{shown repo}##{pull}: declined; waits for the next release"
+    Note::Handed { repo, pull } -> "#{shown repo}##{pull}: with a human"
+    Note::Cycle { path } -> "cycle: #{cycle_text path}"
+    Note::Unpinned { repo, dep, why } -> "#{shown repo}: #{dep}: #{why}"
+    Note::Unreadable { repo, why } -> "#{shown repo}: unreadable: #{why}"
+    Note::Archived { repo } -> "#{shown repo}: archived"
+
+names : &[RepoId] -> String
+names rs = rs.iter () |> .map shown |> .collect : Vec<String> |> .join ", "
+
+cycle_text : &[RepoId] -> String
+cycle_text path =
+  mut parts = path.iter () |> .map shown |> .collect : Vec<String>
+  if path.first () is Some first
+    parts.push (shown first)
+  parts.join " → "
+
+export action_text : &Action -> String
+action_text a =
+  case a of
+    Action::Update { repo, target, fork, pull, .. } -> "#{shown repo}: #{update_verb (*fork) (pull.is_some ())} #{bumps_text target}"
+    Action::ArmMerge { repo, pull } -> "#{shown repo}##{pull.number}: arm auto-merge"
+    Action::Fix { repo, pull, attempt, .. } -> "#{shown repo}##{pull.number}: agent attempt #{attempt}"
+    Action::NeedsHuman { repo, pull, why } -> "#{shown repo}##{pull.number}: hand to a human (#{why})"
+    Action::Publish { repo, tag, .. } -> "#{shown repo}: release #{tag}"
+
+update_verb : bool -> bool -> String
+update_verb fork rewrite =
+  if rewrite
+    .to_string "rewrite the pull request:"
+  else if fork
+    .to_string "open a pull request from a fork:"
+  else
+    .to_string "open a pull request:"
+
+bumps_text : &crate::model::Target -> String
+bumps_text t = t.bumps.iter () |> .map (\b -> "#{b.dep.name} → #{b.tag}") |> .collect : Vec<String> |> .join ", "
+
+-- `plan` (and `reconcile --dry-run`) as text.
+export plan_text : &Plan -> String
+plan_text p =
+  mut out = String::new ()
+  if p.actions.is_empty ()
+    out.push_str "nothing to do\n"
+  for a in p.actions.iter ()
+    out.push_str ("#{action_text a}\n" |> .as_str)
+  for n in p.notes.iter ()
+    out.push_str ("note: #{note_text n}\n" |> .as_str)
+  out
+
+export outcome_text : &Outcome -> String
+outcome_text o =
+  case &o.status of
+    Status::Done what -> "#{shown (&o.repo)}: #{o.kind}: #{what}"
+    Status::Failed why -> "#{shown (&o.repo)}: #{o.kind} failed: #{why}"
+    Status::Bug why -> "#{shown (&o.repo)}: #{o.kind}: BUG: #{why}"
+
+export outcomes_text : &[Outcome] -> String
+outcomes_text os =
+  mut out = String::new ()
+  for o in os
+    out.push_str ("#{outcome_text o}\n" |> .as_str)
+  out
+
+-- ------------------------------------------------------------ JSON
+
+export status_json : &[Row] -> &[Note] -> String
+status_json rows notes =
+  rendered = rows.iter () |> .map row_json |> .collect : Vec<serde_json::Value>
+  texts = notes.iter () |> .map note_text |> .collect : Vec<String>
+  pretty (serde_json::Value::Object (object_of rendered texts))
+
+export plan_json : &Plan -> String
+plan_json p =
+  actions = p.actions.iter () |> .map action_text |> .collect : Vec<String>
+  kinds = p.actions.iter () |> .map kind_of |> .collect : Vec<String>
+  notes = p.notes.iter () |> .map note_text |> .collect : Vec<String>
+  pretty (plan_value actions kinds notes)
+
+rust """
+  fn row_json(r: &Row) -> serde_json::Value {
+      serde_json::json!({
+          "repo": r.repo, "role": r.role, "release": r.release,
+          "state": r.state, "behind": r.behind, "pull": r.pull,
+      })
+  }
+
+  fn object_of(rows: Vec<serde_json::Value>, notes: Vec<String>) -> serde_json::Map<String, serde_json::Value> {
+      let mut m = serde_json::Map::new();
+      m.insert("repositories".into(), serde_json::Value::Array(rows));
+      m.insert("notes".into(), serde_json::json!(notes));
+      m
+  }
+
+  fn plan_value(actions: Vec<String>, kinds: Vec<String>, notes: Vec<String>) -> serde_json::Value {
+      let listed: Vec<serde_json::Value> = actions
+          .into_iter()
+          .zip(kinds)
+          .map(|(text, kind)| serde_json::json!({ "kind": kind, "action": text }))
+          .collect();
+      serde_json::json!({ "actions": listed, "notes": notes })
+  }
+
+  fn pretty(v: serde_json::Value) -> String {
+      serde_json::to_string_pretty(&v).unwrap_or_default()
+  }
+"""

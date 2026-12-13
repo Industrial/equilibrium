@@ -32,6 +32,7 @@ macro_rules! voltaic {
 voltaic!(error);
 voltaic!(model);
 voltaic!(run);
+voltaic!(caps);
 
 // One owner each (see docs/plan.md): parallel work never shares a file.
 voltaic!(config);
@@ -40,9 +41,25 @@ voltaic!(graph);
 voltaic!(proc);
 voltaic!(git);
 voltaic!(forge);
+voltaic!(github);
+voltaic!(registry);
 voltaic!(sim);
+voltaic!(marker);
+voltaic!(fix);
+voltaic!(policy);
+voltaic!(cli);
+voltaic!(agent);
+voltaic!(out);
+voltaic!(eco);
+voltaic!(eco_cargo);
+voltaic!(eco_nix);
+voltaic!(eco_npm);
+voltaic!(eco_uv);
+voltaic!(planner);
+voltaic!(executor);
+voltaic!(observe);
+voltaic!(report);
+voltaic!(pass);
 
-// Wave-0 spikes; each moves into its owner's module and this goes away.
-voltaic!(spike);
 
 voltaic!(app);

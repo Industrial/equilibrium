@@ -1,0 +1,728 @@
+-- GitHub, pure: the text of every query, what a `gh api --include` answer
+-- means (classify), and the answers decoded into model.vlt's values. Strings
+-- in, values out; forge.vlt runs the commands. Nothing past these decoders
+-- sees a serde_json `Value`.
+--
+-- Markers are not parsed here: a Pull keeps its `body` and `marker = None`;
+-- the planner reads markers from the body (marker.vlt).
+
+import serde_json::Value
+import semver::Version
+import crate::caps::Opened
+import crate::error::EqError
+import crate::error::EqError::{Auth, Conflict, RateLimited, Repo, Transient}
+import crate::model::{Check, Ci, Commit, Issue, Permission, Pull, PullState, Release, RepoId, Snapshot, parse_repo_id, shown}
+import crate::run::{Ran, tail_lines}
+
+-- equilibrium's branch, in every repository it updates.
+export const BRANCH : &str = "equilibrium/update"
+
+-- The files every snapshot reads at the root of the default branch.
+export const ROOT_FILES : [&str; 9] = ["Cargo.toml", "Cargo.lock", "flake.nix", "flake.lock", "package.json", "package-lock.json", "bun.lock", "pyproject.toml", "uv.lock"]
+
+-- How long to wait when GitHub says "rate limited" and not until when.
+export const DEFAULT_WAIT : u64 = 60
+
+-- ------------------------------------------------------------ queries
+
+export const VIEWER : &str = "query { viewer { login } }"
+
+-- GitHub's auto-merge, armed by GraphQL: squash. Never `gh pr merge`: on a
+-- pull request that is mergeable already (CLEAN) that merges on the spot.
+-- This mutation refuses a clean pull request instead (vbump GH-314).
+export const ARM : &str = "mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) { clientMutationId } }"
+
+const HISTORY : &str = "defaultBranchRef { name target { oid ... on Commit { history(first: 50) { nodes { oid messageHeadline messageBody } } } } }"
+
+const RELEASES : &str = "releases(first: 30, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { tagName isDraft isPrerelease tagCommit { oid } } }"
+
+const BRANCH_REF : &str = "branch: ref(qualifiedName: \"refs/heads/equilibrium/update\") { target { oid } }"
+
+const PULLS : &str = "pullRequests(headRefName: \"equilibrium/update\", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number id url state body headRepositoryOwner { login } headRefOid autoMergeRequest { enabledAt } labels(first: 20) { nodes { name } } mergeCommit { oid } commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 50) { nodes { __typename ... on CheckRun { name conclusion detailsUrl databaseId } ... on StatusContext { context state targetUrl } } } } } } } } }"
+
+-- The paths a snapshot reads: the root files, then `paths`, each once.
+export snapshot_paths : &[String] -> Vec<String>
+snapshot_paths paths =
+  mut out = ROOT_FILES.iter () |> .map (\s -> s.to_string ()) |> .collect : Vec<String>
+  for p in paths
+    if !(out.contains p)
+      out.push (p.clone ())
+  out
+
+-- `s` as a GraphQL string literal.
+export quoted : &str -> String
+quoted s =
+  mut out = String::from "\""
+  for c in s.chars ()
+    case c of
+      '"' -> out.push_str "\\\""
+      '\\' -> out.push_str "\\\\"
+      '\n' -> out.push_str "\\n"
+      _ -> out.push c
+  out.push '"'
+  out
+
+-- One aliased blob per path: `f0`, `f1`, … (an alias cannot hold `.`, `-` or
+-- `/`), mapped back by index in `decode_snapshot`.
+file_fields : &[String] -> String
+file_fields paths =
+  mut out = String::new ()
+  mut i = 0 : usize
+  for p in paths
+    spec = "HEAD:#{p}"
+    expr = quoted (&spec)
+    field = "f#{i}: object(expression: #{expr}) { ... on Blob { text } } "
+    out.push_str (&field)
+    i := i + 1
+  out
+
+-- The one query a snapshot is (S3): `$owner` and `$name` are variables;
+-- `paths` are `snapshot_paths`; `label` names the tracking issue's label.
+export snapshot_query : &[String] -> &str -> String
+snapshot_query paths label =
+  files = file_fields paths
+  wanted = quoted label
+  issues = "issues(labels: [#{wanted}], states: OPEN, first: 1, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number url body } }"
+  "query($owner: String!, $name: String!) { rateLimit { cost remaining } repository(owner: $owner, name: $name) { viewerPermission isArchived #{HISTORY} #{files}#{RELEASES} #{BRANCH_REF} #{PULLS} #{issues} } }"
+
+-- ------------------------------------------------------------ answers
+
+-- What `gh api --include` printed: the status line, the headers (names
+-- lowercased), a blank line, then the body. Output that does not start with
+-- `HTTP/` has no status, and is all body.
+export data Response { export status Option<u16>, export headers Vec<(String, String)>, export body String }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- Where the blank line after the headers starts and ends.
+blank_at : &str -> Option<(usize, usize)>
+blank_at out =
+  mut pos = 0
+  mut found = None : Option<(usize, usize)>
+  for line in out.split_inclusive '\n'
+    if found.is_none () && line.trim ().is_empty ()
+      found := Some ((pos, pos + line.len ()))
+    pos := pos + line.len ()
+  found
+
+status_of : &str -> Option<u16>
+status_of line = line.split_whitespace () |> .nth 1 |> .and_then (\c -> c.parse () |> .ok ())
+
+header_of : &str -> Option<(String, String)>
+header_of line =
+  (k, v) = (line.split_once ':')?
+  Some ((k.trim ().to_lowercase (), v.trim ().to_string ()))
+
+export response_of : &str -> Response
+response_of out =
+  if !(out.starts_with "HTTP/")
+    Response { status = None, headers = Vec::new (), body = out.to_string () }
+  else
+    cut = blank_at out |> .unwrap_or ((out.len (), out.len ()))
+    head = &out[0 .. cut.0]
+    lines = head.lines () |> .collect : Vec<&str>
+    status = lines.first () |> .and_then (\l -> status_of l)
+    headers = lines.iter () |> .skip 1 |> .filter_map (\l -> header_of l) |> .collect
+    Response { status, headers, body = out[cut.1 .. out.len ()].to_string () }
+
+-- A header's value, by name (any case).
+export header : &Response -> &str -> Option<String>
+header r name =
+  wanted = name.to_lowercase ()
+  r.headers.iter () |> .find (\h -> h.0 == wanted) |> .map (\h -> h.1.clone ())
+
+json_of : &str -> Result<Value, EqError>
+json_of body = serde_json::from_str body |> .map_err (\e -> Repo ("GitHub answered something that is not JSON: #{e}"))
+
+-- The `message` of a JSON error body, or the start of the body.
+said : &Response -> u16 -> String
+said r code =
+  parsed = serde_json::from_str (&r.body) : Result<Value, serde_json::Error>
+  message = parsed |> .ok () |> .and_then (\v -> v.get "message" |> .and_then (\m -> m.as_str ()) |> .map (\m -> m.to_string ()))
+  case message of
+    Some m -> "HTTP #{code}: #{m}"
+    None ->
+      start = r.body.chars () |> .take 300 |> .collect : String
+      "HTTP #{code}: #{start}"
+
+-- The GraphQL errors in a body: (type, message) each.
+gql_errors : &str -> Vec<(String, String)>
+gql_errors body =
+  parsed = serde_json::from_str body : Result<Value, serde_json::Error>
+  case parsed of
+    Err _ -> Vec::new ()
+    Ok v ->
+      listed = v.get "errors" |> .and_then (\e -> e.as_array ()) |> .cloned |> .unwrap_or_default
+      listed.iter () |> .map (\e -> (text_of e "type", text_of e "message")) |> .collect
+
+-- Seconds until the primary limit resets (at least 1), when the headers say
+-- it is spent.
+spent_for : &Response -> u64 -> Option<u64>
+spent_for r now =
+  remaining = header r "x-ratelimit-remaining"
+  if remaining.as_deref () != Some "0"
+    None
+  else
+    reset = header r "x-ratelimit-reset" |> .and_then (\t -> t.parse () |> .ok ()) : Option<u64>
+    wait = reset |> .map (\t -> t.saturating_sub now) |> .unwrap_or DEFAULT_WAIT
+    Some (wait.max 1)
+
+-- A 2xx: the body, unless GraphQL says it failed.
+succeeded : &Response -> u64 -> Result<String, EqError>
+succeeded r now =
+  errs = gql_errors (&r.body)
+  if errs.is_empty ()
+    Ok (r.body.clone ())
+  else
+    messages = errs.iter () |> .map (\e -> e.1.clone ()) |> .collect : Vec<String>
+    why = messages.join "; "
+    if errs.iter () |> .any (\e -> e.0 == "RATE_LIMITED")
+      wait = spent_for r now |> .unwrap_or DEFAULT_WAIT
+      Err (RateLimited wait ("GraphQL: #{why}"))
+    else
+      Err (Repo ("GraphQL: #{why}"))
+
+-- A 403 or 429: rate limited (primary, Retry-After, or secondary), else
+-- forbidden.
+limited : &Response -> u16 -> u64 -> Result<String, EqError>
+limited r code now =
+  why = said r code
+  retry = header r "retry-after" |> .and_then (\t -> t.parse () |> .ok ()) : Option<u64>
+  secondary = r.body.to_lowercase ().contains "secondary rate limit"
+  if spent_for r now is Some wait
+    Err (RateLimited wait why)
+  else if retry is Some n
+    Err (RateLimited (n.max 1) why)
+  else if secondary || code == 429
+    Err (RateLimited DEFAULT_WAIT why)
+  else
+    Err (Repo ("forbidden: #{why}"))
+
+-- A 422: "already exists" is someone (or an earlier pass) having made it.
+unprocessable : &Response -> Result<String, EqError>
+unprocessable r =
+  why = said r 422
+  if r.body.contains "already exists" || r.body.contains "already_exists"
+    Err (Conflict why)
+  else
+    Err (Repo (why))
+
+answered : &Response -> u16 -> u64 -> Result<String, EqError>
+answered r code now =
+  if code / 100 == 2
+    succeeded r now
+  else if code == 401
+    Err (Auth (said r code))
+  else if code == 403 || code == 429
+    limited r code now
+  else if code == 404
+    Err (Repo ("not found: #{said r code}"))
+  else if code == 409
+    Err (Conflict (said r code))
+  else if code == 422
+    unprocessable r
+  else if code >= 500
+    Err (Transient (said r code))
+  else
+    Err (Repo (said r code))
+
+-- No answer at all: gh exited before GitHub said anything (it could not
+-- connect: DNS, TLS, a reset).
+unanswered : &Ran -> Result<String, EqError>
+unanswered ran =
+  if ran.code == 0
+    Ok (ran.stdout.clone ())
+  else
+    tail = tail_lines (&ran.stderr) 5
+    Err (Transient ("gh exited #{ran.code} with no answer from GitHub: #{tail}"))
+
+-- What one `gh api --include` run means (S5): the body, or the error by what
+-- the caller does next (error.vlt). `now` is Unix seconds, for the wait until
+-- `x-ratelimit-reset`.
+export classify : &Ran -> u64 -> Result<String, EqError>
+classify ran now =
+  r = response_of (&ran.stdout)
+  case r.status of
+    None -> unanswered ran
+    Some code -> answered (&r) code now
+
+-- Like classify, but a 404 is an answer: None.
+export found : &Ran -> u64 -> Result<Option<String>, EqError>
+found ran now =
+  r = response_of (&ran.stdout)
+  if r.status == Some 404
+    Ok None
+  else
+    classify ran now |> .map (\b -> Some b)
+
+-- `e`, its message prefixed with what was being done.
+export within : &str -> EqError -> EqError
+within what e =
+  case e of
+    EqError::Transient m -> Transient ("#{what}: #{m}")
+    EqError::RateLimited s m -> RateLimited s ("#{what}: #{m}")
+    EqError::Auth m -> Auth ("#{what}: #{m}")
+    EqError::Repo m -> Repo ("#{what}: #{m}")
+    EqError::Conflict m -> Conflict ("#{what}: #{m}")
+    other -> other
+
+-- An error's kind, with the wait of a rate limit: `Repo`, `RateLimited 60`.
+-- For tests and doubles that compare dispositions, not messages.
+export kind_of : &EqError -> String
+kind_of e =
+  case e of
+    EqError::Usage _ -> .to_string "Usage"
+    EqError::Config _ -> .to_string "Config"
+    EqError::Auth _ -> .to_string "Auth"
+    EqError::Transient _ -> .to_string "Transient"
+    EqError::RateLimited s _ -> "RateLimited #{s}"
+    EqError::Repo _ -> .to_string "Repo"
+    EqError::Conflict _ -> .to_string "Conflict"
+    EqError::Agent _ -> .to_string "Agent"
+    EqError::Command _ -> .to_string "Command"
+
+#[cfg(test)]
+failed_as : Result<String, EqError> -> String
+failed_as r =
+  case r of
+    Ok body -> "Ok #{body}"
+    Err e -> kind_of (&e)
+
+-- ------------------------------------------------------------ decoding
+
+text_of : &Value -> &str -> String
+text_of v key = v.get key |> .and_then (\x -> x.as_str ()) |> .unwrap_or "" |> .to_string
+
+-- The string at a JSON pointer, or "".
+text_at : &Value -> &str -> String
+text_at v ptr = v.pointer ptr |> .and_then (\x -> x.as_str ()) |> .unwrap_or "" |> .to_string
+
+-- The string at a JSON pointer, None when it is null or missing.
+some_text_at : &Value -> &str -> Option<String>
+some_text_at v ptr = v.pointer ptr |> .and_then (\x -> x.as_str ()) |> .map (\x -> x.to_string ())
+
+nodes_at : &Value -> &str -> Vec<Value>
+nodes_at v ptr = v.pointer ptr |> .and_then (\n -> n.as_array ()) |> .cloned |> .unwrap_or_default
+
+flag : &Value -> &str -> bool
+flag v key = v.get key |> .and_then (\x -> x.as_bool ()) |> .unwrap_or false
+
+number_of : &Value -> &str -> u64
+number_of v key = v.get key |> .and_then (\x -> x.as_u64 ()) |> .unwrap_or 0
+
+-- A release tag as a version: `v1.2.3` or `1.2.3`, never a pre-release.
+export version_of_tag : &str -> Option<Version>
+version_of_tag tag =
+  bare = tag.strip_prefix 'v' |> .unwrap_or tag
+  Version::parse bare |> .ok () |> .filter (\v -> v.pre.is_empty ())
+
+export permission_of : &str -> Permission
+permission_of p =
+  case p of
+    "ADMIN" -> Permission::Admin
+    "MAINTAIN" -> Permission::Maintain
+    "WRITE" -> Permission::Write
+    "TRIAGE" -> Permission::Triage
+    "READ" -> Permission::Read
+    _ -> Permission::NoAccess
+
+release_of : &Value -> Option<Release>
+release_of n =
+  if flag n "isDraft" || flag n "isPrerelease"
+    None
+  else
+    tag = text_of n "tagName"
+    version = (version_of_tag (&tag))?
+    commit = (some_text_at n "/tagCommit/oid")?
+    Some (Release { tag, version, commit })
+
+-- A commit. GitHub cuts a long subject at ~70 characters with `…` and
+-- carries the rest into the body behind another `…`: joined back here, so
+-- conventional-commit parsing sees the whole subject.
+export commit_of : &Value -> Commit
+commit_of n =
+  oid = text_of n "oid"
+  head = text_of n "messageHeadline"
+  body = text_of n "messageBody"
+  if head.ends_with '…' && body.starts_with '…'
+    rest = body.trim_start_matches '…'
+    parts = rest.split_once '\n' |> .unwrap_or ((rest, ""))
+    start = head.trim_end_matches '…'
+    tail = parts.1.trim_start_matches '\n'
+    Commit { oid, headline = "#{start}#{parts.0}", body = tail.to_string () }
+  else
+    Commit { oid, headline = head, body }
+
+-- The default branch, newest first, back to `stop` (exclusive).
+history_of : &Value -> Option<String> -> Vec<Commit>
+history_of r stop =
+  nodes = nodes_at r "/defaultBranchRef/target/history/nodes"
+  nodes.iter () |> .map (\n -> commit_of n) |> .take_while (\c -> Some (c.oid.as_str ()) != stop.as_deref ()) |> .collect
+
+files_of : &Value -> &[String] -> Vec<(String, String)>
+files_of r paths =
+  mut out = Vec::new () : Vec<(String, String)>
+  mut i = 0 : usize
+  for p in paths
+    ptr = "/f#{i}/text"
+    text = some_text_at r (&ptr)
+    if text is Some t
+      out.push ((p.clone (), t))
+    i := i + 1
+  out
+
+export ci_of : &str -> Ci
+ci_of state =
+  case state of
+    "SUCCESS" -> Ci::Passing
+    "FAILURE" -> Ci::Failing
+    "ERROR" -> Ci::Failing
+    "PENDING" -> Ci::Running
+    "EXPECTED" -> Ci::Running
+    _ -> Ci::Unchecked
+
+failed_run : &str -> bool
+failed_run conclusion = matches!(conclusion, "FAILURE" | "TIMED_OUT" | "CANCELLED" | "STARTUP_FAILURE")
+
+-- A failed check run or status context; None for anything else.
+check_of : &Value -> Option<Check>
+check_of n =
+  kind = text_of n "__typename"
+  if kind == "CheckRun" && failed_run (&text_of n "conclusion")
+    Some (Check { name = text_of n "name", url = text_of n "detailsUrl", job = n.get "databaseId" |> .and_then (\j -> j.as_u64 ()) })
+  else if kind == "StatusContext" && ci_of (&text_of n "state") == Ci::Failing
+    Some (Check { name = text_of n "context", url = text_of n "targetUrl", job = None })
+  else
+    None
+
+pull_state : &str -> PullState
+pull_state s =
+  case s of
+    "MERGED" -> PullState::Merged
+    "CLOSED" -> PullState::Closed
+    _ -> PullState::Open
+
+-- A pull request from the snapshot query (`marker` is the planner's to read
+-- from `body`).
+export pull_of : &Value -> Pull
+pull_of n =
+  rollup = n.pointer "/commits/nodes/0/commit/statusCheckRollup" |> .cloned |> .unwrap_or Value::Null
+  failing = nodes_at (&rollup) "/contexts/nodes" |> .iter |> .filter_map (\c -> check_of c) |> .collect
+  labels = nodes_at n "/labels/nodes" |> .iter |> .map (\l -> text_of l "name") |> .collect
+  auto_merge = n.get "autoMergeRequest" |> .map (\a -> !(a.is_null ())) |> .unwrap_or false
+  Pull { number = number_of n "number", node = text_of n "id", url = text_of n "url", state = pull_state (&text_of n "state"), head_owner = text_at n "/headRepositoryOwner/login" |> .to_lowercase, head_sha = text_of n "headRefOid", body = text_of n "body", marker = None, ci = ci_of (&text_at (&rollup) "/state"), failing, auto_merge, labels, merge_commit = some_text_at n "/mergeCommit/oid" }
+
+issue_of : &Value -> Issue
+issue_of n = Issue { number = number_of n "number", url = text_of n "url", body = text_of n "body" }
+
+-- The snapshot query's answer as a Snapshot; `paths` are the ones the query
+-- was built with (`snapshot_paths`), in the same order.
+export decode_snapshot : &RepoId -> &[String] -> &str -> Result<Snapshot, EqError>
+decode_snapshot repo paths body =
+  doc = (json_of body)?
+  r = (doc.pointer "/data/repository" |> .filter (\x -> !(x.is_null ())) |> .ok_or (Repo ("#{shown repo}: no such repository")))?
+  releases = nodes_at r "/releases/nodes" |> .iter |> .filter_map (\n -> release_of n) |> .collect : Vec<Release>
+  newest = releases.iter () |> .max_by (\a b -> a.version.cmp (&b.version)) |> .map (\x -> x.commit.clone ())
+  pulls = nodes_at r "/pullRequests/nodes" |> .iter |> .map (\n -> pull_of n) |> .collect
+  issue = nodes_at r "/issues/nodes" |> .first |> .map (\n -> issue_of n)
+  Ok (Snapshot { repo = repo.clone (), permission = permission_of (&text_of r "viewerPermission"), archived = flag r "isArchived", default_branch = text_at r "/defaultBranchRef/name", head = text_at r "/defaultBranchRef/target/oid", files = files_of r paths, releases, history = history_of r newest, branch = some_text_at r "/branch/target/oid", pulls, issue })
+
+-- The GraphQL query's cost, when it asked for `rateLimit` (for reports).
+export cost_of : &str -> Option<u64>
+cost_of body = serde_json::from_str body |> .ok () |> .and_then (\v : Value -> v.pointer "/data/rateLimit/cost" |> .and_then (\c -> c.as_u64 ()))
+
+-- The viewer's login, lowercased like every owner in a RepoId.
+export viewer_of : &str -> Result<String, EqError>
+viewer_of body =
+  doc = (json_of body)?
+  login = (some_text_at (&doc) "/data/viewer/login" |> .ok_or (Repo (.to_string "GitHub named no viewer")))?
+  Ok (login.to_lowercase ())
+
+-- A pull request as REST answers it.
+opened_from : &Value -> Option<Opened>
+opened_from v =
+  number = (v.get "number" |> .and_then (\n -> n.as_u64 ()))?
+  Some (Opened { number, node = text_of v "node_id", url = text_of v "html_url" })
+
+export opened_of : &str -> Result<Opened, EqError>
+opened_of body =
+  doc = (json_of body)?
+  opened_from (&doc) |> .ok_or (Repo (.to_string "GitHub answered a pull request without a number"))
+
+-- The first pull request of a REST list, if any.
+export first_opened : &str -> Result<Option<Opened>, EqError>
+first_opened body =
+  doc = (json_of body)?
+  Ok (doc.as_array () |> .and_then (\a -> a.first ()) |> .and_then (\v -> opened_from v))
+
+-- An issue as REST answers it.
+export rest_issue_of : &str -> Result<Issue, EqError>
+rest_issue_of body =
+  doc = (json_of body)?
+  if doc.get "number" |> .and_then (\n -> n.as_u64 ()) |> .is_none
+    Err (Repo (.to_string "GitHub answered an issue without a number"))
+  else
+    Ok (Issue { number = number_of (&doc) "number", url = text_of (&doc) "html_url", body = text_of (&doc) "body" })
+
+-- A repository as REST answers it: its id from `full_name`.
+export repo_of : &str -> Result<RepoId, EqError>
+repo_of body =
+  doc = (json_of body)?
+  name = text_of (&doc) "full_name"
+  parse_repo_id (&name) |> .ok_or (Repo ("GitHub answered a repository named #{name:?}"))
+
+-- `text` without terminal escape sequences: CSI (`ESC [ … final byte`),
+-- charset designations (`ESC ( B`), and any other ESC with the character
+-- after it. Actions logs carry colours.
+export plain : &str -> String
+plain text = strip_escapes text
+
+rust """
+  /// The text with every escape sequence left out.
+  fn strip_escapes(text: &str) -> String {
+      let mut out = String::with_capacity(text.len());
+      let mut chars = text.chars();
+      while let Some(c) = chars.next() {
+          if c != '\u{1b}' {
+              out.push(c);
+              continue;
+          }
+          match chars.next() {
+              Some('[') => {
+                  for c in chars.by_ref() {
+                      if ('@'..='~').contains(&c) {
+                          break;
+                      }
+                  }
+              }
+              Some('(') | Some(')') => {
+                  chars.next();
+              }
+              _ => {}
+          }
+      }
+      out
+  }
+"""
+
+-- ------------------------------------------------------------ tests
+
+#[cfg(test)]
+fixture : &str -> String
+fixture name = std::fs::read_to_string ("tests/fixtures/github/#{name}") |> .expect "a fixture under tests/fixtures/github"
+
+#[cfg(test)]
+ran : i32 -> &str -> Ran
+ran code stdout = Ran { code, stdout = stdout.to_string (), stderr = .to_string "gh: failed" }
+
+#[cfg(test)]
+http : u16 -> &str -> &str -> Ran
+http code headers body =
+  exit = if code / 100 == 2
+    0
+  else
+    1
+  ran exit (&"HTTP/2.0 #{code} Whatever\r\nContent-Type: application/json; charset=utf-8\r\n#{headers}\r\n#{body}")
+
+#[cfg(test)]
+err_of : Result<String, EqError> -> EqError
+err_of r = r.expect_err "an error"
+
+test "the answer is split into status, headers (any case) and body"
+  r = response_of "HTTP/2.0 403 Forbidden\nX-Ratelimit-Remaining: 0\nRetry-After: 7\n\n{\"a\":1}\n\nmore"
+  assert_eq! \-> r.status \-> Some 403
+  assert_eq! \-> header (&r) "x-ratelimit-remaining" \-> Some (.to_string "0")
+  assert_eq! \-> header (&r) "Retry-After" \-> Some (.to_string "7")
+  expected = "{\"a\":1}\n\nmore"
+  assert_eq! \-> r.body \-> expected
+  crlf = response_of "HTTP/1.1 200 OK\r\nA: b\r\n\r\nbody"
+  assert_eq! \-> crlf.body \-> "body"
+  bare = response_of "no status"
+  assert_eq! \-> bare.status \-> None
+
+test "2xx is the body; 401 is auth; 404 is the repository's; 409 a conflict; 5xx transient"
+  one = "{\"x\":1}"
+  assert_eq! \-> classify (&http 200 "" one) 0 |> .expect "ok" \-> one
+  empty = "{}"
+  assert_eq! \-> classify (&http 201 "" empty) 0 |> .expect "ok" \-> empty
+  assert_eq! \-> failed_as (classify (&http 401 "" "{\"message\":\"Bad credentials\"}") 0) \-> "Auth"
+  e404 = err_of (classify (&http 404 "" "{\"message\":\"Not Found\"}") 0)
+  assert_eq! \-> kind_of (&e404) \-> "Repo"
+  assert! \-> e404.to_string () |> .contains "Not Found"
+  assert_eq! \-> failed_as (classify (&http 409 "" "{\"message\":\"Git Repository is empty.\"}") 0) \-> "Conflict"
+  assert_eq! \-> failed_as (classify (&http 502 "" "<html>bad gateway</html>") 0) \-> "Transient"
+  assert_eq! \-> failed_as (classify (&http 503 "" "") 0) \-> "Transient"
+  assert_eq! \-> failed_as (classify (&http 301 "" "") 0) \-> "Repo"
+
+test "422 is the repository's, unless it already exists"
+  label = "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"Label\",\"code\":\"already_exists\",\"field\":\"name\"}]}"
+  pull = "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"PullRequest\",\"code\":\"custom\",\"message\":\"A pull request already exists for o:equilibrium/update.\"}]}"
+  bad = "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"Issue\",\"code\":\"missing_field\",\"field\":\"title\"}]}"
+  assert_eq! \-> failed_as (classify (&http 422 "" label) 0) \-> "Conflict"
+  assert_eq! \-> failed_as (classify (&http 422 "" pull) 0) \-> "Conflict"
+  assert_eq! \-> failed_as (classify (&http 422 "" bad) 0) \-> "Repo"
+
+test "a spent primary limit waits until its reset, at least a second"
+  spent = "X-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: 1000\r\n"
+  body = "{\"message\":\"API rate limit exceeded for user ID 1.\"}"
+  e = err_of (classify (&http 403 spent body) 900)
+  assert_eq! \-> kind_of (&e) \-> "RateLimited 100"
+  assert! \-> e.to_string () |> .contains "API rate limit exceeded"
+  assert_eq! \-> failed_as (classify (&http 403 spent body) 5000) \-> "RateLimited 1"
+  assert_eq! \-> failed_as (classify (&http 429 spent body) 990) \-> "RateLimited 10"
+
+test "Retry-After, the secondary limit and a bare 429 are rate limits; any other 403 is forbidden"
+  secondary = "{\"message\":\"You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\"}"
+  assert_eq! \-> failed_as (classify (&http 403 "Retry-After: 30\r\nX-Ratelimit-Remaining: 4999\r\n" secondary) 0) \-> "RateLimited 30"
+  assert_eq! \-> failed_as (classify (&http 429 "retry-after: 5\r\n" "{}") 0) \-> "RateLimited 5"
+  assert_eq! \-> failed_as (classify (&http 403 "X-Ratelimit-Remaining: 4999\r\n" secondary) 0) \-> "RateLimited 60"
+  assert_eq! \-> failed_as (classify (&http 429 "" "{}") 0) \-> "RateLimited 60"
+  e = err_of (classify (&http 403 "X-Ratelimit-Remaining: 4999\r\n" "{\"message\":\"Resource not accessible by integration\"}") 0)
+  assert_eq! \-> kind_of (&e) \-> "Repo"
+  assert! \-> e.to_string () |> .contains "forbidden: HTTP 403: Resource not accessible by integration"
+
+test "GraphQL errors in a 200: rate limited, not found, anything else"
+  limited = "{\"errors\":[{\"type\":\"RATE_LIMITED\",\"message\":\"API rate limit exceeded\"}]}"
+  assert_eq! \-> failed_as (classify (&http 200 "" limited) 0) \-> "RateLimited 60"
+  assert_eq! \-> failed_as (classify (&http 200 "X-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: 130\r\n" limited) 100) \-> "RateLimited 30"
+  recorded = fixture "graphql-not-found.txt"
+  e = err_of (classify (&ran 1 (&recorded)) 0)
+  assert_eq! \-> kind_of (&e) \-> "Repo"
+  assert! \-> e.to_string () |> .contains "Could not resolve to a Repository"
+  other = "{\"data\":null,\"errors\":[{\"type\":\"UNPROCESSABLE\",\"message\":\"Pull request is in clean status\"},{\"message\":\"second\"}]}"
+  e2 = err_of (classify (&http 200 "" other) 0)
+  assert_eq! \-> e2.to_string () \-> "GraphQL: Pull request is in clean status; second"
+
+test "no answer and a failed gh is transient, with the end of stderr"
+  failed = Ran { code = 1, stdout = String::new (), stderr = .to_string "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com" }
+  e = err_of (classify (&failed) 0)
+  assert_eq! \-> kind_of (&e) \-> "Transient"
+  assert! \-> e.to_string () |> .contains "error connecting to api.github.com"
+  assert_eq! \-> classify (&ran 0 "plain") 0 |> .expect "ok" \-> "plain"
+
+test "a recorded REST 404, and found() making a 404 an answer"
+  recorded = fixture "rest-404.txt"
+  e = err_of (classify (&ran 1 (&recorded)) 0)
+  assert_eq! \-> kind_of (&e) \-> "Repo"
+  assert_eq! \-> found (&ran 1 (&recorded)) 0 |> .expect "a 404 is an answer" \-> None
+  assert_eq! \-> found (&http 200 "" "{}") 0 |> .expect "ok" \-> Some (.to_string "{}")
+  assert! \-> found (&http 500 "" "{}") 0 |> .is_err
+
+test "an error is prefixed with what was being done, its kind kept"
+  e = within "POST repos/o/r/labels" (RateLimited 5 (.to_string "slow down"))
+  assert_eq! \-> e.to_string () \-> "rate limited for 5s: POST repos/o/r/labels: slow down"
+  usage = within "x" (EqError::Usage (.to_string "u"))
+  assert_eq! \-> kind_of (&usage) \-> "Usage"
+
+test "the snapshot query: aliases by index, literals escaped, one label"
+  paths = snapshot_paths (&[.to_string "crates/a/Cargo.toml", .to_string "Cargo.toml"])
+  assert_eq! \-> paths.len () \-> 10
+  assert_eq! \-> paths[9] \-> "crates/a/Cargo.toml"
+  q = snapshot_query (&paths) "equilibrium"
+  f9 = "f9: object(expression: \"HEAD:crates/a/Cargo.toml\")"
+  assert! \-> q.contains (f9)
+  assert! \-> q.contains "issues(labels: [\"equilibrium\"]"
+  assert! \-> q.contains "rateLimit { cost remaining }"
+  assert! \-> q.starts_with "query($owner: String!, $name: String!)"
+  assert_eq! \-> quoted "a\"b\\c\nd" \-> "\"a\\\"b\\\\c\\nd\""
+  opens = q.matches '{' |> .count
+  closes = q.matches '}' |> .count
+  assert_eq! \-> opens \-> closes
+
+test "the recorded snapshot of Industrial/equilibrium decodes (S3, cost 1)"
+  recorded = fixture "snapshot-equilibrium.txt"
+  body = classify (&ran 0 (&recorded)) 0 |> .expect "a 200"
+  assert_eq! \-> cost_of (&body) \-> Some 1
+  repo = crate::model::repo_id "Industrial" "equilibrium"
+  paths = snapshot_paths (&[])
+  s = decode_snapshot (&repo) (&paths) (&body) |> .expect "decoded"
+  assert_eq! \-> s.permission \-> Permission::Admin
+  assert! \-> !s.archived
+  assert_eq! \-> s.default_branch \-> "main"
+  assert_eq! \-> s.head \-> "b3cab5a893012028f8d69237bb050808200c7aa1"
+  names = s.files.iter () |> .map (\f -> f.0.as_str ()) |> .collect : Vec<&str>
+  assert_eq! \-> names \-> .to_vec (["Cargo.toml", "Cargo.lock", "flake.nix", "flake.lock"])
+  assert! \-> crate::model::file_of (&s) "Cargo.toml" |> .unwrap_or_default |> .contains "name = \"equilibrium\""
+  assert_eq! \-> s.history.len () \-> 3
+  assert_eq! \-> s.history[0].headline \-> "feat: command-runner interface (run.vlt) and the id_effect architecture addendum (#2)"
+  assert! \-> s.history[0].body.starts_with "run.vlt is the shared Runner interface"
+  assert! \-> s.releases.is_empty () && s.pulls.is_empty () && s.issue.is_none () && s.branch.is_none ()
+
+#[cfg(test)]
+synthetic : String
+synthetic = fixture "snapshot-synthetic.json"
+
+#[cfg(test)]
+decoded : Snapshot
+decoded =
+  repo = crate::model::repo_id "o" "r"
+  paths = snapshot_paths (&[.to_string "sub/package.json"])
+  decode_snapshot (&repo) (&paths) (&synthetic ()) |> .expect "decoded"
+
+test "releases: drafts, pre-releases and non-semver tags are left out"
+  s = decoded ()
+  tags = s.releases.iter () |> .map (\r -> r.tag.as_str ()) |> .collect : Vec<&str>
+  assert_eq! \-> tags \-> .to_vec (["v1.2.0", "1.1.0"])
+  assert_eq! \-> s.releases[0].version \-> Version::new 1 2 0
+  assert_eq! \-> s.releases[0].commit \-> "c2"
+  assert_eq! \-> s.permission \-> Permission::Write
+  assert! \-> s.archived
+
+test "history stops at the newest release's commit"
+  s = decoded ()
+  oids = s.history.iter () |> .map (\c -> c.oid.as_str ()) |> .collect : Vec<&str>
+  assert_eq! \-> oids \-> .to_vec (["c4", "c3"])
+  assert_eq! \-> s.history[0].headline \-> "fix: a"
+
+test "files: missing ones are absent, extra paths map back by index"
+  s = decoded ()
+  names = s.files.iter () |> .map (\f -> f.0.as_str ()) |> .collect : Vec<&str>
+  assert_eq! \-> names \-> .to_vec (["Cargo.toml", "sub/package.json"])
+  assert_eq! \-> crate::model::file_of (&s) "sub/package.json" \-> Some (.to_string "{}\n")
+
+test "pull requests: state, checks, labels, auto-merge, the fork owner"
+  s = decoded ()
+  assert_eq! \-> s.pulls.len () \-> 3
+  open = &s.pulls[0]
+  assert_eq! \-> (open.number, open.state, open.ci) \-> (7, PullState::Open, Ci::Failing)
+  assert_eq! \-> open.head_owner \-> "someone"
+  assert_eq! \-> open.node \-> "PR_7"
+  assert! \-> open.auto_merge
+  assert! \-> open.marker.is_none () && open.body.contains "equilibrium:target=abc"
+  assert_eq! \-> open.labels \-> .to_vec ([.to_string "equilibrium"])
+  expected = .to_vec ([Check { name = .to_string "test", url = .to_string "https://ci/test", job = Some 42 }, Check { name = .to_string "ci/legacy", url = .to_string "https://legacy", job = None }])
+  assert_eq! \-> open.failing \-> expected
+  merged = &s.pulls[1]
+  assert_eq! \-> (merged.state, merged.ci) \-> (PullState::Merged, Ci::Passing)
+  assert_eq! \-> merged.merge_commit \-> Some (.to_string "m1")
+  assert! \-> !merged.auto_merge && merged.failing.is_empty ()
+  closed = &s.pulls[2]
+  assert_eq! \-> (closed.state, closed.ci) \-> (PullState::Closed, Ci::Unchecked)
+  assert_eq! \-> s.branch \-> Some (.to_string "b1")
+  assert_eq! \-> s.issue \-> Some (Issue { number = 3, url = .to_string "https://github.com/o/r/issues/3", body = .to_string "tracking" })
+
+test "rollup states map to Ci"
+  assert_eq! \-> (ci_of "SUCCESS", ci_of "ERROR", ci_of "PENDING", ci_of "EXPECTED", ci_of "") \-> (Ci::Passing, Ci::Failing, Ci::Running, Ci::Running, Ci::Unchecked)
+  assert_eq! \-> permission_of "MAINTAIN" \-> Permission::Maintain
+  assert_eq! \-> permission_of "" \-> Permission::NoAccess
+
+test "a missing repository is the repository's error"
+  repo = crate::model::repo_id "o" "gone"
+  e = decode_snapshot (&repo) (&[]) "{\"data\":{\"repository\":null}}" |> .expect_err "missing"
+  assert! \-> e.to_string () |> .contains "o/gone"
+  assert! \-> decode_snapshot (&repo) (&[]) "<html>" |> .is_err
+
+test "REST answers: a pull request, a list of them, an issue, a fork, the viewer"
+  assert_eq! \-> opened_of "{\"number\":5,\"node_id\":\"PR_5\",\"html_url\":\"https://github.com/o/r/pull/5\"}" |> .expect "pull" \-> Opened { number = 5, node = .to_string "PR_5", url = .to_string "https://github.com/o/r/pull/5" }
+  assert_eq! \-> first_opened "[]" |> .expect "list" \-> None
+  assert_eq! \-> first_opened "[{\"number\":6,\"node_id\":\"PR_6\",\"html_url\":\"u\"}]" |> .expect "list" |> .map (\o -> o.number) \-> Some 6
+  assert_eq! \-> rest_issue_of "{\"number\":2,\"html_url\":\"u\",\"body\":null}" |> .expect "issue" \-> Issue { number = 2, url = .to_string "u", body = String::new () }
+  assert! \-> rest_issue_of "{}" |> .is_err
+  assert_eq! \-> repo_of "{\"full_name\":\"Me/R\"}" |> .expect "fork" \-> crate::model::repo_id "me" "r"
+  assert_eq! \-> viewer_of "{\"data\":{\"viewer\":{\"login\":\"Industrial\"}}}" |> .expect "viewer" \-> "industrial"
+
+test "versions of tags, and logs without escape sequences"
+  assert_eq! \-> version_of_tag "v1.2.3" \-> Some (Version::new 1 2 3)
+  assert_eq! \-> version_of_tag "1.2.3" \-> Some (Version::new 1 2 3)
+  assert_eq! \-> version_of_tag "v2.0.0-rc.1" \-> None
+  assert_eq! \-> version_of_tag "nightly" \-> None
+  assert_eq! \-> plain "\u{1b}[36;1mrun\u{1b}[0m ok\u{1b}(B!" \-> "run ok!"

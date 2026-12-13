@@ -1,0 +1,72 @@
+-- Observing: everything one pass knows, read from GitHub and the registries
+-- with ReadCaps only. One GraphQL snapshot per member (plan-architecture.md
+-- §12), `observe` members at a time, each call patient (policy.vlt). A
+-- member that cannot be read is `unobserved` (its dependees wait); an error
+-- whose disposition is to abort the pass (auth, a local command) aborts it.
+
+import std::time::Duration
+import std::sync::Arc
+import id_effect::{Concurrency, Effect, HNil, Never, effect, fail, for_each_par, succeed}
+import semver::Version
+import crate::caps::ReadCaps
+import crate::error::{Disposition, EqError, disposition}
+import crate::policy::{guarded, patient}
+import crate::model::{RepoId, Snapshot, World, package_key}
+import crate::planner::{Member, wanted}
+import crate::eco::lock_files_for
+
+-- The files a member's snapshot reads beyond the root ones: its extra
+-- manifests and their lock files.
+export paths_of : &Member -> Vec<String>
+paths_of m =
+  mut out = Vec::new ()
+  for p in m.manifests.iter ()
+    out.push (p.clone ())
+    out.extend (lock_files_for p)
+  out.sort ()
+  out.dedup ()
+  out
+
+snapshot_of : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> Member -> Effect<Result<Snapshot, (RepoId, String)>, EqError, HNil>
+snapshot_of caps max_wait breaker m =
+  f = caps.forge.clone ()
+  r = m.repo.clone ()
+  paths = paths_of (&m)
+  call = guarded breaker (patient max_wait (Arc::new (move \-> f.0.snapshot (r.clone ()) (paths.clone ()))))
+  shown = m.repo.clone ()
+  call |> .map (\s -> Ok s) |> .catch (move \e -> unreadable shown e)
+
+unreadable : RepoId -> EqError -> Effect<Result<Snapshot, (RepoId, String)>, EqError, HNil>
+unreadable r e =
+  case disposition (&e) of
+    Disposition::AbortPass -> fail e
+    _ -> succeed (Err ((r, e.to_string ())))
+
+newest_of : ReadCaps -> Duration -> (String, String) -> Effect<Option<(String, Version)>, Never, HNil>
+newest_of caps max_wait wanted =
+  reg = caps.registry.clone ()
+  (registry, package) = wanted
+  key = package_key (&registry) (&package)
+  call = patient max_wait (Arc::new (move \-> reg.0.newest (registry.clone ()) (package.clone ())))
+  call |> .map (move \v -> v |> .map (\v -> (key, v))) |> .catch (\_e -> succeed None)
+
+-- The world, as GitHub and the registries show it now.
+export observe : ReadCaps -> Vec<Member> -> usize -> Duration -> id_effect_resilience::CircuitBreaker -> Effect<World, EqError, HNil>
+observe caps members n max_wait breaker =
+  effect!
+    let f = caps.forge.clone();
+    let viewer = ~guarded(breaker.clone(), patient(max_wait, Arc::new(move || f.0.viewer())));
+    let c = caps.clone();
+    let seen = ~for_each_par(members.clone(), move |m| snapshot_of(c.clone(), max_wait, breaker.clone(), m), Concurrency::Bounded(n));
+    let mut snapshots = Vec::new();
+    let mut unobserved = Vec::new();
+    for s in seen {
+      match s {
+        Ok(s) => snapshots.push(s),
+        Err(u) => unobserved.push(u),
+      }
+    }
+    let c2 = caps.clone();
+    let wants = wanted(&members, &snapshots);
+    let published = ~for_each_par(wants, move |w| newest_of(c2.clone(), max_wait, w), Concurrency::Bounded(n)).widen::<EqError>();
+    World { viewer, snapshots, published: published.into_iter().flatten().collect(), unobserved }

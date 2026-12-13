@@ -1,0 +1,521 @@
+-- Ecosystems: what a repository's manifests depend on and publish, how to move
+-- one dependency to a new release without touching anything else in the file,
+-- and which command refreshes the lock file afterwards. Pure: the texts come
+-- from a Snapshot, and relocking is a `Cmd` value for someone else to run.
+--
+-- Every ecosystem module (eco_cargo, eco_nix, eco_npm, eco_uv) reads a
+-- manifest into `Site`s: a dependency and the exact byte range of the text an
+-- edit rewrites (a tag, a ref, or a version requirement). Parsing and editing
+-- are therefore one walk, and an edit splices those bytes and nothing else.
+
+import semver::{Version, VersionReq}
+import toml_edit::{ImDocument, Item, Value}
+import crate::model::{Dep, Ecosystem, RepoId, Snapshot, Source, parse_repo_id}
+import crate::model::Ecosystem::{Cargo, Nix, Npm, Uv}
+import crate::model::Source::{Git, Registry}
+import crate::run::Cmd
+
+-- Every manifest and lock file a snapshot fetches at the repository root.
+export const ROOT_FILES : [&str; 9] = ["Cargo.toml", "Cargo.lock", "flake.nix", "flake.lock", "package.json", "package-lock.json", "bun.lock", "pyproject.toml", "uv.lock"]
+
+-- A dependency, and the bytes `start .. end` of its manifest's text that an
+-- edit replaces: the tag or ref of a git pin, the requirement of a registry
+-- dependency.
+export data Site { export dep Dep, export start usize, export end usize }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- A package a repository publishes.
+export data Package { export ecosystem Ecosystem, export registry String, export name String, export manifest String }
+  deriving (Debug, Clone, PartialEq, Eq)
+
+-- ------------------------------------------------------------ paths
+
+-- The last component of a path.
+export file_name : &str -> &str
+file_name path = path.rsplit '/' |> .next |> .unwrap_or path
+
+-- The directory of a path inside the repository, "" at the root.
+export dir_of : &str -> String
+dir_of path = path.rsplit_once '/' |> .map (\p -> p.0.to_string ()) |> .unwrap_or_default
+
+-- `name` in the directory of `path`.
+export sibling : &str -> &str -> String
+sibling path name =
+  dir = dir_of path
+  if dir.is_empty ()
+    name.to_string ()
+  else
+    "#{dir}/#{name}"
+
+-- The manifest a path is, by its file name.
+export ecosystem_of : &str -> Option<Ecosystem>
+ecosystem_of path =
+  case file_name path of
+    "Cargo.toml" -> Some Cargo
+    "flake.nix" -> Some Nix
+    "package.json" -> Some Npm
+    "pyproject.toml" -> Some Uv
+    _ -> None
+
+lock_names : Ecosystem -> Vec<String>
+lock_names eco =
+  case eco of
+    Cargo -> .to_vec ([.to_string "Cargo.lock"])
+    Nix -> .to_vec ([.to_string "flake.lock"])
+    Npm -> .to_vec ([.to_string "package-lock.json", .to_string "bun.lock"])
+    Uv -> .to_vec ([.to_string "uv.lock"])
+
+-- The lock files to fetch beside a manifest that is not at the root.
+export lock_files_for : &str -> Vec<String>
+lock_files_for manifest =
+  case ecosystem_of manifest of
+    None -> Vec::new ()
+    Some eco -> lock_names eco |> .iter |> .map (\n -> sibling manifest n) |> .collect
+
+-- The text of `path` among the snapshot's files.
+export file_in : &[(String, String)] -> &str -> Option<String>
+file_in files path = files.iter () |> .find (\f -> f.0 == path) |> .map (\f -> f.1.clone ())
+
+-- The lock file `name` beside the manifest, else at the root.
+export lock_text : &[(String, String)] -> &str -> &str -> Option<String>
+lock_text files manifest name =
+  case file_in files (&sibling manifest name) of
+    Some t -> Some t
+    None -> file_in files name
+
+-- The registry an ecosystem publishes to.
+export registry_of : Ecosystem -> String
+registry_of eco =
+  case eco of
+    Cargo -> .to_string "crates.io"
+    Npm -> .to_string "npm"
+    Uv -> .to_string "pypi"
+    Nix -> String::new ()
+
+-- ------------------------------------------------------------ names
+
+-- A package name as its registry compares them. PyPI (PEP 503): lowercase,
+-- each run of `-`, `_` and `.` one `-`. crates.io: lowercase, `_` is `-`.
+-- npm and flake inputs: as written.
+export normalise : Ecosystem -> &str -> String
+normalise eco name =
+  case eco of
+    Cargo -> name.to_lowercase () |> .replace '_' "-"
+    Uv -> pep503 name
+    _ -> name.to_string ()
+
+pep503 : &str -> String
+pep503 name =
+  lower = name.to_lowercase ()
+  parts = lower.split PEP503_SEPS |> .filter (\p -> !(p.is_empty ())) |> .collect : Vec<&str>
+  parts.join "-"
+
+-- `github.com/owner/name` in any spelling a manifest uses: https, git+https,
+-- ssh, scp-like, git://, or the `github:` shorthand. A query or fragment is
+-- ignored; anything that is not GitHub is None.
+export github_repo : &str -> Option<RepoId>
+github_repo url =
+  bare = url.strip_prefix "git+" |> .unwrap_or url
+  rest = (GITHUB.iter () |> .find_map (\p -> bare.strip_prefix p))?
+  path = rest.split URL_ENDS |> .next |> .unwrap_or ""
+  parts = path.split '/' |> .collect : Vec<&str>
+  if parts.len () < 2
+    None
+  else
+    pair = parts[0 .. 2].join "/"
+    parse_repo_id (&pair)
+
+const GITHUB : [&str; 8] = ["https://github.com/", "http://github.com/", "https://www.github.com/", "ssh://git@github.com/", "git://github.com/", "git@github.com:", "github.com/", "github:"]
+
+-- ------------------------------------------------------------ versions
+
+-- A release tag as a version: `v1.2.3` or `1.2.3`, not a pre-release.
+export tag_version : &str -> Option<Version>
+tag_version tag =
+  bare = tag.strip_prefix 'v' |> .unwrap_or tag
+  Version::parse bare |> .ok |> .filter (\v -> v.pre.is_empty ())
+
+-- A version as a lock or requirement spells it: semver, or one to three
+-- numbers (`1.2` is 1.2.0, `1.x` is 1.0.0, `1.2.3.post1` is 1.2.3).
+export loose : &str -> Option<Version>
+loose text =
+  t = text.trim () |> .trim_start_matches 'v'
+  case Version::parse t of
+    Ok v -> Some v
+    Err _ -> numbers t
+
+numbers : &str -> Option<Version>
+numbers t =
+  parts = t.split '.' |> .collect : Vec<&str>
+  major = (parts.first () |> .and_then (\p -> number p))?
+  minor = (component (parts.get 1 |> .copied ()))?
+  patch = (component (parts.get 2 |> .copied ()))?
+  Some (Version::new major minor patch)
+
+component : Option<&str> -> Option<u64>
+component p =
+  case p of
+    None -> Some 0
+    Some s ->
+      if s == "x" || s == "X" || s == "*"
+        Some 0
+      else
+        s.parse () |> .ok
+
+const OPS : [char; 9] = ['^', '~', '=', '>', '<', '!', ' ', '\t', 'v']
+
+-- The first clause of a requirement: `>=1.2, <2` → `>=1.2`, `1 || 2` → `1`.
+first_clause : &str -> String
+first_clause req = req.split CLAUSE_ENDS |> .next |> .unwrap_or "" |> .trim |> .to_string
+
+-- The operator a clause starts with (`^`, `~`, `=`, `>=`, `~=`, …, or "").
+operator_of : &str -> String
+operator_of clause =
+  rest = clause.trim_start_matches OPS
+  op = clause.get (0 .. clause.len () - rest.len ()) |> .unwrap_or ""
+  op.trim_end_matches 'v' |> .to_string
+
+-- The lowest version a requirement admits: `1.2` → 1.2.0, `^1.2.3`, `~1.2`,
+-- `=1.2.3`, `>=1.2.0`, `~=1.2`, `1` → 1.0.0. An upper bound, an exclusion,
+-- `*` or anything unreadable is None.
+export lowest : &str -> Option<Version>
+lowest req =
+  clause = first_clause req
+  op = operator_of (&clause)
+  if op.contains '<' || op.contains '!'
+    None
+  else
+    rest = clause.get (op.len () .. clause.len ()) |> .unwrap_or ""
+    word = rest.split_whitespace () |> .next |> .unwrap_or ""
+    loose word
+
+-- A requirement moved to `to`, keeping its operator: `^1.2` → `^1.5.0`,
+-- `1.2` → `1.5.0`, `>=1.2.0` → `>=1.5.0`, `~=1.2` → `~=1.5.0`. Further clauses
+-- (an upper bound the new version may break) are dropped; an empty or `*`
+-- requirement becomes `>=to`.
+export bump_requirement : &str -> &Version -> String
+bump_requirement req to =
+  clause = first_clause req
+  op = operator_of (&clause)
+  rest = clause.get (op.len () .. clause.len ()) |> .unwrap_or "" |> .trim
+  if rest.is_empty () || rest == "*"
+    ">=#{to}"
+  else
+    "#{op}#{to}"
+
+-- From the versions a lock file holds for a package (and whether each came
+-- from a registry), the one the requirement resolves to: registry entries
+-- first, the newest that matches the requirement, else the newest.
+export choose : Vec<(Version, bool)> -> &str -> Option<Version>
+choose found requirement =
+  any_registry = found.iter () |> .any (\f -> f.1)
+  pool = found.into_iter () |> .filter (\f -> f.1 || !any_registry) |> .map (\f -> f.0) |> .collect : Vec<Version>
+  matching = case VersionReq::parse requirement of
+    Ok req -> pool.iter () |> .filter (\v -> req.matches v) |> .max () |> .cloned ()
+    Err _ -> None
+  case matching of
+    Some v -> Some v
+    None -> pool.into_iter () |> .max ()
+
+-- ------------------------------------------------------------ TOML
+
+export parse_toml : &str -> Result<ImDocument<String>, String>
+parse_toml text = ImDocument::parse (text.to_string ()) |> .map_err (\e -> "not TOML: #{e.message ()}")
+
+-- A string value, and the bytes of its contents in the original text (inside
+-- the quotes). None when it is not a string, or has escapes.
+export value_site : &str -> &Value -> Option<(String, usize, usize)>
+value_site text v =
+  s = (v.as_str ())?
+  span = (v.span ())?
+  quotes = ((span.end - span.start).checked_sub (s.len ()))?
+  a = span.start + quotes / 2
+  b = span.end - quotes / 2
+  if text.get (a .. b) == Some s
+    Some ((s.to_string (), a, b))
+  else
+    None
+
+export item_site : &str -> &Item -> Option<(String, usize, usize)>
+item_site text item = item.as_value () |> .and_then (\v -> value_site text v)
+
+-- The string at `key` of a table-like item.
+export str_at : &Item -> &str -> Option<String>
+str_at item key = item.get key |> .and_then (\v -> v.as_str ()) |> .map (\s -> s.to_string ())
+
+-- Every `[[package]]` named `package` in a Cargo.lock or uv.lock, as its
+-- version and whether its source is a registry.
+export toml_locked : &str -> Ecosystem -> &str -> Vec<(Version, bool)>
+toml_locked text eco package =
+  case parse_toml text of
+    Err _ -> Vec::new ()
+    Ok doc -> lock_entries (doc.as_item ()) eco package
+
+lock_entries : &Item -> Ecosystem -> &str -> Vec<(Version, bool)>
+lock_entries root eco package =
+  mut out = Vec::new () : Vec<(Version, bool)>
+  tables = root.get "package" |> .and_then (\p -> p.as_array_of_tables ())
+  if tables is Some pkgs
+    for t in pkgs.iter ()
+      name = t.get "name" |> .and_then (\n -> n.as_str ()) |> .unwrap_or ""
+      version = t.get "version" |> .and_then (\v -> v.as_str ()) |> .and_then (\v -> loose v)
+      if normalise eco name == package
+        if version is Some v
+          out.push ((v, from_registry (t.get "source")))
+  out
+
+from_registry : Option<&Item> -> bool
+from_registry source =
+  case source of
+    None -> false
+    Some i ->
+      case i.as_str () of
+        Some s -> s.starts_with "registry+" || s.starts_with "sparse+"
+        None -> i.as_table_like () |> .map (\t -> t.contains_key "registry") |> .unwrap_or false
+
+-- ------------------------------------------------------------ dispatch
+
+-- The sites of one manifest.
+export sites_in : Ecosystem -> &str -> &str -> Result<Vec<Site>, String>
+sites_in eco path text =
+  case eco of
+    Cargo -> crate::eco_cargo::sites path text
+    Nix -> crate::eco_nix::sites path text
+    Npm -> crate::eco_npm::sites path text
+    Uv -> crate::eco_uv::sites path text
+
+-- What a registry dependency is locked to, from the lock file beside its
+-- manifest (or at the root).
+locked : Ecosystem -> &[(String, String)] -> &str -> &str -> &str -> Option<Version>
+locked eco files manifest package requirement =
+  case eco of
+    Cargo -> crate::eco_cargo::locked files manifest package requirement
+    Npm -> crate::eco_npm::locked files manifest package requirement
+    Uv -> crate::eco_uv::locked files manifest package requirement
+    Nix -> None
+
+-- A dependency with `pinned` filled in: a git pin's tag as a version; a
+-- registry dependency's locked version, else the lowest its requirement
+-- admits.
+export with_pin : &[(String, String)] -> Dep -> Dep
+with_pin files dep =
+  pinned = case &dep.source of
+    Git { tag, .. } -> tag_version tag
+    Registry { package, requirement, .. } ->
+      case locked dep.ecosystem files (&dep.manifest) package requirement of
+        Some v -> Some v
+        None -> lowest requirement
+  Dep { pinned, ...dep }
+
+-- Every dependency of every manifest among the snapshot's files, in any
+-- directory, and the manifests that could not be read (path, why).
+export deps_of : &Snapshot -> (Vec<Dep>, Vec<(String, String)>)
+deps_of s = deps_in (&s.files)
+
+export deps_in : &[(String, String)] -> (Vec<Dep>, Vec<(String, String)>)
+deps_in files =
+  mut deps = Vec::new () : Vec<Dep>
+  mut problems = Vec::new () : Vec<(String, String)>
+  for f in files.iter ()
+    if ecosystem_of (&f.0) is Some eco
+      case sites_in eco (&f.0) (&f.1) of
+        Ok found ->
+          for site in found
+            d = with_pin files site.dep
+            if !(deps.contains (&d))
+              deps.push d
+        Err why -> problems.push ((f.0.clone (), why))
+  (deps, problems)
+
+-- What the repository publishes: Cargo `[package].name` (unless
+-- `publish = false`), package.json `name` (unless `private`), pyproject
+-- `[project].name`; names normalised.
+export packages_of : &Snapshot -> Vec<Package>
+packages_of s =
+  mut out = Vec::new () : Vec<Package>
+  for f in s.files.iter ()
+    if ecosystem_of (&f.0) is Some eco
+      if published eco (&f.1) is Some name
+        out.push (Package { ecosystem = eco, registry = registry_of eco, name = normalise eco (&name), manifest = f.0.clone () })
+  out
+
+published : Ecosystem -> &str -> Option<String>
+published eco text =
+  case eco of
+    Cargo -> crate::eco_cargo::package_name text
+    Npm -> crate::eco_npm::package_name text
+    Uv -> crate::eco_uv::package_name text
+    Nix -> None
+
+-- Where a dependency comes from, as one comparable string.
+origin : &Source -> String
+origin s =
+  case s of
+    Git { repo, .. } -> "git:#{repo.owner}/#{repo.name}"
+    Registry { registry, package, .. } -> "registry:#{registry}/#{package}"
+
+-- A site of the same dependency: same name, same origin (the pin itself may
+-- differ — that is what an edit changes).
+export same_dep : &Dep -> &Dep -> bool
+same_dep a b = a.name == b.name && a.manifest == b.manifest && origin (&a.source) == origin (&b.source)
+
+replacement : &Source -> &str -> &Version -> &str -> String
+replacement source old to tag =
+  case source of
+    Git { .. } -> tag.to_string ()
+    Registry { .. } -> bump_requirement old to
+
+-- The manifest text with `dep` moved to `to` (registry: the requirement,
+-- operator kept) or `tag` (git: the tag or ref). Every place the manifest
+-- names that dependency changes; no other byte does.
+export edit : &Dep -> &str -> &Version -> &str -> Result<String, String>
+edit dep text to tag =
+  found = (sites_in dep.ecosystem (&dep.manifest) text)?
+  mut hits = found.into_iter () |> .filter (\s -> same_dep (&s.dep) dep) |> .collect : Vec<Site>
+  if hits.is_empty ()
+    return Err ("#{dep.manifest}: no dependency #{dep.name}")
+  hits.sort_by_key (\s -> s.start)
+  hits.dedup_by_key (\s -> s.start)
+  mut out = text.to_string ()
+  for site in hits.iter () |> .rev ()
+    old = out.get (site.start .. site.end) |> .unwrap_or "" |> .to_string
+    new = replacement (&site.dep.source) (&old) to tag
+    out.replace_range (site.start .. site.end) (&new)
+  Ok out
+
+-- The command that refreshes the lock file after the manifest of `dep`
+-- changed (`names`: every dependency changed in it), run in the manifest's
+-- directory ("." at the root). None when there is no lock file to refresh.
+export relock : &Dep -> &[(String, String)] -> Vec<String> -> Option<Cmd>
+relock dep files names =
+  dir = dir_of (&dep.manifest)
+  cwd = if dir.is_empty ()
+    .to_string "."
+  else
+    dir
+  made = case dep.ecosystem of
+    Cargo -> crate::eco_cargo::relock files (&dep.manifest) names
+    Nix -> crate::eco_nix::relock files (&dep.manifest) names
+    Npm -> crate::eco_npm::relock files (&dep.manifest) names
+    Uv -> crate::eco_uv::relock files (&dep.manifest) names
+  made |> .map (move \c -> Cmd { cwd = Some cwd, ...c })
+
+-- Whether `name` is beside the manifest (or, with `root`, at the root).
+export has_file : &[(String, String)] -> &str -> &str -> bool -> bool
+has_file files manifest name root =
+  here = file_in files (&sibling manifest name) |> .is_some
+  there = file_in files name |> .is_some
+  here || (root && there)
+
+-- Names sorted and without repeats.
+export unique : Vec<String> -> Vec<String>
+unique names =
+  mut out = names
+  out.sort ()
+  out.dedup ()
+  out
+
+test "paths: file name, directory, sibling"
+  assert_eq! \-> file_name "a/b/Cargo.toml" \-> "Cargo.toml"
+  assert_eq! \-> dir_of "a/b/Cargo.toml" \-> "a/b"
+  assert_eq! \-> dir_of "Cargo.toml" \-> ""
+  assert_eq! \-> sibling "a/b/Cargo.toml" "Cargo.lock" \-> "a/b/Cargo.lock"
+  assert_eq! \-> sibling "Cargo.toml" "Cargo.lock" \-> "Cargo.lock"
+  assert_eq! \-> lock_files_for "x/package.json" \-> .to_vec ([.to_string "x/package-lock.json", .to_string "x/bun.lock"])
+  assert_eq! \-> ecosystem_of "tools/flake.nix" \-> Some Nix
+  assert_eq! \-> ecosystem_of "README.md" \-> None
+  assert_eq! \-> ROOT_FILES.len () \-> 9
+
+test "names normalise per registry"
+  assert_eq! \-> normalise Uv "Foo__Bar.baz-Qux" \-> "foo-bar-baz-qux"
+  assert_eq! \-> normalise Cargo "Serde_JSON" \-> "serde-json"
+  assert_eq! \-> normalise Npm "@scope/Name_x" \-> "@scope/Name_x"
+
+test "GitHub repositories in every spelling, and nothing else"
+  r = Some (crate::model::repo_id "o" "r")
+  assert_eq! \-> github_repo "https://github.com/O/r.git" \-> r.clone ()
+  assert_eq! \-> github_repo "git+https://github.com/o/r?ref=v1" \-> r.clone ()
+  assert_eq! \-> github_repo "git+ssh://git@github.com/o/r.git#v1" \-> r.clone ()
+  assert_eq! \-> github_repo "git@github.com:o/r.git" \-> r.clone ()
+  assert_eq! \-> github_repo "github:o/r/v1.2.0" \-> r.clone ()
+  assert_eq! \-> github_repo "https://gitlab.com/o/r" \-> None
+  assert_eq! \-> github_repo "github:o" \-> None
+
+test "a tag is a release only when it is plain semver"
+  assert_eq! \-> tag_version "v1.2.3" \-> Some (Version::new 1 2 3)
+  assert_eq! \-> tag_version "1.2.3" \-> Some (Version::new 1 2 3)
+  assert_eq! \-> tag_version "v1.2.3-rc.1" \-> None
+  assert_eq! \-> tag_version "nightly" \-> None
+  assert_eq! \-> tag_version "v1.2" \-> None
+
+test "the lowest version a requirement admits"
+  assert_eq! \-> lowest "1.2" \-> Some (Version::new 1 2 0)
+  assert_eq! \-> lowest "^1.2.3" \-> Some (Version::new 1 2 3)
+  assert_eq! \-> lowest "~1.2" \-> Some (Version::new 1 2 0)
+  assert_eq! \-> lowest "=1.2.3" \-> Some (Version::new 1 2 3)
+  assert_eq! \-> lowest ">=1.2.0, <2" \-> Some (Version::new 1 2 0)
+  assert_eq! \-> lowest ">= 1.2" \-> Some (Version::new 1 2 0)
+  assert_eq! \-> lowest "~=1.4" \-> Some (Version::new 1 4 0)
+  assert_eq! \-> lowest "1" \-> Some (Version::new 1 0 0)
+  assert_eq! \-> lowest "1.x" \-> Some (Version::new 1 0 0)
+  assert_eq! \-> lowest ">=1.2.0 <2.0.0" \-> Some (Version::new 1 2 0)
+  assert_eq! \-> lowest "*" \-> None
+  assert_eq! \-> lowest "<2" \-> None
+  assert_eq! \-> lowest "latest" \-> None
+
+test "a requirement moves to a version keeping its operator"
+  to = Version::new 1 5 0
+  assert_eq! \-> bump_requirement "^1.2" (&to) \-> "^1.5.0"
+  assert_eq! \-> bump_requirement "1.2" (&to) \-> "1.5.0"
+  assert_eq! \-> bump_requirement ">=1.2.0" (&to) \-> ">=1.5.0"
+  assert_eq! \-> bump_requirement "~=1.2" (&to) \-> "~=1.5.0"
+  assert_eq! \-> bump_requirement "==1.2.3" (&to) \-> "==1.5.0"
+  assert_eq! \-> bump_requirement ">=1.2,<2" (&to) \-> ">=1.5.0"
+  assert_eq! \-> bump_requirement "" (&to) \-> ">=1.5.0"
+
+test "a lock's version: registry entries first, the one the requirement takes"
+  found = .to_vec ([(Version::new 1 2 0, true), (Version::new 2 0 0, true), (Version::new 3 0 0, false)])
+  assert_eq! \-> choose (found.clone ()) "1" \-> Some (Version::new 1 2 0)
+  assert_eq! \-> choose (found.clone ()) "9" \-> Some (Version::new 2 0 0)
+  assert_eq! \-> choose (.to_vec ([(Version::new 3 0 0, false)])) "1" \-> Some (Version::new 3 0 0)
+  assert_eq! \-> choose (Vec::new ()) "1" \-> None
+
+const PEP503_SEPS : [char; 3] = ['-', '_', '.']
+const URL_ENDS : [char; 2] = ['#', '?']
+const CLAUSE_ENDS : [char; 2] = [',', '|']
+
+number : &str -> Option<u64>
+number s = s.parse () |> .ok
+
+#[cfg(test)]
+snapshot_of : Vec<(&str, &str)> -> Snapshot
+snapshot_of files =
+  owned = files.iter () |> .map (\f -> (f.0.to_string (), f.1.to_string ())) |> .collect : Vec<(String, String)>
+  Snapshot { repo = crate::model::repo_id "o" "r", permission = crate::model::Permission::Write, archived = false, default_branch = .to_string "main", head = .to_string "abc", files = owned, releases = Vec::new (), history = Vec::new (), branch = None, pulls = Vec::new (), issue = None }
+
+test "deps_of reads every manifest in every directory, and reports the broken ones"
+  s = snapshot_of (.to_vec ([("Cargo.toml", crate::eco_cargo::MANIFEST), ("web/package.json", crate::eco_npm::PACKAGE), ("flake.nix", crate::eco_nix::FLAKE), ("py/pyproject.toml", crate::eco_uv::PYPROJECT), ("bad/Cargo.toml", "[dependencies\n"), ("bad/package.json", "{"), ("README.md", "# hi")]))
+  r = deps_of (&s)
+  deps = r.0
+  problems = r.1
+  per = \e -> deps.iter () |> .filter (\d -> d.ecosystem == e) |> .count ()
+  assert_eq! \-> per Cargo \-> 8
+  assert_eq! \-> per Npm \-> 8
+  assert_eq! \-> per Nix \-> 5
+  assert_eq! \-> per Uv \-> 6
+  assert! \-> deps.iter () |> .all (\d -> d.manifest != "README.md")
+  assert! \-> deps.iter () |> .any (\d -> d.manifest == "web/package.json")
+  bad = problems.iter () |> .map (\p -> p.0.clone ()) |> .collect : Vec<String>
+  assert_eq! \-> bad \-> .to_vec ([.to_string "bad/Cargo.toml", .to_string "bad/package.json"])
+
+test "packages_of: what the repository publishes, names normalised"
+  s = snapshot_of (.to_vec ([("Cargo.toml", crate::eco_cargo::MANIFEST), ("web/package.json", crate::eco_npm::PACKAGE), ("flake.nix", crate::eco_nix::FLAKE), ("py/pyproject.toml", crate::eco_uv::PYPROJECT), ("private/package.json", "{\"name\": \"p\", \"private\": true}")]))
+  got = packages_of (&s)
+  assert_eq! \-> got \-> .to_vec ([Package { ecosystem = Cargo, registry = .to_string "crates.io", name = .to_string "my-crate", manifest = .to_string "Cargo.toml" }, Package { ecosystem = Npm, registry = .to_string "npm", name = .to_string "@me/app", manifest = .to_string "web/package.json" }, Package { ecosystem = Uv, registry = .to_string "pypi", name = .to_string "my-package", manifest = .to_string "py/pyproject.toml" }])
+
+test "an edit of a dependency the manifest does not have is an error"
+  s = snapshot_of (.to_vec ([("Cargo.toml", crate::eco_cargo::MANIFEST)]))
+  r = deps_of (&s)
+  mut d = r.0[0].clone ()
+  d.name := .to_string "absent"
+  assert! \-> edit (&d) crate::eco_cargo::MANIFEST (&Version::new 1 0 0) "v1.0.0" |> .is_err

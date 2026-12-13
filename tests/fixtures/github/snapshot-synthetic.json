@@ -1,0 +1,31 @@
+{"data":{"rateLimit":{"cost":1,"remaining":4990},"repository":{
+"viewerPermission":"WRITE","isArchived":true,
+"defaultBranchRef":{"name":"main","target":{"oid":"c4","history":{"nodes":[
+ {"oid":"c4","messageHeadline":"fix: a","messageBody":""},
+ {"oid":"c3","messageHeadline":"feat: b","messageBody":"body b"},
+ {"oid":"c2","messageHeadline":"chore: release","messageBody":""},
+ {"oid":"c1","messageHeadline":"feat: first","messageBody":""}]}}},
+"f0":{"text":"[package]\nname = \"r\"\n"},"f1":null,"f2":null,"f3":null,"f4":null,"f5":null,"f6":null,"f7":null,"f8":null,
+"f9":{"text":"{}\n"},
+"releases":{"nodes":[
+ {"tagName":"v1.4.0","isDraft":false,"isPrerelease":true,"tagCommit":{"oid":"c4"}},
+ {"tagName":"v1.3.0","isDraft":true,"isPrerelease":false,"tagCommit":null},
+ {"tagName":"v2.0.0-rc.1","isDraft":false,"isPrerelease":false,"tagCommit":{"oid":"c3"}},
+ {"tagName":"nightly","isDraft":false,"isPrerelease":false,"tagCommit":{"oid":"c4"}},
+ {"tagName":"v1.2.0","isDraft":false,"isPrerelease":false,"tagCommit":{"oid":"c2"}},
+ {"tagName":"1.1.0","isDraft":false,"isPrerelease":false,"tagCommit":{"oid":"c1"}}]},
+"branch":{"target":{"oid":"b1"}},
+"pullRequests":{"nodes":[
+ {"number":7,"id":"PR_7","url":"https://github.com/o/r/pull/7","state":"OPEN","body":"bump\n<!-- equilibrium:target=abc attempt=1 -->","headRepositoryOwner":{"login":"Someone"},"headRefOid":"h7","autoMergeRequest":{"enabledAt":"2026-12-01T00:00:00Z"},"labels":{"nodes":[{"name":"equilibrium"}]},"mergeCommit":null,
+  "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE","contexts":{"nodes":[
+   {"__typename":"CheckRun","name":"test","conclusion":"FAILURE","detailsUrl":"https://ci/test","databaseId":42},
+   {"__typename":"CheckRun","name":"lint","conclusion":"SUCCESS","detailsUrl":"https://ci/lint","databaseId":43},
+   {"__typename":"CheckRun","name":"slow","conclusion":null,"detailsUrl":"https://ci/slow","databaseId":44},
+   {"__typename":"StatusContext","context":"ci/legacy","state":"ERROR","targetUrl":"https://legacy"},
+   {"__typename":"StatusContext","context":"ci/ok","state":"SUCCESS","targetUrl":"https://ok"}]}}}}]}},
+ {"number":5,"id":"PR_5","url":"https://github.com/o/r/pull/5","state":"MERGED","body":"","headRepositoryOwner":{"login":"o"},"headRefOid":"h5","autoMergeRequest":null,"labels":{"nodes":[]},"mergeCommit":{"oid":"m1"},
+  "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS","contexts":{"nodes":[]}}}}]}},
+ {"number":4,"id":"PR_4","url":"https://github.com/o/r/pull/4","state":"CLOSED","body":"","headRepositoryOwner":null,"headRefOid":"h4","autoMergeRequest":null,"labels":{"nodes":[]},"mergeCommit":null,
+  "commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}]},
+"issues":{"nodes":[{"number":3,"url":"https://github.com/o/r/issues/3","body":"tracking"}]}
+}}}
