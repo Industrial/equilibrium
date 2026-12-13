@@ -35,8 +35,8 @@ cascades to the next hop. It repeats until nothing is behind: **equilibrium**.
 ```
 equilibrium status    [--config FILE] [--json | --dot]
 equilibrium plan      [--config FILE] [--json]
-equilibrium reconcile [--config FILE] [--dry-run] [--only OWNER/REPO] [--fail-on-needs-human]
-equilibrium watch     [--config FILE] [--interval DURATION]
+equilibrium reconcile [--config FILE] [--dry-run] [--only OWNER/REPO] [--fail-on-needs-human] [--json]
+equilibrium watch     [--config FILE] [--interval DURATION] [--json]
 equilibrium example-config
 ```
 
@@ -72,11 +72,31 @@ github = "Industrial/assay"
 
 [[repo]]
 github    = "Industrial/id_effect"
-manifests = ["crates/id_effect/Cargo.toml"]   # crates in subdirectories
+manifests = ["tools/extra/Cargo.toml"]   # optional: workspaces are discovered; list anything else
+
+[[repo]]
+github  = "Industrial/voltaic"
+publish = true             # after each release, publish to its registries
 
 [[repo]]
 github = "someone/their-app"   # not ours: fork + pull request, wait for them
 ```
+
+Per repository: `release` (default `true`) — release it after equilibrium's
+own merged work; `publish` (default `false`, needs `release = true`) — then
+publish its packages: `cargo publish`, `npm publish` (npm and bun),
+`uv build` + `uv publish`; flakes have no registry. The version published is
+the one each manifest names (equilibrium does not bump it); `plan` lists
+package and version. Tokens come from equilibrium's environment —
+`CARGO_REGISTRY_TOKEN`, `NPM_TOKEN`, `UV_PUBLISH_TOKEN` — and are handed only
+to the one command that uploads; a missing token fails the release before
+anything is tagged. A version the registry already has counts as published.
+Repositories equilibrium cannot push to never publish.
+
+After each pass (`reconcile`, every `watch` tick) a summary line counts the
+actions by kind, failures, GitHub calls, rate-limited calls, agent attempts
+and the pass's duration; `reconcile --json` and `watch --json` print the
+plan, outcomes and these metrics as JSON.
 
 Ecosystems: Cargo (`Cargo.toml`/`Cargo.lock`), Nix flakes
 (`flake.nix`/`flake.lock`), npm and bun (`package.json` and its lock), uv

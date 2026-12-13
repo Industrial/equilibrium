@@ -19,8 +19,9 @@ export data AgentConfig
   deriving (Debug, Clone, PartialEq, Eq)
 
 -- One member repository, the manifests to read besides the ones found by
--- convention, and whether equilibrium releases it after a merge.
-export data RepoConfig { export repo RepoId, export manifests Vec<String>, export release bool }
+-- convention, whether equilibrium releases it after a merge, and whether it
+-- then publishes its packages to their registries (publish.vlt; needs release).
+export data RepoConfig { export repo RepoId, export manifests Vec<String>, export release bool, export publish bool }
   deriving (Debug, Clone, PartialEq, Eq)
 
 -- Everything equilibrium.toml says, defaults filled in.
@@ -80,6 +81,10 @@ timeout = "45m"
 github = "Industrial/id_effect"
 # Manifests to read besides the ones found by convention.
 manifests = ["crates/id_effect/Cargo.toml"]
+# After its release, publish its packages to their registries (cargo
+# publish, npm publish, uv publish), with CARGO_REGISTRY_TOKEN, NPM_TOKEN or
+# UV_PUBLISH_TOKEN from equilibrium's environment. Needs release = true.
+publish = false
 
 [[repo]]
 github = "Industrial/equilibrium"
@@ -295,14 +300,17 @@ git_table t =
 
 repo_of : &Table -> Result<RepoConfig, EqError>
 repo_of t =
-  known = ["github", "manifests", "release"]
+  known = ["github", "manifests", "release", "publish"]
   (closed t "repo." (&known))?
   github = (t.get "github" |> .ok_or (problem (.to_string "every [[repo]] needs `github = \"owner/name\"`")))?
   name = (text_of github "repo." "github")?
   repo = (parse_repo_id (&name) |> .ok_or (problem ("`repo.github` must be owner/name, not #{name:?}")))?
   manifests = (strings_or t "repo." "manifests" (Vec::new ()))?
   release = (flag_or t "repo." "release" true)?
-  Ok (RepoConfig { repo, manifests, release })
+  publish = (flag_or t "repo." "publish" false)?
+  if publish && !release
+    return Err (problem ("#{shown (&repo)}: `repo.publish = true` needs `release = true` (equilibrium publishes after its own releases)"))
+  Ok (RepoConfig { repo, manifests, release, publish })
 
 -- Every [[repo]], each repository once.
 repos_of : Option<&Item> -> Result<Vec<RepoConfig>, EqError>
@@ -369,7 +377,7 @@ test "durations that are not"
 
 test "the smallest config takes every default"
   c = parse ONE |> .expect "parsed"
-  assert_eq! \-> c.repos \-> .to_vec ([RepoConfig { repo = repo_id "o" "a", manifests = Vec::new (), release = true }])
+  assert_eq! \-> c.repos \-> .to_vec ([RepoConfig { repo = repo_id "o" "a", manifests = Vec::new (), release = true, publish = false }])
   assert_eq! \-> c.agent \-> default_agent ()
   brief = "{brief}"
   assert_eq! \-> c.agent.command[2] \-> brief
@@ -427,7 +435,7 @@ release = false
   assert_eq! \-> c.agent.command.len () \-> 3
   assert_eq! \-> (c.agent.max_attempts, c.agent.concurrency) \-> (10, 1)
   assert_eq! \-> c.agent.timeout \-> Duration::from_secs 5400
-  assert_eq! \-> c.repos \-> .to_vec ([RepoConfig { repo = repo_id "owner" "name", manifests = .to_vec ([.to_string "a/Cargo.toml", .to_string "b/package.json"]), release = false }])
+  assert_eq! \-> c.repos \-> .to_vec ([RepoConfig { repo = repo_id "owner" "name", manifests = .to_vec ([.to_string "a/Cargo.toml", .to_string "b/package.json"]), release = false, publish = false }])
 
 test "inline and dotted tables read like sections"
   text = "agent = { max_attempts = 1 }\nlimits.jobs = 9\n[[repo]]\ngithub = \"o/a\"\n"
@@ -473,6 +481,16 @@ test "durations and strings in the file"
   assert! \-> config_error (&"label = \"\"\n#{ONE}") |> .contains "`label` may not be empty"
   assert! \-> config_error (&"[git]\nemail = \" \"\n#{ONE}") |> .contains "`git.email` may not be empty"
   assert! \-> config_error (&"agent = 1\n#{ONE}") |> .contains "`agent` must be a table"
+
+test "publishing: off by default, opt-in per repository, only with releases"
+  c = parse (&"#{ONE}publish = true\n") |> .expect "parsed"
+  assert! \-> c.repos[0].publish && c.repos[0].release
+  plain = parse ONE |> .expect "parsed"
+  assert! \-> !(plain.repos[0].publish)
+  e = config_error (&"#{ONE}release = false\npublish = true\n")
+  assert! \-> e.contains "o/a: `repo.publish = true` needs `release = true`"
+  assert! \-> config_error (&"#{ONE}publish = 1\n") |> .contains "`repo.publish` must be true or false"
+  assert! \-> parse (&"#{ONE}release = false\npublish = false\n") |> .is_ok
 
 test "TOML that does not parse names its line"
   e = config_error "[[repo]]\ngithub = \n"

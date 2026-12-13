@@ -224,13 +224,15 @@ export data Target { export hash String, export bumps Vec<Bump> }
 --   ArmMerge    GitHub's auto-merge (squash) on a green pull request;
 --   Fix         an LLM session on a red pull request, attempt `attempt`;
 --   NeedsHuman  the label, once, when attempts are spent;
---   Publish     a semver release of merged, unreleased work.
+--   Publish     a semver release of merged, unreleased work (an ensure: a
+--               tag already there is success), then `packages` published to
+--               their registries (opt-in; empty when publishing is off).
 export data Action
   = Update { repo RepoId, base String, head String, branch Option<String>, target Target, fork bool, pull Option<Pull>, issue Option<Issue> }
   | ArmMerge { repo RepoId, pull Pull }
   | Fix { repo RepoId, pull Pull, target Target, attempt u32 }
   | NeedsHuman { repo RepoId, pull Pull, why String }
-  | Publish { repo RepoId, tag String, version Version, commit String, notes String }
+  | Publish { repo RepoId, tag String, version Version, commit String, notes String, packages Vec<crate::publish::Publication> }
   deriving (Debug, Clone, PartialEq, Eq)
 
 -- What the planner saw and did nothing about, for the report.

@@ -6,6 +6,8 @@ import crate::model::{Action, Note, Plan, RepoId, World, can_push, latest, shown
 import crate::planner::{Analysis, Member}
 import crate::executor::{Outcome, Status, kind_of}
 import crate::graph::dot
+import crate::metrics::PassMetrics
+import crate::publish::{Publication, publication_text}
 
 -- One member's line in `status`.
 export data Row
@@ -122,7 +124,15 @@ action_text a =
     Action::ArmMerge { repo, pull } -> "#{shown repo}##{pull.number}: arm auto-merge"
     Action::Fix { repo, pull, attempt, .. } -> "#{shown repo}##{pull.number}: agent attempt #{attempt}"
     Action::NeedsHuman { repo, pull, why } -> "#{shown repo}##{pull.number}: hand to a human (#{why})"
-    Action::Publish { repo, tag, .. } -> "#{shown repo}: release #{tag}"
+    Action::Publish { repo, tag, packages, .. } -> "#{shown repo}: release #{tag}#{publishing_text packages}"
+
+publishing_text : &[Publication] -> String
+publishing_text ps =
+  if ps.is_empty ()
+    String::new ()
+  else
+    listed = ps.iter () |> .map publication_text |> .collect : Vec<String>
+    ", then publish #{listed.join ", "}"
 
 update_verb : bool -> bool -> String
 update_verb fork rewrite =
@@ -162,7 +172,36 @@ outcomes_text os =
     out.push_str ("#{outcome_text o}\n" |> .as_str)
   out
 
+-- A pass's counters, one line (printed after each pass: reconcile, and each
+-- watch tick).
+export summary_text : &PassMetrics -> String
+summary_text m =
+  total = m.actions.iter () |> .map (\a -> a.1) |> .sum : u64
+  kinds = m.actions.iter () |> .map (\a -> "#{a.0} #{a.1}") |> .collect : Vec<String>
+  by_kind = if kinds.is_empty ()
+    String::new ()
+  else
+    " (#{kinds.join ", "})"
+  "pass: #{total} action(s)#{by_kind}, #{m.failed} failed, #{m.gh_calls} GitHub call(s), #{m.rate_limited} rate-limited, #{m.agent_attempts} agent attempt(s), #{seconds_text m.seconds}"
+
 -- ------------------------------------------------------------ JSON
+
+-- A pass (`reconcile --json`, each `watch --json` tick): the plan, the
+-- outcomes and the counters, as one object.
+export pass_json : &Plan -> &[Outcome] -> &PassMetrics -> String
+pass_json p outcomes m =
+  actions = p.actions.iter () |> .map action_text |> .collect : Vec<String>
+  kinds = p.actions.iter () |> .map kind_of |> .collect : Vec<String>
+  notes = p.notes.iter () |> .map note_text |> .collect : Vec<String>
+  done = outcomes.iter () |> .map outcome_json |> .collect : Vec<serde_json::Value>
+  pretty (pass_value (plan_value actions kinds notes) done (metrics_json m))
+
+outcome_json : &Outcome -> serde_json::Value
+outcome_json o =
+  case &o.status of
+    Status::Done what -> outcome_value (&shown (&o.repo)) (&o.kind) "done" what
+    Status::Failed why -> outcome_value (&shown (&o.repo)) (&o.kind) "failed" why
+    Status::Bug why -> outcome_value (&shown (&o.repo)) (&o.kind) "bug" why
 
 export status_json : &[Row] -> &[Note] -> String
 status_json rows notes =
@@ -199,6 +238,40 @@ rust """
           .map(|(text, kind)| serde_json::json!({ "kind": kind, "action": text }))
           .collect();
       serde_json::json!({ "actions": listed, "notes": notes })
+  }
+
+  fn outcome_value(repo: &str, kind: &str, status: &str, detail: &str) -> serde_json::Value {
+      serde_json::json!({ "repo": repo, "kind": kind, "status": status, "detail": detail })
+  }
+
+  /// The counters as JSON: actions by kind as an object.
+  pub fn metrics_json(m: &PassMetrics) -> serde_json::Value {
+      let by_kind: serde_json::Map<String, serde_json::Value> =
+          m.actions.iter().map(|(k, n)| (k.clone(), serde_json::json!(n))).collect();
+      serde_json::json!({
+          "actions": by_kind, "failed": m.failed, "gh_calls": m.gh_calls,
+          "rate_limited": m.rate_limited, "agent_attempts": m.agent_attempts,
+          "seconds": m.seconds,
+      })
+  }
+
+  fn pass_value(plan: serde_json::Value, outcomes: Vec<serde_json::Value>, metrics: serde_json::Value) -> serde_json::Value {
+      let mut v = plan;
+      if let Some(o) = v.as_object_mut() {
+          o.insert("outcomes".into(), serde_json::Value::Array(outcomes));
+          o.insert("metrics".into(), metrics);
+      }
+      v
+  }
+
+  /// Seconds with one decimal: `3.0s`.
+  fn seconds_text(s: f64) -> String {
+      format!("{s:.1}s")
+  }
+
+  /// One line of JSON (a `watch --json` tick).
+  pub fn compact(text: &str) -> String {
+      serde_json::from_str::<serde_json::Value>(text).map(|v| v.to_string()).unwrap_or_else(|_| text.to_string())
   }
 
   fn pretty(v: serde_json::Value) -> String {

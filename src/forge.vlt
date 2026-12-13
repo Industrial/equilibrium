@@ -126,7 +126,15 @@ log_tail_live l repo job =
   args = .to_vec ([.to_string "--allow-escape-sequences", path])
   call l args |> .map (\log -> tail_lines (&plain (&log)) LOG_LINES)
 
+contents_live : &Live -> RepoId -> Vec<String> -> Vec<String> -> Effect<crate::caps::Contents, EqError, HNil>
+contents_live l repo dirs files =
+  query = crate::github::contents_query (&dirs) (&files)
+  args = graphql (&query) (.to_vec ([field "owner" (&repo.owner), field "name" (&repo.name)]))
+  call l args |> .flat_map (move \body -> lifted (crate::github::decode_contents (&repo) (&dirs) (&files) (&body)))
+
 instance ForgeRead Live
+  contents : &self -> RepoId -> Vec<String> -> Vec<String> -> Effect<crate::caps::Contents, EqError, HNil>
+  contents self repo dirs files = contents_live self repo dirs files
   viewer : &self -> Effect<String, EqError, HNil>
   viewer self = viewer_live self
   snapshot : &self -> RepoId -> Vec<String> -> Effect<Snapshot, EqError, HNil>

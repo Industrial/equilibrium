@@ -195,12 +195,56 @@ json text = serde_json::from_str text |> .ok
 export locked : &[(String, String)] -> &str -> &str -> &str -> Option<Version>
 locked files manifest package _requirement =
   text = (crate::eco::lock_text files manifest "package-lock.json")?
-  doc = (json (&text))?
-  key = "node_modules/#{package}"
-  modern = doc.get "packages" |> .and_then (\p -> p.get (&key))
-  entry = (modern |> .or (doc.get "dependencies" |> .and_then (\d -> d.get package)))?
-  version = (entry.get "version" |> .and_then (\v -> v.as_str ()))?
+  versions = npm_versions (&text)
+  version = (versions.get package)?
   loose version
+
+rust """
+  /// package → version of a package-lock.json (lockfile v2/v3 `packages`, else
+  /// v1 `dependencies`), parsed once per lock text (memoised by its hash, at
+  /// most 64 texts): a monorepo's one big lock is consulted for every
+  /// dependency of every member.
+  fn npm_versions(text: &str) -> std::sync::Arc<std::collections::HashMap<String, String>> {
+      use std::collections::HashMap;
+      use std::hash::{Hash, Hasher};
+      use std::sync::{Arc, Mutex, OnceLock};
+      type Versions = Arc<HashMap<String, String>>;
+      static CACHE: OnceLock<Mutex<HashMap<(u64, usize), Versions>>> = OnceLock::new();
+      let mut h = std::collections::hash_map::DefaultHasher::new();
+      text.hash(&mut h);
+      let key = (h.finish(), text.len());
+      let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+      if let Some(found) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+          return found.clone();
+      }
+      let mut out = HashMap::new();
+      if let Ok(doc) = serde_json::from_str::<serde_json::Value>(text) {
+          if let Some(deps) = doc.get("dependencies").and_then(|d| d.as_object()) {
+              for (name, entry) in deps {
+                  if let Some(v) = entry.get("version").and_then(|v| v.as_str()) {
+                      out.insert(name.clone(), v.to_string());
+                  }
+              }
+          }
+          if let Some(pkgs) = doc.get("packages").and_then(|p| p.as_object()) {
+              for (path, entry) in pkgs {
+                  if let (Some(name), Some(v)) = (path.strip_prefix("node_modules/"), entry.get("version").and_then(|v| v.as_str())) {
+                      if !name.contains("/node_modules/") {
+                          out.insert(name.to_string(), v.to_string());
+                      }
+                  }
+              }
+          }
+      }
+      let found = Arc::new(out);
+      let mut held = cache.lock().unwrap_or_else(|p| p.into_inner());
+      if held.len() >= 64 {
+          held.clear();
+      }
+      held.insert(key, found.clone());
+      found
+  }
+"""
 
 -- `npm install --package-lock-only --ignore-scripts` beside a
 -- package-lock.json, `bun install --lockfile-only --ignore-scripts` beside a

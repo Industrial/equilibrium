@@ -426,6 +426,42 @@ decode_snapshot repo paths body =
   issue = nodes_at r "/issues/nodes" |> .first |> .map (\n -> issue_of n)
   Ok (Snapshot { repo = repo.clone (), permission = permission_of (&text_of r "viewerPermission"), archived = flag r "isArchived", default_branch = text_at r "/defaultBranchRef/name", head = text_at r "/defaultBranchRef/target/oid", files = files_of r paths, releases, history = history_of r newest, branch = some_text_at r "/branch/target/oid", pulls, issue })
 
+-- ------------------------------------------------------------ contents (#6)
+
+-- One query: a tree listing per directory (`d0`, `d1`, …) and a blob per file
+-- (`f0`, `f1`, …), all at HEAD of the default branch.
+export contents_query : &[String] -> &[String] -> String
+contents_query dirs files =
+  mut fields = String::new ()
+  mut i = 0 : usize
+  for d in dirs
+    spec = "HEAD:#{d}"
+    expr = quoted (&spec)
+    field = "d#{i}: object(expression: #{expr}) { ... on Tree { entries { name type } } } "
+    fields.push_str (&field)
+    i := i + 1
+  fields.push_str (&file_fields files)
+  "query($owner: String!, $name: String!) { rateLimit { cost remaining } repository(owner: $owner, name: $name) { #{fields}} }"
+
+-- The subdirectories of each listed directory, and the files that exist.
+export decode_contents : &RepoId -> &[String] -> &[String] -> &str -> Result<crate::caps::Contents, EqError>
+decode_contents repo dirs files body =
+  doc = (json_of body)?
+  r = (doc.pointer "/data/repository" |> .filter (\x -> !(x.is_null ())) |> .ok_or (Repo ("#{shown repo}: no such repository")))?
+  mut listed = Vec::new ()
+  mut i = 0 : usize
+  for d in dirs
+    ptr = "/d#{i}/entries"
+    listed.push ((d.clone (), subdirs (r.pointer (&ptr))))
+    i := i + 1
+  Ok (crate::caps::Contents { dirs = listed, files = files_of r files })
+
+subdirs : Option<&Value> -> Vec<String>
+subdirs entries =
+  case entries |> .and_then (\e -> e.as_array ()) of
+    None -> Vec::new ()
+    Some list -> list.iter () |> .filter (\e -> text_of e "type" == "tree") |> .map (\e -> text_of e "name") |> .collect
+
 -- The GraphQL query's cost, when it asked for `rateLimit` (for reports).
 export cost_of : &str -> Option<u64>
 cost_of body = serde_json::from_str body |> .ok () |> .and_then (\v : Value -> v.pointer "/data/rateLimit/cost" |> .and_then (\c -> c.as_u64 ()))

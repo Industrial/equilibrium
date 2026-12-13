@@ -60,6 +60,15 @@ voltaic!(executor);
 voltaic!(observe);
 voltaic!(report);
 voltaic!(pass);
+voltaic!(workspace);
 
+
+// The model-based test and the interleavings: test-only (proptest is a
+// dev-dependency).
+#[cfg(test)]
+voltaic!(model_tests);
+
+voltaic!(publish);
+voltaic!(metrics);
 
 voltaic!(app);

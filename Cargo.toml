@@ -31,6 +31,12 @@ tokio = { version = "1", features = ["process", "time", "signal"] }
 # grandchildren that kill_on_drop alone would leave running).
 libc = "0.2"
 
+# The model-based test (src/model_tests.vlt) runs on id_effect's StateMachine,
+# which is behind its `proptest` feature; proptest itself for the strategies.
+[dev-dependencies]
+id_effect = { version = "=0.13.0", features = ["proptest"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
+
 # Voltaic as a library: build.rs compiles src/*.vlt into OUT_DIR. Pinned
 # exactly (never 0.2.0: it miscompiles).
 [build-dependencies]
