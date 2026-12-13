@@ -31,6 +31,7 @@ macro_rules! voltaic {
 // Shared: change each in its own pull request.
 voltaic!(error);
 voltaic!(model);
+voltaic!(run);
 
 // One owner each (see docs/plan.md): parallel work never shares a file.
 voltaic!(config);
