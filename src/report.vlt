@@ -106,6 +106,7 @@ note_text n =
     Note::Unpinned { repo, dep, why } -> "#{shown repo}: #{dep}: #{why}"
     Note::Unreadable { repo, why } -> "#{shown repo}: unreadable: #{why}"
     Note::Archived { repo } -> "#{shown repo}: archived"
+    Note::Ignored { repo, dep } -> "#{shown repo}: #{dep} is left where it is (ignore)"
 
 names : &[RepoId] -> String
 names rs = rs.iter () |> .map shown |> .collect : Vec<String> |> .join ", "

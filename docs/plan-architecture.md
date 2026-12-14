@@ -538,7 +538,7 @@ commands" gains the process-group and env rules; the exit-code line; `--dry-run`
 | `Schema` + `schema-serde` (S2) | not used | GitHub's and the registries' JSON is decoded by pure, table-tested decoders over `serde_json::Value` (`github.vlt`, `registry.vlt`); nothing past them sees a `Value`. |
 | `proptest`, `StateMachine`, `assert_interleavings` | used (dev) | `model_tests.vlt`: a model-based test (release, red CI, tick, pass, human push, closed PR, crash mid-pass; 200 sequences, shrinking) with AC1/AC4 checked after every command and convergence after any disturbance; interleavings of concurrent dependee jobs over 64 seeds with the bounds asserted. AC3 is also a seeded property over random DAGs (`pass.vlt`). |
 | Errors: boundary enums (§6) | one `EqError` by disposition, plus `Disposition` | Every caller decides by disposition only; per-boundary enums added types without adding decisions. |
-| Voltaic 2.0.0 (§18.2) | still 0.3.0 | Unchanged; equilibrium itself reports this as drift (dogfood). |
+| Voltaic 2.0.0 (§18.2) | not pursued; stays on 0.3.0 | `voltaic migrate` 2.0.0 refuses 23 of 34 files on emitter-only differences and mistranslates one call (findings on #5). The dogfood config `ignore`s voltaic-driver/diag for equilibrium, so it does not chase 2.0. |
 | AC3 bound | `3 · depth + 1` passes | A hop is three passes (open, arm, release); plan.md updated. |
 
 ### Spikes

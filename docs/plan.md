@@ -90,7 +90,7 @@ a diamond move once. Branch `equilibrium/update`; marker
 | 3 ✅ | reconcile-core → cli | `marker.vlt`, `planner.vlt`, `observe.vlt`, `executor.vlt`, `policy.vlt`, `report.vlt`, `cli.vlt`, `app.vlt` |
 | 4 ✅ | agent · release | `fix.vlt` (brief, diff guard), `agent.vlt`; releases are the planner's `Publish` and `version.vlt` |
 | 5 ✅ | watch · convergence-suite | `pass.vlt` (watch, and the AC1–AC7 suite on the simulator), `tests/exit_codes.rs` |
-| 6 ◐ | dogfood | `status`/`plan` run read-only against Industrial's repositories; a live `reconcile` is the operator's call |
+| 6 ✅ | dogfood | `dogfood/equilibrium.toml` over Industrial's repositories; first live `reconcile` 2026-12-14: 4/4 settled, 0 actions, 8 GitHub calls, 4.8 s |
 
 What was built differs from the first sketch where the architecture addendum
 (`plan-architecture.md`) says so; that document describes the code as it is.

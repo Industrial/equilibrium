@@ -246,6 +246,7 @@ export data Note
   | Unpinned { repo RepoId, dep String, why String }
   | Unreadable { repo RepoId, why String }
   | Archived { repo RepoId }
+  | Ignored { repo RepoId, dep String }
   deriving (Debug, Clone, PartialEq, Eq)
 
 -- One pass's plan.

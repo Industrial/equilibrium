@@ -32,7 +32,7 @@ import crate::version::{Level, next_version, notes_of, release_level, tag_of}
 -- A configured repository: whether equilibrium may release it, whether it
 -- publishes its packages after a release, and extra
 -- manifest paths beyond the root ones.
-export data Member { export repo RepoId, export release bool, export manifests Vec<String>, export publish bool }
+export data Member { export repo RepoId, export release bool, export manifests Vec<String>, export publish bool, export ignore Vec<String> }
   deriving (Debug, Clone, PartialEq, Eq)
 
 export data Settings { export max_attempts u32 }
@@ -102,8 +102,16 @@ edges_of members snapshots =
         notes.push (Note::Unreadable { repo = s.repo.clone (), why = "#{p.0}: #{p.1}" })
       for d in found.0
         if resolve members (&pkgs) (&s.repo) (&d) is Some r
-          edges.push (Edge { dependee = s.repo.clone (), dependency = r, dep = d })
+          if ignores members (&s.repo) (&d.name)
+            notes.push (Note::Ignored { repo = s.repo.clone (), dep = d.name.clone () })
+          else
+            edges.push (Edge { dependee = s.repo.clone (), dependency = r, dep = d })
+  notes.dedup ()
   (edges, notes)
+
+-- Whether the member's configuration leaves this dependency where it is.
+ignores : &[Member] -> &RepoId -> &str -> bool
+ignores members r name = members.iter () |> .any (\m -> &m.repo == r && (m.ignore.iter () |> .any (\i -> i == name)))
 
 -- The registry packages whose newest published version the observer must
 -- read: every registry dependency that resolves to a member, and every

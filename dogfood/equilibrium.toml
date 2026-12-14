@@ -1,0 +1,28 @@
+# equilibrium over Industrial's own repositories (#4, wave 6 of docs/plan.md).
+#
+#   equilibrium status    --config dogfood/equilibrium.toml
+#   equilibrium reconcile --config dogfood/equilibrium.toml
+#
+# Workspaces (id_effect's and voltaic's crates) are discovered; nothing here
+# lists their manifests. Nothing is published to a registry: releases are tags
+# and GitHub releases only.
+
+[agent]
+command = ["claude", "-p", "{brief}"]
+max_attempts = 2
+concurrency = 1
+timeout = "45m"
+
+[[repo]]
+github = "Industrial/id_effect"
+
+[[repo]]
+github = "Industrial/voltaic"
+
+[[repo]]
+github = "Industrial/assay"
+
+[[repo]]
+github = "Industrial/equilibrium"
+# Voltaic 2.0.0 cannot be migrated to mechanically yet (#5): stay on 0.3.0.
+ignore = ["voltaic-driver", "voltaic-diag"]
