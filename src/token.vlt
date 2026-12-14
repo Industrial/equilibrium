@@ -1,0 +1,84 @@
+-- Where the GitHub token comes from, read at every use: a fixed value (the
+-- process's GH_TOKEN / GITHUB_TOKEN), or a file that something else keeps
+-- fresh (`[github] token_file`; on drakkar, a GitHub App's installation token
+-- minted every half hour, which lasts an hour). A file wins over a value, and
+-- is read again for every gh and git call, so a rotated token is picked up
+-- without restarting `watch`. Neither is ever logged or put in argv; the
+-- agent's environment never gets either (agent.vlt).
+
+import std::sync::Arc
+import id_effect::{Effect, HNil}
+import crate::error::EqError
+import crate::run::{Cmd, Ran, Runner, Runners}
+
+-- No Debug: it may hold the token.
+export data Source { export fixed Option<String>, export file Option<String> }
+  deriving (Clone, Default)
+
+-- The token now: the file's first line when a file is set (None when it is
+-- missing or empty: the caller then runs with gh's own login), else the value.
+export current : &Source -> Option<String>
+current s =
+  case &s.file of
+    Some path -> from_file path
+    None -> s.fixed.clone () |> .filter (\t -> !t.is_empty ())
+
+from_file : &str -> Option<String>
+from_file path =
+  text = (std::fs::read_to_string path |> .ok ())?
+  line = text.lines () |> .next () |> .unwrap_or "" |> .trim () |> .to_string
+  if line.is_empty ()
+    None
+  else
+    Some line
+
+-- `GH_TOKEN` for a command's environment, when there is a token.
+export env_of : &Source -> Vec<(String, String)>
+env_of s =
+  case current s of
+    Some t -> .to_vec ([(.to_string "GH_TOKEN", t)])
+    None -> Vec::new ()
+
+-- A runner that gives `GH_TOKEN` to git's authenticated network commands (the
+-- ones that use gh as their credential helper), and to nothing else.
+export data Authed { export inner Runners, export source Source }
+
+uses_gh : &Cmd -> bool
+uses_gh c = c.program == "git" && (c.args.iter () |> .any (\a -> a.as_str () == "credential.helper=!gh auth git-credential"))
+
+instance Runner Authed
+  run : &self -> Cmd -> Effect<Ran, EqError, HNil>
+  run self c =
+    mut cmd = c
+    if uses_gh (&cmd)
+      cmd.env.extend (env_of (&self.source))
+    self.inner.0.run cmd
+
+export authed : Runners -> Source -> Runners
+authed inner source = Runners (Arc::new (Authed { inner, source }))
+
+test "a file wins over a value and is read at every use; empty is none"
+  path = std::env::temp_dir () |> .join ("equilibrium-token-#{std::process::id ()}") |> .to_string_lossy |> .to_string
+  std::fs::write (&path) "ghs_one\n" |> .expect "write"
+  s = Source { fixed = Some (.to_string "fixed"), file = Some (path.clone ()) }
+  assert_eq! \-> current (&s) \-> Some (.to_string "ghs_one")
+  std::fs::write (&path) "ghs_two\n" |> .expect "write"
+  assert_eq! \-> current (&s) \-> Some (.to_string "ghs_two")
+  std::fs::write (&path) "\n" |> .expect "write"
+  assert_eq! \-> current (&s) \-> None
+  std::fs::remove_file (&path) |> .ok ()
+  assert_eq! \-> current (&s) \-> None
+  fixed = Source { fixed = Some (.to_string "fixed"), file = None }
+  assert_eq! \-> current (&fixed) \-> Some (.to_string "fixed")
+  assert! \-> current (&Source::default ()) |> .is_none
+
+test "only git's gh-authenticated commands get the token"
+  seen = crate::proc::script (Vec::new ())
+  r = authed (crate::proc::scripted (seen.clone ())) (Source { fixed = Some (.to_string "tok"), file = None })
+  net = Cmd { program = .to_string "git", args = .to_vec ([.to_string "-c", .to_string "credential.helper=!gh auth git-credential", .to_string "fetch"]), cwd = None, env = Vec::new (), timeout = None }
+  local = Cmd { program = .to_string "git", args = .to_vec ([.to_string "status"]), cwd = None, env = Vec::new (), timeout = None }
+  id_effect::testing::expect_exit_success (id_effect::testing::run_test (r.0.run net))
+  id_effect::testing::expect_exit_success (id_effect::testing::run_test (r.0.run local))
+  got = crate::proc::received (&seen)
+  assert_eq! \-> got[0].env \-> .to_vec ([(.to_string "GH_TOKEN", .to_string "tok")])
+  assert! \-> got[1].env.is_empty ()

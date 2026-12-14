@@ -23,7 +23,7 @@ import std::time::{Duration, SystemTime, UNIX_EPOCH}
 -- The live forge: `gh` is the gh program, `token` the GitHub token (None:
 -- gh's own login), `label` the tracking issue's label. No Debug: it holds
 -- the token.
-export data Live { export runner Runners, export gh String, export token Option<String>, export label String }
+export data Live { export runner Runners, export gh String, export token crate::token::Source, export label String }
   deriving (Clone)
 
 -- How long one gh call may take.
@@ -58,9 +58,7 @@ export gh_cmd : &Live -> Vec<String> -> Cmd
 gh_cmd l args =
   mut all = strings (&["api", "--include"])
   all.extend args
-  env = case &l.token of
-    Some t -> .to_vec ([(.to_string "GH_TOKEN", t.clone ())])
-    None -> Vec::new ()
+  env = crate::token::env_of (&l.token)
   Cmd { program = l.gh.clone (), args = all, cwd = None, env, timeout = Some (Duration::from_secs GH_LIMIT) }
 
 -- The call as a message names it: method and path, never the field values
@@ -351,7 +349,7 @@ answer code body =
 
 #[cfg(test)]
 live_over : &Scripted -> Live
-live_over s = Live { runner = Runners (Arc::new (s.clone ())), gh = .to_string "gh", token = Some (.to_string "t0ken"), label = .to_string "equilibrium" }
+live_over s = Live { runner = Runners (Arc::new (s.clone ())), gh = .to_string "gh", token = crate::token::Source { fixed = Some (.to_string "t0ken"), file = None }, label = .to_string "equilibrium" }
 
 #[cfg(test)]
 r_of : &Scripted -> Arc<dyn ForgeRead + Send + Sync>
@@ -406,7 +404,7 @@ test "a snapshot is one GraphQL call: variables as raw fields, the token, 30 s"
 
 test "no token: gh's own login, no GH_TOKEN"
   s = scripted (.to_vec ([("graphql", answer 200 "{\"data\":{\"viewer\":{\"login\":\"Me\"}}}")]))
-  l = Live { token = None, ...live_over (&s) }
+  l = Live { token = crate::token::Source::default (), ...live_over (&s) }
   rl = reader l
   assert_eq! \-> ok_of (rl.0.viewer ()) \-> "me"
   assert! \-> calls_of (&s) |> .first |> .map (\c -> c.env.is_empty ()) |> .unwrap_or false

@@ -83,7 +83,12 @@ token : Option<String>
 token = std::env::var "GH_TOKEN" |> .ok () |> .or (std::env::var "GITHUB_TOKEN" |> .ok ()) |> .filter (\t -> !t.is_empty ())
 
 forge_of : &Config -> crate::forge::Live
-forge_of c = crate::forge::Live { runner = crate::proc::live (crate::proc::default_env ()), gh = .to_string "gh", token = token (), label = c.label.clone () }
+forge_of c = crate::forge::Live { runner = crate::proc::live (crate::proc::default_env ()), gh = .to_string "gh", token = source_of c, label = c.label.clone () }
+
+-- The token for gh and git: `[github] token_file` (read at every call), else
+-- GH_TOKEN / GITHUB_TOKEN, else gh's own login.
+source_of : &Config -> crate::token::Source
+source_of c = crate::token::Source { fixed = token (), file = c.token_file.clone () }
 
 reads_of : &Config -> ReadCaps
 reads_of c =
@@ -93,7 +98,7 @@ reads_of c =
 writes_of : &Config -> WriteCaps
 writes_of c =
   runner = crate::proc::live (crate::proc::default_env ())
-  git = crate::git::live (crate::git::Live { runner = runner.clone (), cache = cache_root c, name = c.git_name.clone (), email = c.git_email.clone (), host = .to_string "https://github.com" })
+  git = crate::git::live (crate::git::Live { runner = crate::token::authed (runner.clone ()) (source_of c), cache = cache_root c, name = c.git_name.clone (), email = c.git_email.clone (), host = .to_string "https://github.com" })
   agent = crate::agent::live (crate::agent::Live { runner = runner.clone (), command = c.agent.command.clone () })
   WriteCaps { forge = crate::forge::writer (forge_of c), git, runner, agent, bounds = bounds c.agent.concurrency c.git_jobs }
 

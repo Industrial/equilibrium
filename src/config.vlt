@@ -39,6 +39,7 @@ export data Config
   , export git_name String
   , export git_email String
   , export cache Option<String>
+  , export token_file Option<String>
   , export max_wait Duration
   , export interval Duration
   , export label String
@@ -55,6 +56,11 @@ label = "equilibrium"
 interval = "10m"
 # A local cache of clones; deleting it loses nothing.
 # cache = "/var/cache/equilibrium"
+
+[github]
+# A file holding the GitHub token, read again for every call (a minted,
+# rotating token). Without it: GH_TOKEN / GITHUB_TOKEN, else gh's own login.
+# token_file = "/run/equilibrium-token/token"
 
 [limits]
 # Repositories observed, dependees acted on, git operations: at once.
@@ -339,7 +345,7 @@ export parse : &str -> Result<Config, EqError>
 parse text =
   doc = (DocumentMut::from_str text |> .map_err (\e -> problem (e.to_string ())))?
   t = doc.as_table ()
-  known = ["label", "interval", "cache", "limits", "git", "agent", "repo"]
+  known = ["label", "interval", "cache", "limits", "git", "github", "agent", "repo"]
   (closed t "" (&known))?
   agent = (agent_of (t.get "agent"))?
   limits = (limits_of (t.get "limits"))?
@@ -348,7 +354,23 @@ parse text =
   label = (word_or t "" "label" "equilibrium")?
   interval = (duration_or t "" "interval" "10m")?
   cache = (optional_text t "" "cache")?
-  Ok (Config { agent, repos, observe = limits.observe, jobs = limits.jobs, git_jobs = limits.git, git_name = git.0, git_email = git.1, cache, max_wait = limits.max_wait, interval, label })
+  token_file = (github_of (t.get "github"))?
+  Ok (Config { agent, repos, observe = limits.observe, jobs = limits.jobs, git_jobs = limits.git, git_name = git.0, git_email = git.1, cache, token_file, max_wait = limits.max_wait, interval, label })
+
+-- `[github] token_file`: a file holding the token, read at every call
+-- (token.vlt); absent, the token is GH_TOKEN / GITHUB_TOKEN, else gh's login.
+github_of : Option<&Item> -> Result<Option<String>, EqError>
+github_of item =
+  case item of
+    None -> Ok None
+    Some i -> github_table (table_of i (.to_string "github"))
+
+github_table : Result<&dyn TableLike, EqError> -> Result<Option<String>, EqError>
+github_table found =
+  t = found?
+  known = ["token_file"]
+  (closed t "github." (&known))?
+  optional_text t "github." "token_file"
 
 -- ------------------------------------------------------------ tests
 
@@ -485,6 +507,13 @@ test "durations and strings in the file"
   assert! \-> config_error (&"label = \"\"\n#{ONE}") |> .contains "`label` may not be empty"
   assert! \-> config_error (&"[git]\nemail = \" \"\n#{ONE}") |> .contains "`git.email` may not be empty"
   assert! \-> config_error (&"agent = 1\n#{ONE}") |> .contains "`agent` must be a table"
+
+test "the token file is optional, and closed like every table"
+  c = parse (&"[github]\ntoken_file = \"/run/t\"\n#{ONE}") |> .expect "parsed"
+  assert_eq! \-> c.token_file \-> Some (.to_string "/run/t")
+  plain = parse ONE |> .expect "parsed"
+  assert! \-> plain.token_file.is_none ()
+  assert! \-> config_error (&"[github]\ntoken = \"x\"\n#{ONE}") |> .contains "unknown key `github.token`"
 
 test "ignored dependencies are a list of names, empty by default"
   c = parse (&"#{ONE}ignore = [\"voltaic-driver\", \"serde\"]\n") |> .expect "parsed"

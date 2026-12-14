@@ -61,6 +61,7 @@ voltaic!(observe);
 voltaic!(report);
 voltaic!(pass);
 voltaic!(workspace);
+voltaic!(token);
 
 
 // The model-based test and the interleavings: test-only (proptest is a
