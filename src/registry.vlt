@@ -4,16 +4,16 @@
 --
 -- Registry names: `crates.io`, `npm`, `pypi` (model.vlt's `Source::Registry`).
 
-import std::sync::Arc
-import std::time::Duration
+import crate::caps::{Registry, RegistryTool}
+import crate::error::EqError::{Repo, Transient}
+import crate::error::{EqError, lifted}
+import crate::model::package_key
+import crate::run::{Cmd, Ran, Runners, tail_lines}
 import id_effect::{Effect, HNil, succeed}
 import semver::Version
 import serde_json::Value
-import crate::caps::{Registry, RegistryTool}
-import crate::error::{EqError, lifted}
-import crate::error::EqError::{Repo, Transient}
-import crate::model::package_key
-import crate::run::{Cmd, Ran, Runners, tail_lines}
+import std::sync::Arc
+import std::time::Duration
 
 export data Live { export runner Runners, export curl String }
   deriving (Clone)

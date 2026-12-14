@@ -5,8 +5,8 @@
 -- Internally a node is its index in `nodes`, and `adjacency` lists each
 -- node's distinct dependencies by index, ascending.
 
-import std::collections::VecDeque
 import crate::model::{Edge, RepoId, shown}
+import std::collections::VecDeque
 
 -- `nodes` sorted and distinct; every edge between two of them, never a node
 -- to itself. Several edges may join one pair: one per dependency declared.

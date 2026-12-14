@@ -13,20 +13,20 @@
 -- The order inside an update is issue → branch → pull request → label, each
 -- step an ensure, so a pass interrupted between any two converges next pass.
 
+import crate::caps::{ForgeReader, Lease, Opened, PullDraft, RegistryTool, WriteCaps}
+import crate::eco::{edit, lock_files_for, relock}
+import crate::error::{EqError, lifted}
+import crate::fix::{brief, refusal}
+import crate::marker::{BRANCH, issue_body, issue_title, message_of, parse, pull_body, title_of, with_marker}
+import crate::metrics::{Metrics, action_done}
+import crate::model::Ecosystem
+import crate::model::{Action, Bump, Marker, Pull, PullState, RepoId, Target, action_repo}
+import crate::policy::{guarded, patient}
+import crate::publish::{NPMRC, Publication, Tokens, already_published, already_there, missing_tokens, publication_text, publish_cmds, slug, token_for}
+import crate::run::{Cmd, checked}
+import id_effect::{Concurrency, Effect, HNil, Never, acquire_use_release, effect, for_each_par, sleep, succeed}
 import std::sync::Arc
 import std::time::Duration
-import id_effect::{Concurrency, Effect, HNil, Never, acquire_use_release, effect, for_each_par, sleep, succeed}
-import crate::caps::{ForgeReader, Lease, Opened, PullDraft, RegistryTool, WriteCaps}
-import crate::error::{EqError, lifted}
-import crate::policy::{guarded, patient}
-import crate::marker::{BRANCH, issue_body, issue_title, message_of, parse, pull_body, title_of, with_marker}
-import crate::model::{Action, Bump, Marker, Pull, PullState, RepoId, Target, action_repo}
-import crate::eco::{edit, lock_files_for, relock}
-import crate::fix::{brief, refusal}
-import crate::run::{Cmd, checked}
-import crate::metrics::{Metrics, action_done}
-import crate::publish::{NPMRC, Publication, Tokens, already_published, already_there, missing_tokens, publication_text, publish_cmds, slug, token_for}
-import crate::model::Ecosystem
 
 -- How the executor goes.
 --   work          the root of its work trees;

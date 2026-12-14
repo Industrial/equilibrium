@@ -4,16 +4,16 @@
 -- member that cannot be read is `unobserved` (its dependees wait); an error
 -- whose disposition is to abort the pass (auth, a local command) aborts it.
 
-import std::time::Duration
-import std::sync::Arc
-import id_effect::{Concurrency, Effect, HNil, Never, effect, fail, for_each_par, succeed}
-import semver::Version
 import crate::caps::{Contents, ReadCaps}
+import crate::eco::lock_files_for
 import crate::error::{Disposition, EqError, disposition}
-import crate::policy::{guarded, patient}
 import crate::model::{RepoId, Snapshot, World, package_key}
 import crate::planner::{Member, wanted}
-import crate::eco::lock_files_for
+import crate::policy::{guarded, patient}
+import id_effect::{Concurrency, Effect, HNil, Never, effect, fail, for_each_par, succeed}
+import semver::Version
+import std::sync::Arc
+import std::time::Duration
 
 -- The files a member's snapshot reads beyond the root ones: its extra
 -- manifests and their lock files.

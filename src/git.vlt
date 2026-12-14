@@ -8,12 +8,12 @@
 -- is not on the forge). On github.com, git asks gh for credentials; no token
 -- is ever in a URL or an argument.
 
-import std::sync::Arc
-import id_effect::{Effect, HNil, Never, effect, fail, succeed, sync}
 import crate::caps::{Change, Git, GitTool, Lease}
 import crate::error::EqError
 import crate::model::RepoId
 import crate::run::{Cmd, Ran, Runners, checked, tail_lines}
+import id_effect::{Effect, HNil, Never, effect, fail, succeed, sync}
+import std::sync::Arc
 
 -- `host` is `https://github.com`; tests point it at a `file://` directory of
 -- bare repositories (`<host>/<owner>/<name>.git`). `name` and `email` sign

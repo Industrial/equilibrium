@@ -5,11 +5,11 @@
 -- no longer than `max_wait`, and then gets the same retries once more.
 -- Anything else fails at once with its disposition intact.
 
-import std::sync::Arc
-import std::time::Duration
+import crate::error::{Disposition, EqError, disposition, transient}
 import id_effect::{Effect, HNil, Or, fail, sleep, succeed}
 import id_effect_resilience::CircuitBreaker
-import crate::error::{Disposition, EqError, disposition, transient}
+import std::sync::Arc
+import std::time::Duration
 
 
 export patient : given <A: Send + 'static> Duration -> Arc<dyn Fn() -> Effect<A, EqError, HNil> + Send + Sync> -> Effect<A, EqError, HNil>

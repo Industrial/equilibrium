@@ -8,12 +8,12 @@
 -- edit rewrites (a tag, a ref, or a version requirement). Parsing and editing
 -- are therefore one walk, and an edit splices those bytes and nothing else.
 
-import semver::{Version, VersionReq}
-import toml_edit::{ImDocument, Item, Value}
-import crate::model::{Dep, Ecosystem, RepoId, Snapshot, Source, parse_repo_id}
 import crate::model::Ecosystem::{Cargo, Nix, Npm, Uv}
 import crate::model::Source::{Git, Registry}
+import crate::model::{Dep, Ecosystem, RepoId, Snapshot, Source, parse_repo_id}
 import crate::run::Cmd
+import semver::{Version, VersionReq}
+import toml_edit::{ImDocument, Item, Value}
 
 -- Every manifest and lock file a snapshot fetches at the repository root.
 export const ROOT_FILES : [&str; 9] = ["Cargo.toml", "Cargo.lock", "flake.nix", "flake.lock", "package.json", "package-lock.json", "bun.lock", "pyproject.toml", "uv.lock"]

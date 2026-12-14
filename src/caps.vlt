@@ -12,13 +12,13 @@
 -- wrap reads in `Effect::retry … (transient ())`, error.vlt) and no method
 -- applies a concurrency bound (callers hold `Bounds`).
 
-import std::sync::Arc
-import std::time::Duration
-import id_effect::{Effect, HNil, Never, Semaphore}
-import semver::Version
 import crate::error::EqError
 import crate::model::{Issue, RepoId, Snapshot}
 import crate::run::Runners
+import id_effect::{Effect, HNil, Never, Semaphore}
+import semver::Version
+import std::sync::Arc
+import std::time::Duration
 
 -- ------------------------------------------------------------ reads
 

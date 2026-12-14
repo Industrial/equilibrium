@@ -5,12 +5,12 @@
 -- an edit splices one string value and leaves the formatting as it was.
 -- Lock files and the package name are read with serde_json.
 
+import crate::eco::{Site, github_repo, has_file, loose}
+import crate::model::Source::{Git, Registry}
+import crate::model::{Dep, Ecosystem, parse_repo_id}
+import crate::run::{Cmd, cmd}
 import semver::Version
 import serde_json::Value
-import crate::eco::{Site, github_repo, has_file, loose}
-import crate::model::{Dep, Ecosystem, parse_repo_id}
-import crate::model::Source::{Git, Registry}
-import crate::run::{Cmd, cmd}
 
 -- ------------------------------------------------------------ scanner
 

@@ -4,12 +4,12 @@
 -- edit splices the bytes of one string and leaves the rest of the file as it
 -- was (comments, ordering, quoting, whitespace).
 
+import crate::eco::{Site, choose, github_repo, has_file, item_site, lock_text, normalise, parse_toml, toml_locked, unique}
+import crate::model::Source::{Git, Registry}
+import crate::model::{Dep, Ecosystem}
+import crate::run::{Cmd, cmd}
 import semver::Version
 import toml_edit::{Item, TableLike}
-import crate::eco::{Site, choose, github_repo, has_file, item_site, lock_text, normalise, parse_toml, toml_locked, unique}
-import crate::model::{Dep, Ecosystem}
-import crate::model::Source::{Git, Registry}
-import crate::run::{Cmd, cmd}
 
 const KINDS : [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"]
 

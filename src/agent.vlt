@@ -9,12 +9,12 @@
 -- it a runner built with `proc::live (proc::default_env ())`, never one whose
 -- allowlist names GH_TOKEN or GITHUB_TOKEN.
 
-import std::sync::Arc
-import std::time::Duration
-import id_effect::{Effect, HNil, fail, sync}
 import crate::caps::{Agent, AgentTool}
 import crate::error::EqError
 import crate::run::{Cmd, Ran, Runners, tail_lines}
+import id_effect::{Effect, HNil, fail, sync}
+import std::sync::Arc
+import std::time::Duration
 
 -- `command` is the template: the program, then its arguments, in which
 -- `{brief}` is the brief's text and `{brief_file}` the path of its file.

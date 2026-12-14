@@ -5,12 +5,12 @@
 -- the version part of one requirement string, a git edit the `tag` of its
 -- source; nothing else in the file moves.
 
+import crate::eco::{Site, choose, github_repo, has_file, item_site, lock_text, normalise, parse_toml, toml_locked, value_site}
+import crate::model::Source::{Git, Registry}
+import crate::model::{Dep, Ecosystem}
+import crate::run::{Cmd, cmd}
 import semver::Version
 import toml_edit::{Item, Value}
-import crate::eco::{Site, choose, github_repo, has_file, item_site, lock_text, normalise, parse_toml, toml_locked, value_site}
-import crate::model::{Dep, Ecosystem}
-import crate::model::Source::{Git, Registry}
-import crate::run::{Cmd, cmd}
 
 -- ------------------------------------------------------------ PEP 508
 

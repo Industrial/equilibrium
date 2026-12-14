@@ -16,8 +16,8 @@
 --                diff guard: the attempt is spent;
 --   Command      a local command could not start: the pass aborts.
 
-import std::time::Duration
 import id_effect::{Effect, HNil, Schedule, fail, succeed}
+import std::time::Duration
 
 export errors EqError
   Usage String              "#{0}"

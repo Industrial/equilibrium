@@ -3,10 +3,10 @@
 -- scripted double are proc.vlt's (leaf-proc-git); other leaves depend on this
 -- interface only.
 
+import crate::error::EqError
+import id_effect::{Effect, HNil}
 import std::sync::Arc
 import std::time::Duration
-import id_effect::{Effect, HNil}
-import crate::error::EqError
 
 -- One command: program, arguments, working directory, extra environment, and
 -- an optional limit on how long it may run.

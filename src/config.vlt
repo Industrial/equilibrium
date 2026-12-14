@@ -2,11 +2,11 @@
 -- the text comes from the caller. Closed: a key this module does not know is
 -- an error, so a typo never silently means the default.
 
+import crate::error::EqError
+import crate::model::{RepoId, parse_repo_id, shown}
 import std::str::FromStr
 import std::time::Duration
 import toml_edit::{DocumentMut, Item, Table, TableLike}
-import crate::error::EqError
-import crate::model::{RepoId, parse_repo_id, shown}
 
 -- The LLM CLI: the command (`{brief}` / `{brief_file}` are filled in per
 -- session), attempts per target, sessions at once, and each session's limit.
