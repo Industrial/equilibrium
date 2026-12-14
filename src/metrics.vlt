@@ -17,11 +17,11 @@
 -- real one, so caps.vlt and every live and simulated implementation stay
 -- as they are.
 
-import std::time::Duration
-import id_effect::{Effect, HNil, Never}
 import crate::caps::{Agent, AgentTool, Change, ForgeRead, ForgeReader, ForgeWrite, ForgeWriter, Git, GitTool, Lease, Opened, PullDraft, ReadCaps, WriteCaps}
 import crate::error::EqError
 import crate::model::{Issue, RepoId, Snapshot}
+import id_effect::{Effect, HNil, Never}
+import std::time::Duration
 
 -- One pass, counted.
 export data PassMetrics

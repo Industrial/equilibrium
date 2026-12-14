@@ -22,12 +22,12 @@
 --   closed unmerged, same target                Declined (until the next release)
 --   merged equilibrium work, unreleased, owned  Publish
 
-import crate::model::{Action, Bump, Ci, Dep, Edge, Note, Plan, Pull, PullState, Release, RepoId, Snapshot, Source, Target, World, can_push, latest, newest_pull, package_key, snapshot_of}
-import crate::publish::{Publication, already_there, publications_of}
+import crate::eco::{Package, deps_of, normalise, packages_of}
 import crate::graph::{Graph, blocked, build, cycles, dependencies_of, in_cycle, waves}
 import crate::marker::{parse, target_of}
+import crate::model::{Action, Bump, Ci, Dep, Edge, Note, Plan, Pull, PullState, Release, RepoId, Snapshot, Source, Target, World, can_push, latest, newest_pull, package_key, snapshot_of}
+import crate::publish::{Publication, already_there, publications_of}
 import crate::version::{Level, next_version, notes_of, release_level, tag_of}
-import crate::eco::{Package, deps_of, normalise, packages_of}
 
 -- A configured repository: whether equilibrium may release it, whether it
 -- publishes its packages after a release, and extra

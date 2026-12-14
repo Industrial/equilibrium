@@ -6,13 +6,13 @@
 -- Markers are not parsed here: a Pull keeps its `body` and `marker = None`;
 -- the planner reads markers from the body (marker.vlt).
 
-import serde_json::Value
-import semver::Version
 import crate::caps::Opened
 import crate::error::EqError
 import crate::error::EqError::{Auth, Conflict, RateLimited, Repo, Transient}
 import crate::model::{Check, Ci, Commit, Issue, Permission, Pull, PullState, Release, RepoId, Snapshot, parse_repo_id, shown}
 import crate::run::{Ran, tail_lines}
+import semver::Version
+import serde_json::Value
 
 -- equilibrium's branch, in every repository it updates.
 export const BRANCH : &str = "equilibrium/update"

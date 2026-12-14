@@ -2,11 +2,11 @@
 -- so `--json` and the text can never disagree (both come from one value),
 -- and `plan` prints exactly the actions `reconcile` would perform (AC6).
 
-import crate::model::{Action, Note, Plan, RepoId, World, can_push, latest, shown, snapshot_of}
-import crate::planner::{Analysis, Member}
 import crate::executor::{Outcome, Status, kind_of}
 import crate::graph::dot
 import crate::metrics::PassMetrics
+import crate::model::{Action, Note, Plan, RepoId, World, can_push, latest, shown, snapshot_of}
+import crate::planner::{Analysis, Member}
 import crate::publish::{Publication, publication_text}
 
 -- One member's line in `status`.

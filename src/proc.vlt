@@ -9,12 +9,12 @@
 -- own `env`. Each stream keeps its last MiB. Live children need tokio's IO
 -- driver: tests run them on `Runtime::global () |> .block_on`, never `run_test`.
 
-import std::sync::{Arc, Mutex}
-import std::time::Duration
-import std::process::Stdio
-import id_effect::{Effect, HNil, succeed}
 import crate::error::EqError
 import crate::run::{Cmd, Ran, Runner, Runners, shown}
+import id_effect::{Effect, HNil, succeed}
+import std::process::Stdio
+import std::sync::{Arc, Mutex}
+import std::time::Duration
 
 -- The variables a child gets from equilibrium's environment by default. No
 -- token is ever among them: a `Cmd` that needs one (gh, git) adds it itself.

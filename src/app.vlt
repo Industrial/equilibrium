@@ -11,9 +11,6 @@
 --      130 interrupted. Ctrl-C interrupts (finalizers run: work trees go,
 --      process groups are killed); SIGTERM is turned into the same interrupt.
 
-import std::time::Duration
-import id_effect::{Effect, HNil, die, effect, fail, succeed}
-import id_effect_cli::{RunMainConfig, run_main}
 import crate::caps::{ReadCaps, WriteCaps, bounds}
 import crate::cli::{Command, Format, USAGE, parse}
 import crate::config::{Config, EXAMPLE}
@@ -22,6 +19,9 @@ import crate::executor::Outcome
 import crate::model::{Action, Note, Plan}
 import crate::pass::{Passed, Setup, bugs_in, only_for, planned, reconcile, setup_of, status, watch}
 import crate::report::{compact, dot_of, outcomes_text, pass_json, plan_json, plan_text, rows, status_json, status_text, summary_text}
+import id_effect::{Effect, HNil, die, effect, fail, succeed}
+import id_effect_cli::{RunMainConfig, run_main}
+import std::time::Duration
 
 export const VERSION : &str = env! "CARGO_PKG_VERSION"
 

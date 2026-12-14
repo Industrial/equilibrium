@@ -2,8 +2,8 @@
 -- conventional commits, release notes, and the lowest version a dependency
 -- requirement names. Pure.
 
-import semver::{Op, Version, VersionReq}
 import crate::model::Commit
+import semver::{Op, Version, VersionReq}
 
 -- How far a release moves, by the commits in it. Ordered: the release level
 -- of several commits is their maximum.

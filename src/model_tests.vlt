@@ -20,14 +20,6 @@
 --    two forge writes at once, no more sessions or git calls than their
 --    bounds, and the same outcomes under every seed.
 
-import std::sync::{Arc, Mutex, PoisonError}
-import std::sync::atomic::{AtomicUsize, Ordering}
-import std::time::Duration
-import id_effect::{Effect, HNil, Never, Semaphore, sleep, succeed, suspend, sync, yield_fiber}
-import id_effect::testing::TestExecutor
-import id_effect::testing::property::{StateMachine, check_commands, prop_sync}
-import proptest::prelude::{BoxedStrategy, Strategy}
-import proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner}
 import crate::caps::{Agent, AgentTool, Bounds, Change, ForgeWrite, ForgeWriter, Git, GitTool, Lease, Opened, PullDraft, WriteCaps}
 import crate::error::EqError
 import crate::executor::{Outcome, Status}
@@ -35,6 +27,14 @@ import crate::marker::BRANCH
 import crate::model::{Issue, Note, Permission, Plan, PullState, RepoId, shown}
 import crate::pass::{Fixer, Setup, bugs_in, newest_tag, reads_of, reconcile, setup, tag_of_dep, writes_of}
 import crate::sim::{Sim, add_commit, add_release, add_repo, cargo_toml, clear_faults, close_pull, copied, fault, human_push, log_of, new, set_maintainers_merge, set_red, state_of, tick}
+import id_effect::testing::TestExecutor
+import id_effect::testing::property::{StateMachine, check_commands, prop_sync}
+import id_effect::{Effect, HNil, Never, Semaphore, sleep, succeed, suspend, sync, yield_fiber}
+import proptest::prelude::{BoxedStrategy, Strategy}
+import proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner}
+import std::sync::atomic::{AtomicUsize, Ordering}
+import std::sync::{Arc, Mutex, PoisonError}
+import std::time::Duration
 
 -- ------------------------------------------------------------ the world
 

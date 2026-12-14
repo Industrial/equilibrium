@@ -17,12 +17,12 @@
 -- never a file: the npmrc names `${NODE_AUTH_TOKEN}` and npm reads the value
 -- from the command's environment.
 
-import std::time::Duration
-import semver::Version
-import crate::model::{Ecosystem, Snapshot, can_push, file_of}
-import crate::model::Ecosystem::{Cargo, Nix, Npm, Uv}
 import crate::eco::{Package, dir_of, packages_of}
+import crate::model::Ecosystem::{Cargo, Nix, Npm, Uv}
+import crate::model::{Ecosystem, Snapshot, can_push, file_of}
 import crate::run::{Cmd, Ran}
+import semver::Version
+import std::time::Duration
 
 -- A package to publish and the version its manifest names (None when the
 -- manifest does not say: a workspace-inherited or dynamic version).

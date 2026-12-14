@@ -1,9 +1,9 @@
 -- The command line, parsed purely before anything runs: a usage error is
 -- exit 2 and nothing has happened yet (run_main maps only 0/1/101/130).
 
-import std::time::Duration
-import crate::model::{RepoId, parse_repo_id}
 import crate::config::duration
+import crate::model::{RepoId, parse_repo_id}
+import std::time::Duration
 
 export data Format
   = Text

@@ -1,10 +1,10 @@
 -- The live `Out` capability (caps.vlt) and a recording double: effect code
 -- never prints, it says.
 
+import crate::caps::{Out, OutTool}
+import id_effect::{Effect, HNil, Never, sync}
 import std::io::Write
 import std::sync::{Arc, Mutex}
-import id_effect::{Effect, HNil, Never, sync}
-import crate::caps::{Out, OutTool}
 
 -- stdout and stderr, a line at a time, flushed.
 export data Live = Live

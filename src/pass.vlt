@@ -6,17 +6,17 @@
 -- The tests here are the acceptance suite (plan.md AC1–AC7), run on the
 -- simulator in virtual time.
 
-import std::time::Duration
-import id_effect::{Effect, HNil, Never, Schedule, effect}
 import crate::caps::{ReadCaps, WriteCaps}
 import crate::config::Config
 import crate::error::EqError
 import crate::executor::{Exec, Outcome, Status, execute}
 import crate::metrics::{PassMetrics, counted, fresh, read, timed}
-import crate::publish::Tokens
 import crate::model::{Plan, RepoId, World, action_repo}
 import crate::observe::observe
 import crate::planner::{Analysis, Member, Settings, analyse, plan}
+import crate::publish::Tokens
+import id_effect::{Effect, HNil, Never, Schedule, effect}
+import std::time::Duration
 
 -- Everything a pass needs besides its capabilities, from the configuration.
 export data Setup

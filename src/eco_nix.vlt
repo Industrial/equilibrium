@@ -7,11 +7,11 @@
 -- `x.url = …;` inside `inputs = { … };`, or `x = { url = …; };` there. An
 -- edit replaces the ref inside that one URL and nothing else.
 
-import semver::Version
 import crate::eco::{Site, github_repo, has_file, unique}
-import crate::model::{Dep, Ecosystem, RepoId}
 import crate::model::Source::Git
+import crate::model::{Dep, Ecosystem, RepoId}
 import crate::run::{Cmd, cmd}
+import semver::Version
 
 -- ------------------------------------------------------------ lexer
 
