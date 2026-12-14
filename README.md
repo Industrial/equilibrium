@@ -80,6 +80,10 @@ publish = true             # after each release, publish to its registries
 
 [[repo]]
 github = "someone/their-app"   # not ours: fork + pull request, wait for them
+
+[[repo]]
+github = "Industrial/equilibrium"
+ignore = ["voltaic-driver"]   # dependencies to leave where they are (noted in status/plan)
 ```
 
 Per repository: `release` (default `true`) — release it after equilibrium's

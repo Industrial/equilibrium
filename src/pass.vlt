@@ -29,7 +29,7 @@ export data Setup
   deriving (Debug, Clone)
 
 export members_of : &Config -> Vec<Member>
-members_of c = c.repos.iter () |> .map (\r -> Member { repo = r.repo.clone (), release = r.release, manifests = r.manifests.clone (), publish = r.publish }) |> .collect
+members_of c = c.repos.iter () |> .map (\r -> Member { repo = r.repo.clone (), release = r.release, manifests = r.manifests.clone (), publish = r.publish, ignore = r.ignore.clone () }) |> .collect
 
 -- The setup of a configuration; `viewer` is filled in by the first observe.
 export setup_of : &Config -> String -> Setup
@@ -151,7 +151,7 @@ writes_with sim runner = WriteCaps { forge = crate::sim::writer (sim.clone ()), 
 #[cfg(test)]
 export setup : &[&str] -> &str -> Setup
 setup repos name =
-  members = repos.iter () |> .map (\r -> Member { repo = crate::model::parse_repo_id r |> .expect "a repository", release = true, manifests = Vec::new (), publish = false }) |> .collect : Vec<Member>
+  members = repos.iter () |> .map (\r -> Member { repo = crate::model::parse_repo_id r |> .expect "a repository", release = true, manifests = Vec::new (), publish = false, ignore = Vec::new () }) |> .collect : Vec<Member>
   exec = Exec { work = scratch name, label = .to_string "equilibrium", viewer = String::new (), jobs = 4, max_attempts = 2, agent_timeout = Duration::from_secs 600, max_wait = Duration::from_secs 900, pause = Duration::from_secs 1, relock = Duration::from_secs 600, breaker = crate::policy::github_breaker (), tokens = Tokens::default (), metrics = crate::metrics::fresh () }
   Setup { members, settings = Settings { max_attempts = 2 }, exec, observe = 4, max_wait = Duration::from_secs 900 }
 
@@ -373,6 +373,33 @@ newest_tag sim name =
   st = crate::sim::state_of sim
   r = (st.repos.iter () |> .find (\r -> crate::model::shown (&r.repo) == name))?
   r.releases.iter () |> .max_by (\a b -> a.version.cmp (&b.version)) |> .map (\x -> x.tag.clone ())
+
+test "an ignored dependency is left where it is, and says so"
+  sim = chain ()
+  names = chain_members ()
+  base = setup (&names) "ignored"
+  members = base.members.iter () |> .map (\m -> with_ignore m) |> .collect : Vec<Member>
+  s = Setup { members, ...base }
+  add_release (&sim) "o/lib" "v1.1.0"
+  p = pass_and_tick (&sim) (&s)
+  assert! \-> p.actions.is_empty ()
+  assert! \-> p.notes.iter () |> .any (\n -> is_ignored n)
+  assert! \-> log_of (&sim) |> .is_empty
+
+#[cfg(test)]
+with_ignore : &Member -> Member
+with_ignore m =
+  if m.repo == crate::model::repo_id "o" "mid"
+    Member { ignore = .to_vec ([.to_string "lib"]), ...m.clone () }
+  else
+    m.clone ()
+
+#[cfg(test)]
+is_ignored : &Note -> bool
+is_ignored n =
+  case n of
+    Note::Ignored { dep, .. } -> dep == "lib"
+    _ -> false
 
 test "AC6: plan and a dry run mutate nothing"
   sim = chain ()
