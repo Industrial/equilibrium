@@ -98,7 +98,9 @@ export observe : ReadCaps -> Vec<Member> -> usize -> Duration -> id_effect_resil
 observe caps members n max_wait breaker =
   effect!
     let f = caps.forge.clone();
-    let viewer = ~guarded(breaker.clone(), patient(max_wait, Arc::new(move || f.0.viewer())));
+    // A GitHub App's installation token may not answer `viewer`: only an auth
+    // failure is fatal; otherwise the login is unknown, and only forks need it.
+    let viewer = ~guarded(breaker.clone(), patient(max_wait, Arc::new(move || f.0.viewer()))).catch(|e| if matches!(crate::error::disposition(&e), Disposition::AbortPass) { fail(e) } else { succeed(String::new()) });
     let c = caps.clone();
     let seen = ~for_each_par(members.clone(), move |m| snapshot_of(c.clone(), max_wait, breaker.clone(), m), Concurrency::Bounded(n));
     let mut snapshots = Vec::new();

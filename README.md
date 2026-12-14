@@ -48,7 +48,8 @@ equilibrium example-config
   cleanly.
 
 The configuration defaults to `$EQUILIBRIUM_CONFIG`, else `./equilibrium.toml`.
-GitHub access is `gh`'s: `GH_TOKEN` / `GITHUB_TOKEN` when set, else `gh auth`.
+GitHub access: `[github] token_file` (read again for every call, for a rotating
+GitHub App installation token), else `GH_TOKEN` / `GITHUB_TOKEN`, else `gh auth`.
 
 Exit codes: `0` done, `1` the pass failed (configuration, auth, a GitHub that
 stays down), `2` usage, `101` a bug, `130` interrupted.
