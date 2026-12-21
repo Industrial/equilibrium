@@ -473,6 +473,42 @@ viewer_of body =
   login = (some_text_at (&doc) "/data/viewer/login" |> .ok_or (Repo (.to_string "GitHub named no viewer")))?
   Ok (login.to_lowercase ())
 
+-- ------------------------------------------------------------ app installations
+
+-- One page of `GET /installation/repositories`, read for one repository: on
+-- it with push access, not on it and the list ends here, or not on it yet with
+-- more pages to read.
+export data Listed
+  = Pushable
+  | Absent
+  | Further
+  deriving (Debug, Clone, Copy, PartialEq, Eq)
+
+-- The page size asked for (GitHub's maximum).
+export const INSTALLATION_PAGE : usize = 100
+
+export installation_page : &str -> &RepoId -> Result<Listed, EqError>
+installation_page body repo =
+  doc = (json_of body)?
+  repos = nodes_at (&doc) "/repositories"
+  want = "#{repo.owner}/#{repo.name}"
+  if repos.iter () |> .any (\r -> pushable r (&want))
+    Ok Listed::Pushable
+  else
+    if repos.len () < INSTALLATION_PAGE
+      Ok Listed::Absent
+    else
+      Ok Listed::Further
+
+-- A listed repository the installation can push to. Without a `permissions`
+-- object (GitHub documents it for user tokens) the installation's own
+-- permissions decide, so it counts; `push: false` does not.
+pushable : &Value -> &str -> bool
+pushable r want =
+  name = text_of r "full_name" |> .to_lowercase
+  push = r.pointer "/permissions/push" |> .and_then (\p -> p.as_bool ()) |> .unwrap_or true
+  name == want && push
+
 -- A pull request as REST answers it.
 opened_from : &Value -> Option<Opened>
 opened_from v =
@@ -755,6 +791,22 @@ test "REST answers: a pull request, a list of them, an issue, a fork, the viewer
   assert! \-> rest_issue_of "{}" |> .is_err
   assert_eq! \-> repo_of "{\"full_name\":\"Me/R\"}" |> .expect "fork" \-> crate::model::repo_id "me" "r"
   assert_eq! \-> viewer_of "{\"data\":{\"viewer\":{\"login\":\"Industrial\"}}}" |> .expect "viewer" \-> "industrial"
+
+test "an installation's repositories: pushable, absent, or more pages to read"
+  repo = crate::model::repo_id "industrial" "nixos-dotfiles"
+  page = "{\"total_count\":2,\"repositories\":[{\"full_name\":\"Industrial/id_effect\",\"permissions\":{\"push\":true}},{\"full_name\":\"Industrial/nixos-dotfiles\",\"permissions\":{\"admin\":false,\"push\":true,\"pull\":true}}]}"
+  assert_eq! \-> installation_page page (&repo) |> .expect "page" \-> Listed::Pushable
+  bare = "{\"repositories\":[{\"full_name\":\"Industrial/nixos-dotfiles\"}]}"
+  assert_eq! \-> installation_page bare (&repo) |> .expect "bare" \-> Listed::Pushable
+  read_only = "{\"repositories\":[{\"full_name\":\"Industrial/nixos-dotfiles\",\"permissions\":{\"push\":false}}]}"
+  assert_eq! \-> installation_page read_only (&repo) |> .expect "read only" \-> Listed::Absent
+  other = "{\"repositories\":[{\"full_name\":\"Industrial/other\"}]}"
+  assert_eq! \-> installation_page other (&repo) |> .expect "other" \-> Listed::Absent
+  entries = (0 .. 100) |> .map (\i -> "{\"full_name\":\"Industrial/r#{i}\"}") |> .collect : Vec<String>
+  joined = entries.join ","
+  full = "{\"repositories\":[#{joined}]}"
+  assert_eq! \-> installation_page (&full) (&repo) |> .expect "full" \-> Listed::Further
+  assert! \-> installation_page "{" (&repo) |> .is_err
 
 test "versions of tags, and logs without escape sequences"
   assert_eq! \-> version_of_tag "v1.2.3" \-> Some (Version::new 1 2 3)
