@@ -500,14 +500,12 @@ installation_page body repo =
     else
       Ok Listed::Further
 
--- A listed repository the installation can push to. Without a `permissions`
--- object (GitHub documents it for user tokens) the installation's own
--- permissions decide, so it counts; `push: false` does not.
+-- A repository on the installation's list. Its `permissions` object is not
+-- read: GitHub documents it for user tokens, and what an installation may do
+-- is the app's own grant (contents: write for equilibrium), not a
+-- collaborator's access.
 pushable : &Value -> &str -> bool
-pushable r want =
-  name = text_of r "full_name" |> .to_lowercase
-  push = r.pointer "/permissions/push" |> .and_then (\p -> p.as_bool ()) |> .unwrap_or true
-  name == want && push
+pushable r want = (text_of r "full_name" |> .to_lowercase) == want
 
 -- A pull request as REST answers it.
 opened_from : &Value -> Option<Opened>
@@ -798,8 +796,8 @@ test "an installation's repositories: pushable, absent, or more pages to read"
   assert_eq! \-> installation_page page (&repo) |> .expect "page" \-> Listed::Pushable
   bare = "{\"repositories\":[{\"full_name\":\"Industrial/nixos-dotfiles\"}]}"
   assert_eq! \-> installation_page bare (&repo) |> .expect "bare" \-> Listed::Pushable
-  read_only = "{\"repositories\":[{\"full_name\":\"Industrial/nixos-dotfiles\",\"permissions\":{\"push\":false}}]}"
-  assert_eq! \-> installation_page read_only (&repo) |> .expect "read only" \-> Listed::Absent
+  collaborator_view = "{\"repositories\":[{\"full_name\":\"Industrial/nixos-dotfiles\",\"permissions\":{\"push\":false}}]}"
+  assert_eq! \-> installation_page collaborator_view (&repo) |> .expect "listed" \-> Listed::Pushable
   other = "{\"repositories\":[{\"full_name\":\"Industrial/other\"}]}"
   assert_eq! \-> installation_page other (&repo) |> .expect "other" \-> Listed::Absent
   entries = (0 .. 100) |> .map (\i -> "{\"full_name\":\"Industrial/r#{i}\"}") |> .collect : Vec<String>
