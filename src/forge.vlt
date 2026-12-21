@@ -13,8 +13,8 @@
 import crate::caps::{ForgeRead, ForgeReader, ForgeWrite, ForgeWriter, Opened, PullDraft}
 import crate::error::EqError::{Repo, Transient}
 import crate::error::{EqError, lifted}
-import crate::github::{ARM, VIEWER, classify, decode_snapshot, first_opened, found, opened_of, plain, repo_of, rest_issue_of, snapshot_paths, snapshot_query, viewer_of, within}
-import crate::model::{Issue, RepoId, Snapshot, shown}
+import crate::github::{ARM, Listed, VIEWER, classify, decode_snapshot, first_opened, found, installation_page, opened_of, plain, repo_of, rest_issue_of, snapshot_paths, snapshot_query, viewer_of, within}
+import crate::model::{Issue, Permission, RepoId, Snapshot, can_push, shown}
 import crate::run::{Cmd, Runners, tail_lines}
 import id_effect::{Effect, HNil, fail, sleep, succeed}
 import std::sync::Arc
@@ -114,7 +114,53 @@ snapshot_live l repo paths =
   all = snapshot_paths (&paths)
   query = snapshot_query (&all) (&l.label)
   args = graphql (&query) (.to_vec ([field "owner" (&repo.owner), field "name" (&repo.name)]))
-  call l args |> .flat_map (move \body -> lifted (decode_snapshot (&repo) (&all) (&body)))
+  again = l.clone ()
+  call l args |> .flat_map (move \body -> lifted (decode_snapshot (&repo) (&all) (&body))) |> .flat_map (move \s -> with_installation again s)
+
+-- How many pages of an installation's repositories are read, at most.
+export const INSTALLATION_PAGES : u32 = 10
+
+-- A snapshot's push access, as an app installation token has it. GitHub's
+-- `viewerPermission` is the viewer's own access as a collaborator, and an
+-- app's bot is no collaborator: on a public repository the installation may
+-- write to it answers READ, and equilibrium took the repository for someone
+-- else's and tried to fork it, which an app cannot (403). So when the
+-- snapshot says the token cannot push, the installation's repository list
+-- decides. A user token is refused that list; that, and any other failure,
+-- keeps the snapshot as GitHub answered it.
+with_installation : Live -> Snapshot -> Effect<Snapshot, EqError, HNil>
+with_installation l s =
+  if can_push s.permission
+    succeed s
+  else
+    repo = s.repo.clone ()
+    kept = s.clone ()
+    installation_listed (&l) repo 1 |> .map (move \push -> upgraded s push) |> .catch (move \_e -> succeed kept)
+
+upgraded : Snapshot -> bool -> Snapshot
+upgraded s push =
+  if push
+    Snapshot { permission = Permission::Write, ...s }
+  else
+    s
+
+-- Whether `repo` is on the installation's list with push access, page by page.
+installation_listed : &Live -> RepoId -> u32 -> Effect<bool, EqError, HNil>
+installation_listed l repo page =
+  args = .to_vec ([.to_string "installation/repositories?per_page=100&page=#{page}"])
+  again = l.clone ()
+  call l args |> .flat_map (move \body -> lifted (installation_page (&body) (&repo)) |> .flat_map (move \listed -> on_listed again repo page listed))
+
+on_listed : Live -> RepoId -> u32 -> Listed -> Effect<bool, EqError, HNil>
+on_listed l repo page listed =
+  case listed of
+    Listed::Pushable -> succeed true
+    Listed::Absent -> succeed false
+    Listed::Further ->
+      if page >= INSTALLATION_PAGES
+        succeed false
+      else
+        installation_listed (&l) repo (page + 1)
 
 -- The end of a job's log, escape sequences removed. gh refuses to print a
 -- body with escape sequences unless told to.
@@ -401,6 +447,34 @@ test "a snapshot is one GraphQL call: variables as raw fields, the token, 30 s"
   assert! \-> c.args.iter () |> .any (\a -> a.contains f9)
   assert_eq! \-> c.env \-> .to_vec ([(.to_string "GH_TOKEN", .to_string "t0ken")])
   assert_eq! \-> c.timeout \-> Some (Duration::from_secs 30)
+
+test "an app token's READ on a repository its installation can push to is Write"
+  recorded = std::fs::read_to_string "tests/fixtures/github/snapshot-equilibrium.txt" |> .expect "fixture"
+  as_app = recorded.replace "\"viewerPermission\":\"ADMIN\"" "\"viewerPermission\":\"READ\""
+  s = scripted (.to_vec ([("graphql", crate::run::Ran { code = 0, stdout = as_app, stderr = String::new () }), ("installation/repositories", answer 200 "{\"repositories\":[{\"full_name\":\"Industrial/equilibrium\",\"permissions\":{\"push\":true}}]}")]))
+  r = reader (live_over (&s))
+  snap = ok_of (r.0.snapshot (crate::model::repo_id "industrial" "equilibrium") (Vec::new ()))
+  assert_eq! \-> snap.permission \-> Permission::Write
+  calls = calls_of (&s)
+  assert_eq! \-> calls.len () \-> 2
+  assert! \-> calls[1].args.iter () |> .any (\a -> a.as_str () == "installation/repositories?per_page=100&page=1")
+
+test "a user token is refused the installation list: the snapshot keeps READ"
+  recorded = std::fs::read_to_string "tests/fixtures/github/snapshot-equilibrium.txt" |> .expect "fixture"
+  as_user = recorded.replace "\"viewerPermission\":\"ADMIN\"" "\"viewerPermission\":\"READ\""
+  refused = answer 403 "{\"message\":\"You must authenticate with an installation access token\"}"
+  s = scripted (.to_vec ([("graphql", crate::run::Ran { code = 0, stdout = as_user, stderr = String::new () }), ("installation/repositories", refused)]))
+  rl = reader (live_over (&s))
+  snap = ok_of (rl.0.snapshot (crate::model::repo_id "industrial" "equilibrium") (Vec::new ()))
+  assert_eq! \-> snap.permission \-> Permission::Read
+
+test "an installation list that does not name the repository keeps READ"
+  recorded = std::fs::read_to_string "tests/fixtures/github/snapshot-equilibrium.txt" |> .expect "fixture"
+  as_app = recorded.replace "\"viewerPermission\":\"ADMIN\"" "\"viewerPermission\":\"READ\""
+  s = scripted (.to_vec ([("graphql", crate::run::Ran { code = 0, stdout = as_app, stderr = String::new () }), ("installation/repositories", answer 200 "{\"repositories\":[{\"full_name\":\"Industrial/other\"}]}")]))
+  rl = reader (live_over (&s))
+  snap = ok_of (rl.0.snapshot (crate::model::repo_id "industrial" "equilibrium") (Vec::new ()))
+  assert_eq! \-> snap.permission \-> Permission::Read
 
 test "no token: gh's own login, no GH_TOKEN"
   s = scripted (.to_vec ([("graphql", answer 200 "{\"data\":{\"viewer\":{\"login\":\"Me\"}}}")]))
