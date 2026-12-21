@@ -25,6 +25,12 @@ cascades to the next hop. It repeats until nothing is behind: **equilibrium**.
 - **Polite to other people's repositories.** Where it cannot push, it forks and
   opens a pull request, then waits for their CI and maintainers. It never
   merges, releases or runs an LLM there.
+- **Merged by GitHub alone.** equilibrium never merges a pull request itself:
+  it arms GitHub's auto-merge in the pass that pushes the update, while the
+  checks are still pending, and GitHub merges once the required checks pass
+  (never while CI is red). A later pass on a green, unarmed pull request arms
+  it as a fallback; GitHub refuses that for one it calls clean, and such a
+  pull request is left open, not merged from here.
 - **Bounded.** GitHub mutations one at a time, LLM sessions `agent.concurrency`
   at a time with attempt and time limits (the whole process group is killed);
   when attempts run out, the pull request is labelled `equilibrium:needs-human`

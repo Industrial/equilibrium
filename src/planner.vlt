@@ -15,7 +15,13 @@
 --   behind, no pull request                     Update (fork: downstream)
 --   open pull request, target changed           Update (rewrite, attempts reset)
 --   open, CI running / armed                    CiRunning
---   open, green or unchecked, owned             ArmMerge
+--   open, green or unchecked, owned, unarmed    ArmMerge (the fallback)
+--
+-- An owned Update arms auto-merge itself, in the pass that pushes, while the
+-- new commit's checks are pending: on a later green pass a repository with
+-- required checks already calls the pull request clean and GitHub refuses to
+-- arm it. ArmMerge is the fallback for an arm that did not happen then; a
+-- clean pull request is still never merged from here (GH-314).
 --   open, red, owned, attempts left             Fix
 --   open, red, owned, attempts spent            NeedsHuman (once), then Handed
 --   open, downstream                            TheirTurn

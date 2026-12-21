@@ -221,7 +221,9 @@ export data Target { export hash String, export bumps Vec<Bump> }
 --               commit equilibrium's branch was observed at (the push lease);
 --               the branch is rewritten when the pull request moves to a new
 --               target; `fork`: through the viewer's fork (downstream);
---   ArmMerge    GitHub's auto-merge (squash) on a green pull request;
+--   ArmMerge    GitHub's auto-merge (squash) on a green pull request that is
+--               not armed: the fallback, since an owned Update arms it in
+--               the pass that pushes (GitHub refuses one it calls clean);
 --   Fix         an LLM session on a red pull request, attempt `attempt`;
 --   NeedsHuman  the label, once, when attempts are spent;
 --   Publish     a semver release of merged, unreleased work (an ensure: a

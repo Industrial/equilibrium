@@ -17,7 +17,7 @@ nothing is behind.
 |---|---|
 | AC1 | **Idempotent.** A pass run right after a completed pass performs zero mutations. |
 | AC2 | **Stateless.** All durable state is on GitHub (branches, markers in PR/issue bodies, labels, tags). Deleting the local cache loses nothing. |
-| AC3 | **Convergent.** On the forge simulator, any acyclic network with green CI reaches equilibrium within `3 · depth + 1` passes after a release (a hop is three passes — open, arm auto-merge, release — because each pass acts only on what it observed). |
+| AC3 | **Convergent.** On the forge simulator, any acyclic network with green CI reaches equilibrium within `2 · depth + 1` passes after a release (a hop is two passes — open and arm auto-merge, then release — because each pass acts only on what it observed). |
 | AC4 | **Safe on others' repositories.** No push permission ⇒ fork + PR only; never auto-merge, LLM session or release. |
 | AC5 | **Bounded LLM use.** Max attempts, max concurrency, timeout with kill; exhaustion labels `equilibrium:needs-human` once. |
 | AC6 | **Dry run is pure.** `plan` / `--dry-run` performs zero mutations and prints exactly what `reconcile` would do. |
@@ -68,10 +68,10 @@ a diamond move once. Branch `equilibrium/update`; marker
 |---|---|
 | no drift | — |
 | drift, an upstream unsettled | — (waiting) |
-| drift, no PR | issue + deterministic branch + PR (fork for downstream) |
-| PR open, target changed | rewrite branch, reset attempts |
+| drift, no PR | issue + deterministic branch + PR (fork for downstream); owned: auto-merge armed in the same pass, while CI is pending |
+| PR open, target changed | rewrite branch, reset attempts, arm auto-merge (owned) |
 | PR open, CI pending | — |
-| CI green, owned | arm auto-merge |
+| CI green, owned, not armed | arm auto-merge (fallback; GitHub refuses a PR it calls clean, which is then left open — never merged by equilibrium) |
 | CI green, downstream | — (their merge) |
 | CI red, owned, attempts left | LLM session in a throwaway worktree → diff guard → equilibrium pushes |
 | CI red, attempts exhausted or downstream | label `equilibrium:needs-human` once |
