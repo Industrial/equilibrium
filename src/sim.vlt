@@ -13,7 +13,8 @@
 --                 pull request heads (red while the repository's `red` count
 --                 lasts, green after), armed pull requests that are green
 --                 merge (squash), downstream maintainers merge green ones
---                 when `maintainers_merge` is set;
+--                 when `maintainers_merge` is set; a pull request already
+--                 green cannot be armed (GitHub calls it clean);
 --   faults        `fault op n`: the next n calls of `op` fail transiently;
 --                 `limit op secs`: the next call of `op` is rate limited.
 --
@@ -466,12 +467,22 @@ body_in st r n body =
   logged st ("body #{shown (&r)} ##{n}")
   Ok ()
 
+-- Every repository of the sim requires its checks, as GitHub does it: a pull
+-- request whose head is green already is CLEAN, and GitHub refuses to arm
+-- it. The live forge takes that refusal as success and leaves the pull
+-- request open, never merged from here (GH-314), so the sim does the same:
+-- nothing armed, the refusal logged.
 arm_in : &mut State -> RepoId -> String -> Result<(), EqError>
 arm_in st r node =
   i = (found st (&r))?
   k = (st.repos[i].pulls.iter () |> .position (\p -> node_of (&r) p.number == node) |> .ok_or_else (\-> missing (&r)))?
-  st.repos[i].pulls[k].auto_merge := true
-  logged st ("arm #{shown (&r)} ##{st.repos[i].pulls[k].number}")
+  p = st.repos[i].pulls[k].clone ()
+  sha = head_branch_oid st (&p) |> .unwrap_or_default
+  if ci_at (&p) (&sha) == Ci::Passing
+    logged st ("refuse arm #{shown (&r)} ##{p.number} (clean)")
+  else
+    st.repos[i].pulls[k].auto_merge := true
+    logged st ("arm #{shown (&r)} ##{p.number}")
   Ok ()
 
 fork_in : &mut State -> RepoId -> Result<RepoId, EqError>
@@ -846,16 +857,34 @@ test "a branch pushed from a work tree, a pull request, CI and the merge"
   s1 = run (sim.snapshot (app.clone ()) (Vec::new ()))
   assert_eq! \-> s1.pulls[0].ci \-> Ci::Running
   assert_eq! \-> s1.pulls[0].head_sha \-> sha
-  tick (&sim)
-  s2 = run (sim.snapshot (app.clone ()) (Vec::new ()))
-  assert_eq! \-> s2.pulls[0].ci \-> Ci::Passing
-  run (sim.arm_merge (app.clone ()) (s2.pulls[0].node.clone ()))
+  run (sim.arm_merge (app.clone ()) (s1.pulls[0].node.clone ()))
   tick (&sim)
   assert_eq! \-> head_file (&sim) "o/app" "Cargo.toml" \-> Some (.to_string "changed\n")
   s3 = run (sim.snapshot (app.clone ()) (Vec::new ()))
   assert_eq! \-> s3.pulls[0].state \-> PullState::Merged
   id_effect::testing::run_test (sim.discard (dir.clone ()))
   assert! \-> !(std::path::Path::new (&dir) |> .exists)
+
+test "a pull request that is green already is clean: arming it is refused, and it is never merged"
+  sim = two ()
+  dir = scratch "clean"
+  app = repo_id "o" "app"
+  run (sim.checkout (app.clone ()) (.to_string "main") (dir.clone ()))
+  std::fs::write ("#{dir}/Cargo.toml") "changed\n" |> .expect "write"
+  run (sim.commit (dir.clone ()) (.to_string "chore: bump"))
+  run (sim.push (dir.clone ()) (app.clone ()) (BRANCH.to_string ()) Lease::Absent)
+  run (sim.ensure_pull (app.clone ()) (PullDraft { base = .to_string "main", head = BRANCH.to_string (), title = .to_string "t", body = .to_string "b", existing = None }))
+  tick (&sim)
+  green = run (sim.snapshot (app.clone ()) (Vec::new ()))
+  assert_eq! \-> green.pulls[0].ci \-> Ci::Passing
+  run (sim.arm_merge (app.clone ()) (green.pulls[0].node.clone ()))
+  tick (&sim)
+  after = run (sim.snapshot (app.clone ()) (Vec::new ()))
+  assert_eq! \-> after.pulls[0].state \-> PullState::Open
+  assert! \-> !after.pulls[0].auto_merge
+  assert! \-> log_of (&sim) |> .iter |> .any (\l -> l == "refuse arm o/app #1 (clean)")
+  id_effect::testing::run_test (sim.discard dir)
+  ()
 
 test "a planned fault fails the call, then the next one succeeds"
   sim = two ()

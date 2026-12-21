@@ -228,8 +228,8 @@ test "AC3: a release cascades down the chain and the network comes to rest"
   add_commit (&sim) "o/lib" "feat: new things" (.to_vec ([(.to_string "src/lib.rs", .to_string "pub fn x() {}\n")]))
   add_release (&sim) "o/lib" "v1.1.0"
   n = converge (&sim) (&s) 20
-  -- depth 2: per hop open, arm, release (3 passes), then one quiet pass.
-  assert! \-> n <= 3 * 2 + 1
+  -- depth 2: per hop open and arm, release (2 passes), then one quiet pass.
+  assert! \-> n <= 2 * 2 + 1
   assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some (.to_string "v1.1.0")
   assert_eq! \-> tag_of_dep (&sim) "o/app" "mid" \-> Some (.to_string "v1.0.1")
   -- and a pass after that does nothing (AC1 again, after real work)
@@ -289,7 +289,11 @@ test "AC5: red CI gets bounded agent attempts, then a human, once"
   assert_eq! \-> pushes \-> 3
   handed = log.iter () |> .filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human") |> .count
   assert_eq! \-> handed \-> 1
-  assert! \-> !(log.iter () |> .any (\l -> l.starts_with "arm o/mid"))
+  -- armed in the pass that pushed the update, while its checks were pending;
+  -- auto-merge never merges it while CI is red
+  assert! \-> log.iter () |> .any (\l -> l.starts_with "arm o/mid")
+  assert! \-> !(log.iter () |> .any (\l -> l.starts_with "merge o/mid"))
+  assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some (.to_string "v1.0.0")
 
 test "AC5: a fix that turns CI green is merged and the cascade goes on"
   sim = chain ()
@@ -299,6 +303,46 @@ test "AC5: a fix that turns CI green is merged and the cascade goes on"
   converge (&sim) (&s) 20
   assert_eq! \-> head_file (&sim) "o/mid" "FIXED" \-> Some (.to_string "fixed\n")
   assert_eq! \-> tag_of_dep (&sim) "o/app" "mid" \-> Some (.to_string "v1.0.1")
+
+-- Industrial/nixos-dotfiles#897: green, never merged. Arming on the pass
+-- after CI went green is too late on a repository with required checks:
+-- GitHub calls the pull request clean and refuses, and nothing may merge it
+-- outside auto-merge (GH-314). The arm in the pass that pushes is lost here
+-- (it keeps failing), which leaves exactly the old timing.
+test "arm on push: armed only once green, a pull request is refused as clean and never merges; armed as it is pushed, it merges when CI passes"
+  late = chain ()
+  add_release (&late) "o/lib" "v1.1.0"
+  crate::sim::fault (&late) "arm_merge" 1000
+  ok (reconcile (reads_of (late.clone ())) (writes_of (late.clone ())) (setup (&chain_members ()) "arm-late-a") None)
+  tick (&late)
+  crate::sim::clear_faults (&late)
+  s = setup (&chain_members ()) "arm-late-b"
+  for _i in 0 .. 3
+    p = pass_and_tick (&late) (&s)
+    assert! \-> p.actions.iter () |> .all (\a -> is_arm_of_mid a)
+    assert_eq! \-> p.actions.len () \-> 1
+  log = log_of (&late)
+  refused = log.iter () |> .filter (\l -> l.starts_with "refuse arm o/mid") |> .count
+  assert_eq! \-> refused \-> 3
+  assert! \-> !(log.iter () |> .any (\l -> l.starts_with "merge o/mid"))
+  assert_eq! \-> tag_of_dep (&late) "o/mid" "lib" \-> Some (.to_string "v1.0.0")
+  -- the same release, armed in the pass that pushes: merged on GitHub's turn
+  sim = chain ()
+  add_release (&sim) "o/lib" "v1.1.0"
+  pass_and_tick (&sim) (&setup (&chain_members ()) "arm-on-push")
+  log2 = log_of (&sim)
+  armed_at = log2.iter () |> .position (\l -> l.starts_with "arm o/mid")
+  merged_at = log2.iter () |> .position (\l -> l.starts_with "merge o/mid")
+  assert! \-> armed_at.is_some () && merged_at.is_some () && armed_at < merged_at
+  assert! \-> !(log2.iter () |> .any (\l -> l.starts_with "refuse arm"))
+  assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some (.to_string "v1.1.0")
+
+#[cfg(test)]
+is_arm_of_mid : &Action -> bool
+is_arm_of_mid a =
+  case a of
+    Action::ArmMerge { repo, .. } -> *repo == repo_id "o" "mid"
+    _ -> false
 
 -- ------------------------------------------------------------ AC3 as a property
 
@@ -347,7 +391,7 @@ depth_of edges n =
       d[i] := d[i] |> .max (d[e.1] + 1)
   d.iter () |> .copied () |> .max () |> .unwrap_or 0
 
-test "AC3 holds on any acyclic network: 30 random ones, each settles within 3·depth + 1 passes"
+test "AC3 holds on any acyclic network: 30 random ones, each settles within 2·depth + 1 passes"
   for seed in 0 .. 30u64
     n = 2 + (usize::try_from (seed % 5) |> .unwrap_or 0)
     (sim, edges) = random_world seed n
@@ -357,7 +401,7 @@ test "AC3 holds on any acyclic network: 30 random ones, each settles within 3·d
     add_release (&sim) (&node_name 0) "v1.1.0"
     depth = depth_of (&edges) n
     passes = converge (&sim) (&s) (3 * depth + 4)
-    assert! \-> passes <= 3 * depth + 1
+    assert! \-> passes <= 2 * depth + 1
     -- everything that depends on another repository is on its newest release
     for e in edges.iter ()
       newest = newest_tag (&sim) (&node_name e.1)
@@ -442,15 +486,17 @@ test "AC2: the state is all on GitHub — a pass with a fresh work root picks up
   add_release (&sim) "o/lib" "v1.1.0"
   pass_and_tick (&sim) (&s1)
   s2 = setup (&chain_members ()) "ac2-b"
+  -- the first pass opened mid's pull request and armed it, and GitHub merged
+  -- it: a pass that knows nothing of the first releases mid
   p = pass_and_tick (&sim) (&s2)
-  assert! \-> p.actions.iter () |> .all (\a -> is_arm a)
+  assert! \-> p.actions.iter () |> .all (\a -> is_release_of_mid a)
   assert_eq! \-> p.actions.len () \-> 1
 
 #[cfg(test)]
-is_arm : &Action -> bool
-is_arm a =
+is_release_of_mid : &Action -> bool
+is_release_of_mid a =
   case a of
-    Action::ArmMerge { .. } -> true
+    Action::Publish { repo, .. } -> *repo == repo_id "o" "mid"
     _ -> false
 
 test "transient GitHub failures and a rate limit are absorbed by the pass"
@@ -468,8 +514,11 @@ test "a closed pull request on the same target is declined, not reopened"
   sim = chain ()
   s = setup (&chain_members ()) "declined"
   add_release (&sim) "o/lib" "v1.1.0"
-  pass_and_tick (&sim) (&s)
+  -- the pass opens the pull request and arms it; a maintainer closes it
+  -- before its checks are done
+  ok (reconcile (reads_of (sim.clone ())) (writes_of (sim.clone ())) (s.clone ()) None)
   crate::sim::close_pull (&sim) "o/mid"
+  tick (&sim)
   p = pass_and_tick (&sim) (&s)
   assert! \-> p.actions.is_empty ()
   assert! \-> p.notes.iter () |> .any (\n -> is_declined n)
@@ -517,13 +566,13 @@ publishing_setup name tokens =
   s.exec.tokens := tokens
   s
 
--- Three passes (update, arm, release) with one scripted runner: every
+-- Two passes (update and arm, release) with one scripted runner: every
 -- outcome, as text.
 #[cfg(test)]
 to_release : &Sim -> &Setup -> &crate::proc::Scripted -> Vec<String>
 to_release sim s sc =
   mut out = Vec::new ()
-  for _i in 0 .. 3
+  for _i in 0 .. 2
     done = passed_with sim s (crate::proc::scripted (sc.clone ()))
     out.extend (done.outcomes.iter () |> .map crate::report::outcome_text)
   out
@@ -602,8 +651,8 @@ test "publish: a missing token fails the action before anything is released"
 test "publish: the plan lists packages only for a publishing member with a release pending"
   sim = pair ()
   plain = setup (&["o/lib", "o/mid"]) "plan-plain"
-  for _i in 0 .. 2
-    pass_and_tick (&sim) (&plain)
+  -- the update, armed as it is pushed, merges once CI passes
+  pass_and_tick (&sim) (&plain)
   r = ok (planned (reads_of (sim.clone ())) (plain.clone ()))
   assert_eq! \-> r.1.actions.len () \-> 1
   assert_eq! \-> crate::report::action_text (&r.1.actions[0]) \-> "o/mid: release v1.0.1"
@@ -637,15 +686,15 @@ test "metrics: a pass counts its actions by kind, its GitHub calls and its time"
   m = done.metrics
   assert_eq! \-> m.actions \-> .to_vec ([(.to_string "update", 1u64)])
   assert_eq! \-> m.failed \-> 0
-  -- viewer + three snapshots; label, issue, pull request, labels
-  assert_eq! \-> m.gh_calls \-> 8
+  -- viewer + three snapshots; label, issue, pull request, labels, arm
+  assert_eq! \-> m.gh_calls \-> 9
   assert_eq! \-> (m.rate_limited, m.agent_attempts) \-> (0, 0)
-  -- a second's pause after each of the four mutations, on the virtual clock
-  assert! \-> m.seconds >= 4.0
+  -- a second's pause after each of the five mutations, on the virtual clock
+  assert! \-> m.seconds >= 5.0
   line = crate::report::summary_text (&m)
-  assert! \-> line.starts_with "pass: 1 action(s) (update 1), 0 failed, 8 GitHub call(s), 0 rate-limited, 0 agent attempt(s), "
+  assert! \-> line.starts_with "pass: 1 action(s) (update 1), 0 failed, 9 GitHub call(s), 0 rate-limited, 0 agent attempt(s), "
   json = crate::report::pass_json (&done.plan) (&done.outcomes) (&m)
-  assert! \-> json.contains "\"gh_calls\": 8" && json.contains "\"outcomes\""
+  assert! \-> json.contains "\"gh_calls\": 9" && json.contains "\"outcomes\""
   -- at rest: reads only
   quiet = setup (&chain_members ()) "metrics-quiet"
   calm = chain ()

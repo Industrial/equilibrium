@@ -14,7 +14,7 @@
 --    command, hence the runner here.
 --
 -- 2. Interleavings. One pass with five concurrent dependee jobs — two agent
---    fixes, an arm, an update and a fork update — explored over 64 seeds of
+--    fixes, a release, an update and a fork update — explored over 64 seeds of
 --    `TestExecutor::seeded`, every forge write, git network call and agent
 --    session wrapped in a gauge that yields around the call: no deadlock, no
 --    two forge writes at once, no more sessions or git calls than their
@@ -495,8 +495,9 @@ fixer_session brief dir limit =
   f.session brief dir limit
 
 -- lib ← d1, d2, d3 and lib2 ← d4, them/d5. After the first pass (lib
--- released; d1 and d2 red), lib2 is released: the next pass fixes d1 and
--- d2, arms d3, updates d4 and forks for them/d5 — five jobs at once.
+-- released; d1 and d2 red, every update armed as it is pushed, so d3 merges
+-- on GitHub's turn), lib2 is released: the next pass fixes d1 and d2,
+-- releases d3, updates d4 and forks for them/d5 — five jobs at once.
 busy_members : Vec<&'static str>
 busy_members = .to_vec (["o/lib", "o/lib2", "o/d1", "o/d2", "o/d3", "o/d4", "them/d5"])
 
@@ -513,6 +514,8 @@ busy name =
     else
       Permission::Admin
     add_repo (&sim) d.0 permission (.to_vec ([(.to_string "Cargo.toml", cargo_toml short (.to_vec ([(d.1.to_string (), .to_string "v1.0.0")])))]))
+  -- released before, so equilibrium releases d3 once its update is merged
+  add_release (&sim) "o/d3" "v1.0.0"
   s = setup (&busy_members ()) name
   add_release (&sim) "o/lib" "v1.1.0"
   set_red (&sim) "o/d1" 5
@@ -554,6 +557,7 @@ test "interleavings: five concurrent dependee jobs never deadlock, never overlap
   fifo = interleaved (&TestExecutor::new ()) 1 "interleave"
   assert_eq! \-> fifo.0.len () \-> 5
   assert! \-> fifo.0.iter () |> .all (\o -> o.contains "Done")
+  assert! \-> fifo.0.iter () |> .any (\o -> o.contains "kind: \"release\"")
   id_effect::testing::assert_interleavings (0 .. 64u64) (\exec -> one_seed exec (&fifo.0))
 
 -- The gauges see overlap where the bound allows it: the yields around each

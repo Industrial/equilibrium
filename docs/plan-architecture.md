@@ -360,8 +360,13 @@ LLM session (`agent.vlt`, AC5):
   | release | tag |
   | fork | owner |
 
-- **Crash anywhere is safe**: the order is issue → branch push → PR → label or
-  auto-merge, and each step is an ensure. A pass interrupted between any two
+- **Crash anywhere is safe**: the order is issue → branch push → PR → label →
+  auto-merge, and each step is an ensure. Auto-merge is armed in the pass that
+  pushes, while the new commit's checks are pending: on a repository with
+  required checks GitHub calls a green pull request clean and refuses to arm
+  it (Industrial/nixos-dotfiles#897 sat green, never merged). Arming on a
+  later green pass stays as the fallback; a clean pull request is still never
+  merged from here (GH-314). A pass interrupted between any two
   steps converges next pass, with no `uninterruptible` masks needed. Keep it that
   way: no step may depend on in-memory state from a previous step that isn't
   re-observable on GitHub.
@@ -539,7 +544,8 @@ commands" gains the process-group and env rules; the exit-code line; `--dry-run`
 | `proptest`, `StateMachine`, `assert_interleavings` | used (dev) | `model_tests.vlt`: a model-based test (release, red CI, tick, pass, human push, closed PR, crash mid-pass; 200 sequences, shrinking) with AC1/AC4 checked after every command and convergence after any disturbance; interleavings of concurrent dependee jobs over 64 seeds with the bounds asserted. AC3 is also a seeded property over random DAGs (`pass.vlt`). |
 | Errors: boundary enums (§6) | one `EqError` by disposition, plus `Disposition` | Every caller decides by disposition only; per-boundary enums added types without adding decisions. |
 | Voltaic 2.0.0 (§18.2) | not pursued; stays on 0.3.0 | `voltaic migrate` 2.0.0 refuses 23 of 34 files on emitter-only differences and mistranslates one call (findings on #5). The dogfood config `ignore`s voltaic-driver/diag for equilibrium, so it does not chase 2.0. |
-| AC3 bound | `3 · depth + 1` passes | A hop is three passes (open, arm, release); plan.md updated. |
+| AC3 bound | `2 · depth + 1` passes | A hop is two passes (open and arm, release) since auto-merge is armed in the pass that pushes; it was `3 · depth + 1` (open, arm, release) while arming waited for green. plan.md updated. |
+| When to arm auto-merge | in the pass that pushes, while checks are pending (as vbump does) | Armed on a later green pass, a pull request on a repository with required checks is CLEAN and GitHub refuses to arm it, so it is never merged (Industrial/nixos-dotfiles#897). A red pull request may be armed; auto-merge never merges red. `ArmMerge` on green stays as the fallback; nothing is merged outside auto-merge (GH-314). The simulator refuses to arm a green pull request, as GitHub does. |
 
 ### Spikes
 

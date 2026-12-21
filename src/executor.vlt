@@ -10,8 +10,9 @@
 -- Bounds.agent. Work trees are resources: removed on every exit, interrupts
 -- included.
 --
--- The order inside an update is issue → branch → pull request → label, each
--- step an ensure, so a pass interrupted between any two converges next pass.
+-- The order inside an update is issue → branch → pull request → label →
+-- auto-merge (when a commit was pushed), each step an ensure, so a pass
+-- interrupted between any two converges next pass.
 
 import crate::caps::{ForgeReader, Lease, Opened, PullDraft, RegistryTool, WriteCaps}
 import crate::eco::{edit, lock_files_for, relock}
@@ -292,6 +293,17 @@ updated caps ex job =
       let f = caps.forge.clone();
       let (r, n, l) = (repo.clone(), opened.number, ex.label.clone());
       ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.add_labels(r.clone(), n, vec![l.clone()])));
+      // Armed now, in the pass that pushed, while the new commit's checks are
+      // pending (as vbump does, GH-314): GitHub merges once they pass, never
+      // while red. Armed later, on the pass after CI went green, a repository
+      // with required checks already calls the pull request clean, GitHub
+      // refuses to arm it, and it is never merged (nixos-dotfiles#897); the
+      // planner's ArmMerge on green stays only as the fallback.
+      if pushed {
+        let f = caps.forge.clone();
+        let (r, node) = (repo.clone(), opened.node.clone());
+        ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.arm_merge(r.clone(), node.clone())));
+      }
     }
     if pushed { format!("{} → {}", opened.url, t.hash) } else { format!("{} (branch already at {})", opened.url, t.hash) }
 

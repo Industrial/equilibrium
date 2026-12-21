@@ -100,8 +100,10 @@ export data Opened { export number u64, export node String, export url String }
 --   ensure_pull   the pull request (see PullDraft);
 --   add_labels    the labels are on the issue or pull request;
 --   edit_body     the pull request's body is `body`;
---   arm_merge     auto-merge (squash) is armed on the pull request (node id);
---                 a pull request GitHub calls clean is left alone, never merged;
+--   arm_merge     auto-merge (squash) is armed on the pull request (node id),
+--                 in the pass that pushes, while its checks are pending; a
+--                 pull request GitHub calls clean (green already) cannot be
+--                 armed, and is left alone, never merged (GH-314);
 --   fork          the viewer's fork of the repository exists: its id;
 --   release       tag + GitHub release at `commit` (tag, commit, notes).
 export class ForgeWrite
