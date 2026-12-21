@@ -126,16 +126,17 @@ export const INSTALLATION_PAGES : u32 = 10
 -- write to it answers READ, and equilibrium took the repository for someone
 -- else's and tried to fork it, which an app cannot (403). So when the
 -- snapshot says the token cannot push, the installation's repository list
--- decides. A user token is refused that list; that, and any other failure,
--- keeps the snapshot as GitHub answered it.
+-- decides. Only with `[github] token_file` (the app installation's minted
+-- token): a user token is refused that list, so it keeps viewerPermission.
+-- A failed list read fails the snapshot, named by the call, rather than
+-- quietly keeping READ and forking.
 with_installation : Live -> Snapshot -> Effect<Snapshot, EqError, HNil>
 with_installation l s =
-  if can_push s.permission
+  if can_push s.permission || l.token.file.is_none ()
     succeed s
   else
     repo = s.repo.clone ()
-    kept = s.clone ()
-    installation_listed (&l) repo 1 |> .map (move \push -> upgraded s push) |> .catch (move \_e -> succeed kept)
+    installation_listed (&l) repo 1 |> .map (move \push -> upgraded s push)
 
 upgraded : Snapshot -> bool -> Snapshot
 upgraded s push =
@@ -397,6 +398,16 @@ answer code body =
 live_over : &Scripted -> Live
 live_over s = Live { runner = Runners (Arc::new (s.clone ())), gh = .to_string "gh", token = crate::token::Source { fixed = Some (.to_string "t0ken"), file = None }, label = .to_string "equilibrium" }
 
+-- The live forge as an app installation runs it: the token from a file
+-- (`[github] token_file`), one per test so tests never share it.
+#[cfg(test)]
+app_live : &Scripted -> &str -> Live
+app_live s name =
+  path = std::env::temp_dir () |> .join "equilibrium-test-#{name}-#{std::process::id ()}"
+  std::fs::write (&path) "t0ken" |> .expect "token file"
+  file = Some (path.to_string_lossy ().into_owned ())
+  Live { token = crate::token::Source { fixed = None, file }, ...live_over s }
+
 #[cfg(test)]
 r_of : &Scripted -> Arc<dyn ForgeRead + Send + Sync>
 r_of s =
@@ -452,27 +463,35 @@ test "an app token's READ on a repository its installation can push to is Write"
   recorded = std::fs::read_to_string "tests/fixtures/github/snapshot-equilibrium.txt" |> .expect "fixture"
   as_app = recorded.replace "\"viewerPermission\":\"ADMIN\"" "\"viewerPermission\":\"READ\""
   s = scripted (.to_vec ([("graphql", crate::run::Ran { code = 0, stdout = as_app, stderr = String::new () }), ("installation/repositories", answer 200 "{\"repositories\":[{\"full_name\":\"Industrial/equilibrium\",\"permissions\":{\"push\":true}}]}")]))
-  r = reader (live_over (&s))
+  r = reader (app_live (&s) "listed")
   snap = ok_of (r.0.snapshot (crate::model::repo_id "industrial" "equilibrium") (Vec::new ()))
   assert_eq! \-> snap.permission \-> Permission::Write
   calls = calls_of (&s)
   assert_eq! \-> calls.len () \-> 2
   assert! \-> calls[1].args.iter () |> .any (\a -> a.as_str () == "installation/repositories?per_page=100&page=1")
 
-test "a user token is refused the installation list: the snapshot keeps READ"
+test "a user token (no token file) keeps READ and never asks for the installation list"
   recorded = std::fs::read_to_string "tests/fixtures/github/snapshot-equilibrium.txt" |> .expect "fixture"
   as_user = recorded.replace "\"viewerPermission\":\"ADMIN\"" "\"viewerPermission\":\"READ\""
-  refused = answer 403 "{\"message\":\"You must authenticate with an installation access token\"}"
-  s = scripted (.to_vec ([("graphql", crate::run::Ran { code = 0, stdout = as_user, stderr = String::new () }), ("installation/repositories", refused)]))
-  rl = reader (live_over (&s))
+  s = scripted (.to_vec ([("graphql", crate::run::Ran { code = 0, stdout = as_user, stderr = String::new () })]))
+  rl = reader (Live { token = crate::token::Source { fixed = Some (.to_string "t0ken"), file = None }, ...live_over (&s) })
   snap = ok_of (rl.0.snapshot (crate::model::repo_id "industrial" "equilibrium") (Vec::new ()))
   assert_eq! \-> snap.permission \-> Permission::Read
+  assert_eq! \-> calls_of (&s) |> .len \-> 1
+
+test "an app token whose installation list cannot be read fails the snapshot, named by the call"
+  recorded = std::fs::read_to_string "tests/fixtures/github/snapshot-equilibrium.txt" |> .expect "fixture"
+  as_app = recorded.replace "\"viewerPermission\":\"ADMIN\"" "\"viewerPermission\":\"READ\""
+  refused = answer 403 "{\"message\":\"Resource not accessible by integration\"}"
+  s = scripted (.to_vec ([("graphql", crate::run::Ran { code = 0, stdout = as_app, stderr = String::new () }), ("installation/repositories", refused)]))
+  rl = reader (app_live (&s) "refused")
+  assert! \-> err_of (rl.0.snapshot (crate::model::repo_id "industrial" "equilibrium") (Vec::new ())) != "Ok"
 
 test "an installation list that does not name the repository keeps READ"
   recorded = std::fs::read_to_string "tests/fixtures/github/snapshot-equilibrium.txt" |> .expect "fixture"
   as_app = recorded.replace "\"viewerPermission\":\"ADMIN\"" "\"viewerPermission\":\"READ\""
   s = scripted (.to_vec ([("graphql", crate::run::Ran { code = 0, stdout = as_app, stderr = String::new () }), ("installation/repositories", answer 200 "{\"repositories\":[{\"full_name\":\"Industrial/other\"}]}")]))
-  rl = reader (live_over (&s))
+  rl = reader (app_live (&s) "absent")
   snap = ok_of (rl.0.snapshot (crate::model::repo_id "industrial" "equilibrium") (Vec::new ()))
   assert_eq! \-> snap.permission \-> Permission::Read
 
