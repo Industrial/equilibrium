@@ -23,7 +23,8 @@ import crate::caps::{ForgeReader, Lease, Opened, PullDraft, RegistryTool, WriteC
 import crate::eco::{edit, lock_files_for, relock}
 import crate::error::{EqError, lifted}
 import crate::fix::{Briefing, Limits, brief, refusal}
-import crate::marker::{BRANCH, issue_body, issue_title, message_of, parse, pull_body, title_of, with_marker}
+import crate::lane::branch_of
+import crate::marker::{issue_body, issue_title, message_of, parse, pull_body, title_of, with_marker}
 import crate::metrics::{Metrics, action_done}
 import crate::model::{Action, Bump, Ecosystem, Marker, Pull, PullState, RepoId, Target, action_repo}
 import crate::policy::{guarded, patient}
@@ -97,8 +98,27 @@ spanned a = [("repo".to_string (), crate::model::shown $ &action_repo a), ("acti
 -- (Exec.metrics) by its kind.
 pub execute : WriteCaps -> ForgeReader -> RegistryTool -> Exec -> Vec Action -> Effect (Vec Outcome) Never HNil
 execute caps reader reg ex actions =
-  jobs = ex.jobs
-  for_each_par actions (move \a -> settled (ex.metrics.clone ()) (a.clone ()) $ (perform (caps.clone ()) (reader.clone ()) (reg.clone ()) (ex.clone ()) $ a.clone ()).with_span_attrs "dependee" (spanned $ &a)) (Concurrency::Bounded jobs)
+  jobs   = ex.jobs
+  groups = by_repo actions
+  done   = for_each_par groups (move \g -> in_turn (caps.clone ()) (reader.clone ()) (reg.clone ()) (ex.clone ()) g) (Concurrency::Bounded jobs)
+  done.map (\all -> (all.into_iter ().flatten ()).collect ())
+
+-- The actions grouped by repository, in plan order. A repository's actions
+-- (several lanes, lane.vlt) share its mirror and its branch namespace, so
+-- they run one after another; repositories run side by side.
+pub by_repo : Vec Action -> Vec (Vec Action)
+by_repo actions =
+  mut out : Vec (Vec Action) = Vec::new ()
+  mut it = actions.into_iter ()
+  loop
+    Some a = it.next () else break
+    r = action_repo $ &a
+    | out.iter ().position (\g -> action_repo (&g[0]) == r) is Some i = out[i].push a
+    | _                                                                = out.push ([a].to_vec ())
+  out
+
+in_turn : WriteCaps -> ForgeReader -> RegistryTool -> Exec -> Vec Action -> Effect (Vec Outcome) Never HNil
+in_turn caps reader reg ex group = for_each_par group (move \a -> settled (ex.metrics.clone ()) (a.clone ()) $ (perform (caps.clone ()) (reader.clone ()) (reg.clone ()) (ex.clone ()) $ a.clone ()).with_span_attrs "dependee" (spanned $ &a)) Concurrency::Sequential
 
 settled : Metrics -> Action -> Effect String EqError HNil -> Effect Outcome Never HNil
 settled m a eff = (eff.exit ().map (move \exit -> outcome_of (&a) $ exit.into_result ())).flat_map (move \o -> counted_outcome m o)
@@ -129,11 +149,12 @@ failed_with cause =
 
 perform : WriteCaps -> ForgeReader -> RegistryTool -> Exec -> Action -> Effect String EqError HNil
 perform caps reader reg ex a =
-  | a is Action::Update { repo, base, head, branch, target, fork, pull, issue } = updated caps ex (Job {
+  | a is Action::Update { repo, base, head, branch, lane, target, fork, pull, issue } = updated caps ex (Job {
     repo,
     base,
     head,
     branch,
+    lane,
     target,
     fork,
     pull,
@@ -232,8 +253,8 @@ ran_checked caps c =
   (caps.runner.0.run c).flat_map (move \r -> lifted $ (checked (&shown) r).map (\_r -> ()))
 
 -- Edit, relock, commit and push in the work tree: whether a commit went out.
-edited_and_pushed : WriteCaps -> Exec -> Target -> RepoId -> Lease -> String -> Effect bool EqError HNil
-edited_and_pushed caps ex t remote lease dir = effect!
+edited_and_pushed : WriteCaps -> Exec -> Target -> RepoId -> String -> Lease -> String -> Effect bool EqError HNil
+edited_and_pushed caps ex t remote branch lease dir = effect!
   ~lifted(apply_edits(&dir, &t));
   ~relocked(caps.clone(), relocks(&dir, &t, ex.relock));
   let sha = ~caps.git.0.commit(dir.clone(), message_of(&t));
@@ -241,8 +262,8 @@ edited_and_pushed caps ex t remote lease dir = effect!
     None => false,
     Some(_) => {
       let g = caps.git.clone();
-      let (d, r, l) = (dir.clone(), remote.clone(), lease.clone());
-      ~networked(caps.clone(), ex.clone(), Arc::new(move || g.0.push(d.clone(), r.clone(), BRANCH.to_string(), l.clone())));
+      let (d, r, l, b) = (dir.clone(), remote.clone(), lease.clone(), branch.clone());
+      ~networked(caps.clone(), ex.clone(), Arc::new(move || g.0.push(d.clone(), r.clone(), b.clone(), l.clone())));
       true
     }
   }
@@ -280,6 +301,7 @@ pub data Job
   pub base   String
   pub head   String
   pub branch (Option String)
+  pub lane   String
   pub target Target
   pub fork   bool
   pub pull   (Option Pull)
@@ -287,7 +309,7 @@ pub data Job
 
 updated : WriteCaps -> Exec -> Job -> Effect String EqError HNil
 updated caps ex job = effect!
-  let Job { repo, base: _, head, branch, target: t, fork, pull: _, issue } = job.clone();
+  let Job { repo, base: _, head, branch, lane, target: t, fork, pull: _, issue } = job.clone();
   let remote = if fork {
     let f = caps.forge.clone();
     let r = repo.clone();
@@ -296,10 +318,10 @@ updated caps ex job = effect!
     repo.clone()
   };
   let dir = work_dir(&ex.work, &repo, &t.hash);
-  let (c, e, tt, rem) = (caps.clone(), ex.clone(), t.clone(), remote.clone());
+  let (c, e, tt, rem, to) = (caps.clone(), ex.clone(), t.clone(), remote.clone(), branch_of(&lane));
   let lease = lease_of(fork, branch.clone());
-  let pushed = ~in_worktree(caps.clone(), ex.clone(), repo.clone(), head.clone(), dir, move |d| edited_and_pushed(c, e, tt, rem, lease, d));
-  let issue_number = if fork { None } else { Some(~tracked(caps.clone(), ex.clone(), repo.clone(), t.clone(), issue.clone())) };
+  let pushed = ~in_worktree(caps.clone(), ex.clone(), repo.clone(), head.clone(), dir, move |d| edited_and_pushed(c, e, tt, rem, to, lease, d));
+  let issue_number = if fork || !lane.is_empty() { None } else { Some(~tracked(caps.clone(), ex.clone(), repo.clone(), t.clone(), issue.clone())) };
   let opened = ~pulled(caps.clone(), ex.clone(), job, remote.owner.clone(), issue_number);
   if !fork {
     let f = caps.forge.clone();
@@ -324,19 +346,25 @@ updated caps ex job = effect!
 pulled : WriteCaps -> Exec -> Job -> String -> Option u64 -> Effect Opened EqError HNil
 pulled caps ex job owner issue =
   head =
-    | job.fork = "{owner}:{BRANCH}"
-    | _        = BRANCH.to_string ()
+    | job.fork = "{owner}:{branch_of (&job.lane)}"
+    | _        = branch_of $ &job.lane
   existing = open_number $ job.pull.clone ()
   repo     = job.repo.clone ()
   draft = PullDraft {
     base = job.base.clone (),
     head,
-    title = title_of $ &job.target,
+    title = lane_title (title_of $ &job.target) $ &job.lane,
     body = pull_body (&job.target) issue 0 false,
     existing,
   }
   f = caps.forge.clone ()
   mutation caps ex $ Arc::new $ move \-> f.0.ensure_pull (repo.clone ()) (draft.clone ())
+
+-- A lane's pull request says which directory it updates.
+pub lane_title : String -> &str -> String
+lane_title title lane =
+  | lane.is_empty () = title
+  | _                = "{title} in {lane}"
 
 -- ------------------------------------------------------------ the rest
 
@@ -518,8 +546,8 @@ attempted caps ex repo p attempt text dir = effect!
           let unfinished = ended.as_ref().map(agent_reason);
           ~caps.git.0.commit(dir.clone(), fix_message(attempt, unfinished.as_deref()));
           let g = caps.git.clone();
-          let (d, r, sha) = (dir.clone(), repo.clone(), p.head_sha.clone());
-          ~networked(caps.clone(), ex.clone(), Arc::new(move || g.0.push(d.clone(), r.clone(), BRANCH.to_string(), Lease::At(sha.clone()))));
+          let (d, r, sha, b) = (dir.clone(), repo.clone(), p.head_sha.clone(), p.branch.clone());
+          ~networked(caps.clone(), ex.clone(), Arc::new(move || g.0.push(d.clone(), r.clone(), b.clone(), Lease::At(sha.clone()))));
           match unfinished {
             None => Ok(format!("{} file(s) changed and pushed", changes.len())),
             Some(why) => Ok(format!("{why}; its unfinished work ({} file(s)) pushed for the next attempt", changes.len())),

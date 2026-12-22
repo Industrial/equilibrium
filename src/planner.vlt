@@ -30,8 +30,9 @@
 
 import crate::eco::{Package, deps_of, normalise, packages_of}
 import crate::graph::{Graph, blocked, build, cycles, dependencies_of, in_cycle, waves}
+import crate::lane::{branch_of, lane_of}
 import crate::marker::{parse, target_of}
-import crate::model::{Action, Bump, Ci, Dep, Edge, Note, Plan, Pull, PullState, Release, RepoId, Snapshot, Source, Target, World, can_push, latest, newest_pull, package_key, snapshot_of}
+import crate::model::{Action, Bump, Ci, Dep, Edge, Note, Plan, Pull, PullState, Release, RepoId, Snapshot, Source, Target, World, can_push, lane_head, latest, newest_pull_on, package_key, snapshot_of}
 import crate::publish::{Publication, already_there, publications_of}
 import crate::version::{Level, next_version, notes_of, release_level, tag_of}
 
@@ -45,6 +46,7 @@ pub data Member
   pub manifests (Vec String)
   pub publish   bool
   pub ignore    (Vec String)
+  pub split     (Vec String)
 
 @derive Debug Clone PartialEq Eq
 pub data Settings
@@ -271,18 +273,46 @@ analyse members w =
 
 -- ------------------------------------------------------------ deciding
 
--- The action that moves a dependee to `t`.
-update : &Snapshot -> Target -> Option Pull -> Action
-update s t p =
+-- The observed head of a lane's branch: the push lease.
+branch_head : &Snapshot -> &str -> Option String
+branch_head s lane =
+  | lane.is_empty () = s.branch.clone ()
+  | _                = lane_head s $ &branch_of lane
+
+-- The lane of a dependency in a member's manifest (lane.vlt). A repository
+-- equilibrium cannot push to has one lane: its fork has no lane branches.
+lane_for : &Member -> &Snapshot -> &str -> String
+lane_for m s manifest =
+  | can_push s.permission = lane_of (&m.split) manifest
+  | _                     = String::new ()
+
+-- A dependee's edges by lane, lanes in order.
+pub lanes_of : &Member -> &Snapshot -> Vec Edge -> Vec (String, Vec Edge)
+lanes_of m s edges =
+  mut out : Vec (String, Vec Edge) = Vec::new ()
+  mut it = edges.into_iter ()
+  loop
+    Some e = it.next () else break
+    lane = lane_for m s $ &e.dep.manifest
+    | out.iter ().position (\l -> l.0 == lane) is Some i = out[i].1.push e
+    | _                                                   = out.push (lane, [e].to_vec ())
+  out.sort_by (\a c -> a.0.cmp (&c.0))
+  out
+
+-- The action that moves a dependee's lane to `t` ("" the repository's own
+-- lane; a lane's branch head is its push lease, and it has no tracking issue).
+update : &Snapshot -> &str -> Target -> Option Pull -> Action
+update s lane t p =
   owned = can_push s.permission
   issue =
-    | owned = s.issue.clone ()
-    | _     = None
+    | owned && lane.is_empty () = s.issue.clone ()
+    | _                         = None
   Action::Update {
     repo = s.repo.clone (),
     base = s.default_branch.clone (),
     head = s.head.clone (),
-    branch = s.branch.clone (),
+    branch = branch_head s lane,
+    lane = lane.to_string (),
     target = t,
     fork = !owned,
     pull = p,
@@ -399,41 +429,41 @@ same_target : &Pull -> &Target -> bool
 same_target p t = ((parse $ &p.body).map (\m -> m.target == t.hash)).unwrap_or false
 
 -- A dependee behind, its dependencies settled: by its newest pull request.
-by_pull : &Snapshot -> &Settings -> Target -> (Vec Action, Vec Note)
-by_pull s st t =
-  | newest_pull s is None   = act $ update s t None
-  | newest_pull s is Some p = by_state s st t p
+by_pull : &Snapshot -> &Settings -> &str -> Target -> (Vec Action, Vec Note)
+by_pull s st lane t =
+  | newest_pull_on s (&branch_of lane) is None   = act $ update s lane t None
+  | newest_pull_on s (&branch_of lane) is Some p = by_state s st lane t p
 
-by_state : &Snapshot -> &Settings -> Target -> Pull -> (Vec Action, Vec Note)
-by_state s st t p =
+by_state : &Snapshot -> &Settings -> &str -> Target -> Pull -> (Vec Action, Vec Note)
+by_state s st lane t p =
   same = same_target (&p) $ &t
-  | p.state is PullState::Open   = open_pull s st t p same
-  | p.state is PullState::Closed = closed_pull s t p same
-  | p.state is PullState::Merged = merged_pull s t p same
+  | p.state is PullState::Open   = open_pull s st lane t p same
+  | p.state is PullState::Closed = closed_pull s lane t p same
+  | p.state is PullState::Merged = merged_pull s lane t p same
 
-open_pull : &Snapshot -> &Settings -> Target -> Pull -> bool -> (Vec Action, Vec Note)
-open_pull s st t p same =
+open_pull : &Snapshot -> &Settings -> &str -> Target -> Pull -> bool -> (Vec Action, Vec Note)
+open_pull s st lane t p same =
   | same = on_open s st t p
-  | _    = act $ update s t $ Some p
+  | _    = act $ update s lane t $ Some p
 
-closed_pull : &Snapshot -> Target -> Pull -> bool -> (Vec Action, Vec Note)
-closed_pull s t p same =
+closed_pull : &Snapshot -> &str -> Target -> Pull -> bool -> (Vec Action, Vec Note)
+closed_pull s lane t p same =
   | same = note (Note::Declined {
     repo = s.repo.clone (),
     pull = p.number,
   })
-  | _    = act $ update s t None
+  | _    = act $ update s lane t None
 
 -- Merged on this very target and still behind: the merge did not move the
 -- pins (a human changed the branch); a human looks, equilibrium does not
 -- open the same pull request again.
-merged_pull : &Snapshot -> Target -> Pull -> bool -> (Vec Action, Vec Note)
-merged_pull s t p same =
+merged_pull : &Snapshot -> &str -> Target -> Pull -> bool -> (Vec Action, Vec Note)
+merged_pull s lane t p same =
   | same = note (Note::Handed {
     repo = s.repo.clone (),
     pull = p.number,
   })
-  | _    = act $ update s t None
+  | _    = act $ update s lane t None
 
 -- The dependencies a member waits on: any that is not settled.
 waiting_on : &Analysis -> &RepoId -> Vec RepoId
@@ -445,17 +475,50 @@ behind_edges a r = ((a.behind.iter ().filter (\b -> &b.0.dependee == r)).map (\b
 -- One observed, unarchived member outside any cycle.
 decide_member : &Analysis -> &World -> &Settings -> &Member -> &Snapshot -> (Vec Action, Vec Note)
 decide_member a w st m s =
-  edges   = behind_edges a $ &m.repo
-  waiting = waiting_on a $ &m.repo
-  | release_pending m s  = act $ publish_of m s
-  | edges.is_empty ()    = republished s $ unpublished m w s
+  edges = behind_edges a $ &m.repo
+  | release_pending m s = act $ publish_of m s
+  | edges.is_empty ()   = republished s $ unpublished m w s
+  | _                   =
+    mut actions = Vec::new ()
+    mut notes : Vec Note = Vec::new ()
+    mut it = (lanes_of m s edges).into_iter ()
+    loop
+      Some lane = it.next () else break
+      decided = decide_lane a w st m s (&lane.0) lane.1
+      actions.extend decided.0
+      mut it1 = decided.1.into_iter ()
+      loop
+        Some n = it1.next () else break
+        | !(notes.contains (&n)) = notes.push n
+    (actions, notes)
+
+-- The dependencies a lane waits on: any of the ones its own manifests name
+-- that is not settled. The repository's own lane, or a repository without
+-- lanes, waits on all of the member's (as before lanes); a lane does not
+-- wait on what only another lane or the root depends on.
+lane_waiting : &Analysis -> &Member -> &Snapshot -> &str -> Vec RepoId
+lane_waiting a m s lane =
+  mut on : Vec RepoId = Vec::new ()
+  mut it = a.edges.iter ().into_iter ()
+  loop
+    Some e = it.next () else break
+    | e.dependee == m.repo && lane_for m s (&e.dep.manifest) == lane && !(a.settled.contains (&e.dependency)) && !(on.contains (&e.dependency)) = on.push $ e.dependency.clone ()
+  | lane.is_empty () && m.split.is_empty () = waiting_on a $ &m.repo
+  | _                                       =
+    on.sort ()
+    on
+
+-- One lane of a dependee that is behind (lane.vlt).
+decide_lane : &Analysis -> &World -> &Settings -> &Member -> &Snapshot -> &str -> Vec Edge -> (Vec Action, Vec Note)
+decide_lane a w st m s lane edges =
+  waiting = lane_waiting a m s lane
   | !waiting.is_empty () = note (Note::Waiting {
     repo = m.repo.clone (),
     on = waiting,
   })
   | _                    =
     bumps = (edges.iter ().filter_map (\e -> bump_of w e)).collect () : Vec Bump
-    on_bumps a st s edges bumps
+    on_bumps st s lane edges bumps
 
 republished : &Snapshot -> Vec Publication -> (Vec Action, Vec Note)
 republished s stale =
@@ -465,15 +528,15 @@ republished s stale =
   | republish_of s stale is Some a = act a
   | republish_of s stale is None   = none ()
 
-on_bumps : &Analysis -> &Settings -> &Snapshot -> Vec Edge -> Vec Bump -> (Vec Action, Vec Note)
-on_bumps _a st s edges bumps =
+on_bumps : &Settings -> &Snapshot -> &str -> Vec Edge -> Vec Bump -> (Vec Action, Vec Note)
+on_bumps st s lane edges bumps =
   | bumps.is_empty () =
     on = (edges.iter ().map (\e -> e.dependency.clone ())).collect () : Vec RepoId
     note (Note::Waiting {
       repo = s.repo.clone (),
       on,
     })
-  | _                 = by_pull s st $ target_of bumps
+  | _                 = by_pull s st lane $ target_of bumps
 
 decide : &Analysis -> &World -> &Settings -> &[RepoId] -> &Member -> (Vec Action, Vec Note)
 decide a w st stuck m =

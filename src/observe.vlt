@@ -38,7 +38,8 @@ snapshot_of caps max_wait breaker m =
   paths = paths_of $ &m
   b2    = breaker.clone ()
   c2    = caps.clone ()
-  call  = (guarded breaker (patient max_wait (Arc::new $ move \-> f.0.snapshot (r.clone ()) (paths.clone ())))).flat_map (move \s -> discovered c2 max_wait b2 s)
+  split = crate::lane::patterns_of $ &m.split
+  call  = (guarded breaker (patient max_wait (Arc::new $ move \-> f.0.snapshot (r.clone ()) (paths.clone ())))).flat_map (move \s -> discovered c2 max_wait b2 split s)
   shown = m.repo.clone ()
   (call.map (\s -> Ok s)).catch (move \e -> unreadable shown e)
 
@@ -50,21 +51,24 @@ read_contents caps max_wait breaker r dirs files =
     f = caps.forge.clone ()
     guarded breaker (patient max_wait (Arc::new $ move \-> f.0.contents (r.clone ()) (dirs.clone ()) (files.clone ())))
 
--- The snapshot with its workspace members' manifests (#6): the member globs'
--- directories listed, then every member manifest not read yet fetched — two
--- more queries for a workspace, none for anything else.
-discovered : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> Snapshot -> Effect Snapshot EqError HNil
-discovered caps max_wait breaker s =
-  patterns = crate::workspace::patterns $ &s.files
+-- The snapshot with its workspace members' and lanes' manifests (#6, lane.vlt):
+-- the member globs' directories listed, then every member manifest not read
+-- yet fetched — two more queries for a workspace or a split repository (more
+-- when it has many manifests, FILES_PER_QUERY at a time), none for anything
+-- else. `split` are the lanes' patterns.
+discovered : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> Vec crate::workspace::Pattern -> Snapshot -> Effect Snapshot EqError HNil
+discovered caps max_wait breaker split s =
+  mut patterns = crate::workspace::patterns $ &s.files
+  patterns.extend (split.iter ().cloned ())
   | patterns.is_empty () = succeed s
   | _                    =
     dirs      = crate::workspace::listings_wanted $ &patterns
     (c, b, r) = (caps.clone (), breaker.clone (), s.repo.clone ())
-    (read_contents caps max_wait breaker (s.repo.clone ()) dirs $ Vec::new ()).flat_map (move \listed -> members_read c max_wait b r s listed)
+    (read_contents caps max_wait breaker (s.repo.clone ()) dirs $ Vec::new ()).flat_map (move \listed -> members_read c max_wait b r split s listed)
 
-members_read : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> RepoId -> Snapshot -> Contents -> Effect Snapshot EqError HNil
-members_read caps max_wait breaker r s listed =
-  manifests  = crate::workspace::manifests_wanted (&s.files) (&listed.dirs)
+members_read : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> RepoId -> Vec crate::workspace::Pattern -> Snapshot -> Contents -> Effect Snapshot EqError HNil
+members_read caps max_wait breaker r split s listed =
+  manifests  = crate::workspace::manifests_wanted (&s.files) (&split) (&listed.dirs)
   mut wanted = manifests.clone ()
   mut it = manifests.iter ().into_iter ()
   loop
@@ -73,7 +77,19 @@ members_read caps max_wait breaker r s listed =
     loop
       Some lock = it1.next () else break
       | !(wanted.contains (&lock)) && !(s.files.iter ().any (\f -> f.0 == lock)) = wanted.push lock
-  (read_contents caps max_wait breaker r (Vec::new ()) wanted).map (move \found -> with_files s found.files)
+  chunks = in_chunks wanted
+  read   = for_each_par chunks (move \c -> read_contents (caps.clone ()) max_wait (breaker.clone ()) (r.clone ()) (Vec::new ()) c) Concurrency::Sequential
+  read.map (move \all -> with_files s ((all.into_iter ().flat_map (\c -> c.files)).collect ()))
+
+-- Files per contents query. The runner keeps the last 1 MiB of a command's
+-- output (proc::OUTPUT_CAP), and a cut answer is not JSON: 31 standalone
+-- crates' Cargo.lock files are 1.5 MB together (nixos-dotfiles' rust/tools),
+-- one at most ~100 KB. Eight per query stay well under the cap.
+pub const FILES_PER_QUERY : usize = 8
+
+-- `files` in queries of at most FILES_PER_QUERY.
+pub in_chunks : Vec String -> Vec (Vec String)
+in_chunks files = ((files.chunks FILES_PER_QUERY).map (\c -> c.to_vec ())).collect ()
 
 with_files : Snapshot -> Vec (String, String) -> Snapshot
 with_files s more =
@@ -140,6 +156,7 @@ member name = Member {
   publish = false,
   manifests = Vec::new (),
   ignore = Vec::new (),
+  split = Vec::new (),
 }
 
 test "a workspace member's dependency is found without configuring its manifest (#6)"
@@ -170,3 +187,41 @@ bumped_manifest : &Action -> Option String
 bumped_manifest a =
   | a is Action::Update { target, .. } = target.bumps.first ().map (\b -> b.dep.manifest.clone ())
   | _                                  = None
+
+test "split lanes are discovered like workspace members, their manifests read a few at a time"
+  sim = crate::sim::new "me"
+  crate::sim::add_repo (&sim) "o/lib" crate::model::Permission::Admin ([("Cargo.toml".to_string (), crate::sim::cargo_toml "lib" (Vec::new ()))].to_vec ())
+  crate::sim::add_release (&sim) "o/lib" "v1.0.0"
+  mut files = [("flake.nix".to_string (), "{{ }}\n".to_string ())].to_vec ()
+  mut i = 0 : usize
+  loop
+    | i >= 20 = break
+    files.push ("tools/t{i}/Cargo.toml", crate::sim::cargo_toml (&"t{i}") ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()))
+    files.push ("tools/t{i}/Cargo.lock", "version = 4\n".to_string ())
+    i := i + 1
+  crate::sim::add_repo (&sim) "o/mono" crate::model::Permission::Admin files
+  crate::sim::add_release (&sim) "o/lib" "v1.1.0"
+  mono = Member {
+    split = ["tools/*".to_string ()].to_vec (),
+    ...member "o/mono"
+  }
+  members = [member "o/lib", mono].to_vec ()
+  w       = id_effect::testing::expect_exit_success $ id_effect::testing::run_test $ observe (reads_of $ sim.clone ()) (members.clone ()) 4 (Duration::from_secs 60) $ crate::policy::github_breaker ()
+  s       = (crate::model::snapshot_of (&w) (&crate::model::repo_id "o" "mono")).expect "observed"
+  found   = (s.files.iter ().filter (\f -> f.0.ends_with "/Cargo.toml")).count ()
+  assert_eq! \-> found \-> 20
+  -- 20 manifests, 20 locks, and each one's package.json, bun.lock, … asked
+  -- for: 8 to a query, never all in one answer
+  calls          = (crate::sim::state_of $ &sim).calls
+  contents_calls = (calls.iter ().filter (\c -> c.as_str () == "contents")).count ()
+  assert! \-> contents_calls > 2
+  p = crate::planner::plan (&members) (&w) (&crate::planner::Settings {
+    max_attempts = 1,
+  })
+  updates = (p.actions.iter ().filter_map (\a -> bumped_manifest a)).count ()
+  assert_eq! \-> updates \-> 20
+
+test "files are read at most FILES_PER_QUERY to a query"
+  files = ((0 .. 17).map (\i -> "f{i}")).collect () : Vec String
+  sizes = ((in_chunks files).iter ().map (\c -> c.len ())).collect () : Vec usize
+  assert_eq! \-> sizes \-> [8, 8, 1].to_vec ()

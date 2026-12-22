@@ -1,0 +1,93 @@
+-- Lanes (`[[repo]] split`): a repository whose directories are separate
+-- projects (nixos-dotfiles' rust/tools/*: 31 standalone crates) gets one
+-- update per directory instead of one for the whole repository. Each lane
+-- has its own branch, pull request, marker and agent attempts, so one tool's
+-- port to a new major version neither waits for nor blocks the others, and
+-- the repository's own updates (its root manifests) keep their lane.
+--
+-- A split pattern is `dir/*`: every child directory of `dir` is a lane,
+-- found like a workspace's members (observe lists `dir`, then reads each
+-- child's manifests). Everything outside the patterns is the repository's own
+-- lane, "", on `equilibrium/update` as before. A lane's branch is
+-- `equilibrium/lane/<dir>`: not `equilibrium/update/<dir>`, which git
+-- refuses beside an `equilibrium/update` branch. Pure.
+
+import crate::marker::BRANCH
+import crate::model::Ecosystem
+import crate::workspace::{Pattern, glob_parent}
+
+-- The prefix of every lane's branch.
+pub const LANE_PREFIX : &str = "equilibrium/lane/"
+
+-- The manifests a lane directory may hold (a flake is a repository's own).
+const LANE_MANIFESTS : [&str; 3] = ["Cargo.toml", "package.json", "pyproject.toml"]
+
+-- The directory a split pattern lists: `dir` of `dir/*`. None for anything
+-- else (a bare `*`, `**`, a plain directory).
+pub split_parent : &str -> Option String
+split_parent p = (glob_parent p).filter (\d -> !d.is_empty ())
+
+-- The lane a manifest belongs to: the child directory of a split pattern's
+-- directory that holds it, or "" (the repository's own lane).
+pub lane_of : &[String] -> &str -> String
+lane_of split manifest =
+  mut found = String::new ()
+  mut it = split.iter ().into_iter ()
+  loop
+    Some p = it.next () else break
+    | split_parent p is Some parent =
+      prefix = "{parent}/"
+      | found.is_empty () && manifest.starts_with (&prefix) =
+        rest = &manifest[prefix.len ()..manifest.len ()]
+        | rest.find '/' is Some i =
+          found := "{parent}/{&rest[0 .. i]}"
+  found
+
+-- The branch of a lane.
+pub branch_of : &str -> String
+branch_of lane =
+  | lane.is_empty () = BRANCH.to_string ()
+  | _                = "{LANE_PREFIX}{lane}"
+
+-- The member patterns that find each lane's manifests, for observe's
+-- workspace discovery (workspace.vlt).
+pub patterns_of : &[String] -> Vec Pattern
+patterns_of split =
+  mut out = Vec::new ()
+  mut it = split.iter ().into_iter ()
+  loop
+    Some p = it.next () else break
+    | split_parent p is Some parent =
+      mut it1 = LANE_MANIFESTS.iter ().into_iter ()
+      loop
+        Some name = it1.next () else break
+        eco =
+          | *name is "Cargo.toml"   = Ecosystem::Cargo
+          | *name is "package.json" = Ecosystem::Npm
+          | _                       = Ecosystem::Uv
+        out.push (Pattern {
+          ecosystem = eco,
+          pattern = "{parent}/*",
+          manifest = name.to_string (),
+        })
+  out
+
+test "a manifest's lane: the child directory of a split pattern, else the repository's own"
+  split = ["rust/tools/*".to_string ()].to_vec ()
+  assert_eq! \-> lane_of (&split) "rust/tools/vci/Cargo.toml" \-> "rust/tools/vci"
+  assert_eq! \-> lane_of (&split) "rust/tools/vci/sub/Cargo.toml" \-> "rust/tools/vci"
+  assert_eq! \-> lane_of (&split) "Cargo.toml" \-> ""
+  assert_eq! \-> lane_of (&split) "rust/tools/Cargo.toml" \-> ""
+  assert_eq! \-> lane_of (&split) "rust/toolsx/a/Cargo.toml" \-> ""
+  assert_eq! \-> lane_of (&Vec::new ()) "rust/tools/vci/Cargo.toml" \-> ""
+  assert_eq! \-> lane_of (&["*".to_string ()]) "a/Cargo.toml" \-> ""
+
+test "a lane's branch sits beside equilibrium/update, never under it"
+  assert_eq! \-> branch_of "" \-> "equilibrium/update"
+  assert_eq! \-> branch_of "rust/tools/vci" \-> "equilibrium/lane/rust/tools/vci"
+  assert! \-> (branch_of "rust/tools/vci").starts_with LANE_PREFIX
+
+test "split patterns find each lane's Cargo, npm and uv manifests"
+  ps    = patterns_of $ &["rust/tools/*".to_string (), "bad/**".to_string ()]
+  shown = (ps.iter ().map (\p -> "{p.pattern} {p.manifest}")).collect () : Vec String
+  assert_eq! \-> shown \-> ["rust/tools/* Cargo.toml".to_string (), "rust/tools/* package.json".to_string (), "rust/tools/* pyproject.toml".to_string ()].to_vec ()

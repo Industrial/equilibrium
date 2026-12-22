@@ -533,6 +533,7 @@ snapshot_of files =
     releases = Vec::new (),
     history = Vec::new (),
     branch = None,
+    lanes = Vec::new (),
     pulls = Vec::new (),
     issue = None,
   }

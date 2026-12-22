@@ -44,6 +44,7 @@ voltaic!(forge);
 voltaic!(github);
 voltaic!(registry);
 voltaic!(sim);
+voltaic!(lane);
 voltaic!(marker);
 voltaic!(fix);
 voltaic!(policy);
