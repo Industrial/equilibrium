@@ -137,7 +137,8 @@ pub data Marker
   pub human   bool
 
 -- A pull request whose head branch is equilibrium's. `head_owner` is the
--- owner of the head repository (the viewer's fork for a downstream repo).
+-- owner of the head repository (the viewer's fork for a downstream repo),
+-- `branch` its head branch (`equilibrium/update`, or a lane's).
 @derive Debug Clone PartialEq Eq
 pub data Pull
   pub number       u64
@@ -146,6 +147,7 @@ pub data Pull
   pub state        PullState
   pub head_owner   String
   pub head_sha     String
+  pub branch       String
   pub body         String
   pub marker       (Option Marker)
   pub ci           Ci
@@ -181,6 +183,7 @@ pub data Release
 --   history   the default branch, newest first, back to the newest release's
 --             commit (exclusive) or a fixed depth;
 --   branch    the head of equilibrium's branch in this repository, if any;
+--   lanes     the head of each lane's branch here (lane.vlt): (branch, oid);
 --   pulls     equilibrium's pull requests here, newest first.
 @derive Debug Clone PartialEq Eq
 pub data Snapshot
@@ -193,6 +196,7 @@ pub data Snapshot
   pub releases       (Vec Release)
   pub history        (Vec Commit)
   pub branch         (Option String)
+  pub lanes          (Vec (String, String))
   pub pulls          (Vec Pull)
   pub issue          (Option Issue)
 
@@ -204,9 +208,17 @@ file_of s path = (s.files.iter ().find (\f -> f.0 == path)).map (\f -> f.1.clone
 pub latest : &Snapshot -> Option Release
 latest s = (s.releases.iter ().max_by (\a b -> a.version.cmp (&b.version))).cloned ()
 
--- equilibrium's newest pull request here.
+-- equilibrium's newest pull request here, on its own branch.
 pub newest_pull : &Snapshot -> Option Pull
-newest_pull s = s.pulls.first ().cloned ()
+newest_pull s = newest_pull_on s crate::marker::BRANCH
+
+-- equilibrium's newest pull request on `branch` (a lane's, lane.vlt).
+pub newest_pull_on : &Snapshot -> &str -> Option Pull
+newest_pull_on s branch = (s.pulls.iter ().find (\p -> p.branch == branch)).cloned ()
+
+-- The observed head of a lane's branch.
+pub lane_head : &Snapshot -> &str -> Option String
+lane_head s branch = (s.lanes.iter ().find (\l -> l.0 == branch)).map (\l -> l.1.clone ())
 
 -- Everything one pass observed. `published` is the newest version each
 -- registry package has (key: `registry/package`); `unobserved` the members
@@ -246,7 +258,8 @@ pub data Target
 --               `head` (the default branch `base`'s commit); `branch` is the
 --               commit equilibrium's branch was observed at (the push lease);
 --               the branch is rewritten when the pull request moves to a new
---               target; `fork`: through the viewer's fork (downstream);
+--               target; `lane` the lane it is for ("" the repository's own,
+--               lane.vlt); `fork`: through the viewer's fork (downstream);
 --   ArmMerge    GitHub's auto-merge (squash) on a green pull request that is
 --               not armed: the fallback, since an owned Update arms it in
 --               the pass that pushes (GitHub refuses one it calls clean);
@@ -262,6 +275,7 @@ pub data Action
     base   String
     head   String
     branch (Option String)
+    lane   String
     target Target
     fork   bool
     pull   (Option Pull)

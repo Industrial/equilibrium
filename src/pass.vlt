@@ -36,6 +36,7 @@ members_of c = (c.repos.iter ().map (\r -> Member {
   manifests = r.manifests.clone (),
   publish = r.publish,
   ignore = r.ignore.clone (),
+  split = r.split.clone (),
 })).collect ()
 
 -- The setup of a configuration; `viewer` is filled in by the first observe.
@@ -237,6 +238,7 @@ setup repos name =
     manifests = Vec::new (),
     publish = false,
     ignore = Vec::new (),
+    split = Vec::new (),
   })).collect () : Vec Member
   exec = Exec {
     work = scratch name,
@@ -361,6 +363,131 @@ test "a diamond moves the shared dependee once"
   assert_eq! \-> pulls_to_top \-> 1
   assert_eq! \-> tag_of_dep (&sim) "o/top" "base" \-> Some $ "v2.0.0".to_string ()
   assert_eq! \-> tag_of_dep (&sim) "o/top" "left" \-> Some $ "v1.0.1".to_string ()
+
+-- A repository of standalone tools (tools/a, tools/b) beside its own root
+-- manifest, each depending on o/lib, split into lanes.
+@cfg test
+mono : Sim
+mono =
+  sim = new "me"
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
+  add_release (&sim) "o/lib" "v1.0.0"
+  dep = [("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()
+  add_repo (&sim) "o/mono" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "mono" (dep.clone ())), ("tools/a/Cargo.toml".to_string (), cargo_toml "a" (dep.clone ())), ("tools/b/Cargo.toml".to_string (), cargo_toml "b" dep)].to_vec ())
+  sim
+
+-- `base` with every member split into lanes at tools/*.
+@cfg test
+split_of : Setup -> Setup
+split_of base =
+  members = (base.members.iter ().map (\m -> Member {
+    split = ["tools/*".to_string ()].to_vec (),
+    ...m.clone ()
+  })).collect () : Vec Member
+  Setup {
+    members,
+    ...base
+  }
+
+@cfg test
+split_setup : &str -> Setup
+split_setup name = split_of $ setup (&["o/lib", "o/mono"]) name
+
+@cfg test
+lane_of_action : &Action -> Option String
+lane_of_action a =
+  | a is Action::Update { lane, .. } = Some $ lane.clone ()
+  | _                                = None
+
+@cfg test
+pins_lib : &Sim -> &str -> &str -> bool
+pins_lib sim path tag = ((head_file sim "o/mono" path).unwrap_or_default ()).contains (&"tag = \"{tag}\"")
+
+@cfg test
+waits_on : &Note -> &RepoId -> &RepoId -> bool
+waits_on n who what =
+  | n is Note::Waiting { repo, on } = repo == who && on.contains what
+  | _                               = false
+
+test "lanes: each split directory moves in its own pull request, the root in equilibrium's own, and all of them land"
+  sim = mono ()
+  s   = split_setup "lanes"
+  add_release (&sim) "o/lib" "v1.1.0"
+  first = pass_and_tick (&sim) (&s)
+  lanes = (first.actions.iter ().filter_map lane_of_action).collect () : Vec String
+  assert_eq! \-> lanes \-> [String::new (), "tools/a".to_string (), "tools/b".to_string ()].to_vec ()
+  texts = (first.actions.iter ().map crate::report::action_text).collect () : Vec String
+  assert! \-> texts.iter ().any (\t -> t.starts_with "o/mono [tools/a]: open a pull request")
+  assert! \-> texts.iter ().any (\t -> t.starts_with "o/mono: open a pull request")
+  log = log_of $ &sim
+  assert! \-> log.iter ().any (\l -> l.starts_with "push o/mono equilibrium/update ")
+  assert! \-> log.iter ().any (\l -> l.starts_with "push o/mono equilibrium/lane/tools/a ")
+  assert! \-> log.iter ().any (\l -> l.starts_with "push o/mono equilibrium/lane/tools/b ")
+  -- one tracking issue, the repository's own lane's
+  assert_eq! \-> (log.iter ().filter (\l -> l.starts_with "issue o/mono")).count () \-> 1
+  converge (&sim) (&s) 20
+  -- every lane merged, none undoing another
+  assert! \-> pins_lib (&sim) "Cargo.toml" "v1.1.0"
+  assert! \-> pins_lib (&sim) "tools/a/Cargo.toml" "v1.1.0"
+  assert! \-> pins_lib (&sim) "tools/b/Cargo.toml" "v1.1.0"
+  assert_eq! \-> ((log_of $ &sim).iter ().filter (\l -> l.starts_with "merge o/mono")).count () \-> 3
+  -- and then nothing to do
+  quiet = pass_and_tick (&sim) (&s)
+  assert! \-> quiet.actions.is_empty ()
+
+test "lanes: red CI on the first lanes is fixed by their own attempts, and every lane still lands"
+  sim = mono ()
+  s   = split_setup "lanes-red"
+  add_release (&sim) "o/lib" "v1.1.0"
+  set_red (&sim) "o/mono" 2
+  converge (&sim) (&s) 30
+  assert! \-> pins_lib (&sim) "tools/a/Cargo.toml" "v1.1.0"
+  assert! \-> pins_lib (&sim) "tools/b/Cargo.toml" "v1.1.0"
+  assert! \-> pins_lib (&sim) "Cargo.toml" "v1.1.0"
+  assert! \-> !((log_of $ &sim).iter ().any (\l -> l.contains "equilibrium:needs-human"))
+
+test "lanes: a lane waits only on its own dependencies, not on what the root waits for"
+  sim = new "me"
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
+  add_release (&sim) "o/lib" "v1.0.0"
+  -- o/slow depends on o/lib too, so a lib release leaves it unsettled
+  add_repo (&sim) "o/slow" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "slow" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
+  add_release (&sim) "o/slow" "v1.0.0"
+  root = cargo_toml "mono" ([("o/slow".to_string (), "v1.0.0".to_string ()), ("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ())
+  tool = cargo_toml "a" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ())
+  add_repo (&sim) "o/mono" Permission::Admin ([("Cargo.toml".to_string (), root), ("tools/a/Cargo.toml".to_string (), tool)].to_vec ())
+  s = split_of $ setup (&["o/lib", "o/slow", "o/mono"]) "lanes-wait"
+  add_release (&sim) "o/lib" "v1.1.0"
+  first      = pass_and_tick (&sim) (&s)
+  mono_lanes = ((first.actions.iter ().filter (\a -> action_repo a == repo_id "o" "mono")).filter_map lane_of_action).collect () : Vec String
+  -- tools/a moves at once; the root lane waits for o/slow
+  assert_eq! \-> mono_lanes \-> ["tools/a".to_string ()].to_vec ()
+  assert! \-> first.notes.iter ().any (\n -> waits_on n (&repo_id "o" "mono") $ &repo_id "o" "slow")
+  converge (&sim) (&s) 20
+  assert! \-> pins_lib (&sim) "tools/a/Cargo.toml" "v1.1.0"
+  assert! \-> pins_lib (&sim) "Cargo.toml" "v1.1.0"
+
+test "lanes: a repository we cannot push to keeps one pull request from its fork"
+  sim = new "me"
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
+  add_release (&sim) "o/lib" "v1.0.0"
+  dep = [("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()
+  add_repo (&sim) "them/mono" Permission::Read ([("Cargo.toml".to_string (), cargo_toml "mono" (dep.clone ())), ("tools/a/Cargo.toml".to_string (), cargo_toml "a" dep)].to_vec ())
+  s = split_of $ setup (&["o/lib", "them/mono"]) "lanes-fork"
+  add_release (&sim) "o/lib" "v1.1.0"
+  p     = pass_and_tick (&sim) (&s)
+  lanes = (p.actions.iter ().filter_map lane_of_action).collect () : Vec String
+  assert_eq! \-> lanes \-> [String::new ()].to_vec ()
+
+test "the executor runs one repository's actions in turn, repositories side by side"
+  sim = mono ()
+  s   = split_setup "by-repo"
+  add_release (&sim) "o/lib" "v1.1.0"
+  w      = ok $ observe (reads_of $ sim.clone ()) (s.members.clone ()) 4 (Duration::from_secs 900) $ crate::policy::github_breaker ()
+  p      = plan (&s.members) (&w) $ &s.settings
+  groups = crate::executor::by_repo $ p.actions.clone ()
+  assert_eq! \-> groups.len () \-> 1
+  assert_eq! \-> groups[0].len () \-> 3
 
 test "AC4: a repository we cannot push to gets a fork pull request and nothing else"
   sim = new "me"

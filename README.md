@@ -93,6 +93,10 @@ github = "someone/their-app"   # not ours: fork + pull request, wait for them
 [[repo]]
 github = "someone/pinned"
 ignore = ["voltaic-driver"]   # dependencies to leave where they are (noted in status/plan)
+
+[[repo]]
+github = "Industrial/nixos-dotfiles"
+split  = ["rust/tools/*"]  # each child directory its own lane (see below)
 ```
 
 Per repository: `release` (default `true`) — release it after equilibrium's
@@ -105,6 +109,20 @@ package and version. Tokens come from equilibrium's environment —
 to the one command that uploads; a missing token fails the release before
 anything is tagged. A version the registry already has counts as published.
 Repositories equilibrium cannot push to never publish.
+
+### Lanes
+
+By default a repository has one update: every dependency that is behind,
+moved in one pull request on `equilibrium/update`. A repository of standalone
+projects (31 crates under `rust/tools/`, say) can be `split`: with
+`split = ["rust/tools/*"]` each child directory is a lane, found the way
+workspace members are, with its own branch (`equilibrium/lane/rust/tools/vci`),
+pull request, marker, agent attempts and `needs-human`. A lane waits only on
+the dependencies its own manifests name, so one tool's port neither waits for
+nor blocks another's, and the root manifests keep `equilibrium/update` and the
+tracking issue. A repository's actions run one after another (they share its
+mirror); repositories still run side by side. Lanes apply where equilibrium can
+push: a fork gets the one pull request.
 
 ### The agent
 
