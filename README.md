@@ -85,7 +85,7 @@ manifests = ["tools/extra/Cargo.toml"]   # optional: workspaces are discovered; 
 
 [[repo]]
 github  = "Industrial/voltaic"
-publish = true             # after each release, publish to its registries
+release = true             # release PR + tag after equilibrium's merged work (default)
 
 [[repo]]
 github = "someone/their-app"   # not ours: fork + pull request, wait for them
@@ -99,16 +99,31 @@ github = "Industrial/nixos-dotfiles"
 split  = ["rust/tools/*"]  # each child directory its own lane (see below)
 ```
 
-Per repository: `release` (default `true`) — release it after equilibrium's
-own merged work; `publish` (default `false`, needs `release = true`) — then
-publish its packages: `cargo publish`, `npm publish` (npm and bun),
-`uv build` + `uv publish`; flakes have no registry. The version published is
-the one each manifest names (equilibrium does not bump it); `plan` lists
-package and version. Tokens come from equilibrium's environment —
-`CARGO_REGISTRY_TOKEN`, `NPM_TOKEN`, `UV_PUBLISH_TOKEN` — and are handed only
-to the one command that uploads; a missing token fails the release before
-anything is tagged. A version the registry already has counts as published.
-Repositories equilibrium cannot push to never publish.
+### Releases
+
+`release` (default `true`): after equilibrium's own merged work, the
+repository gets its next release, in two steps that are both pull requests
+and merges and tags, never a GitHub Release or an upload (owner decision,
+2026-12-22; Industrial/equilibrium#13):
+
+1. **The release pull request** on `equilibrium/release`,
+   `chore(release): vX.Y.Z`, moves the repository to the next version: the
+   root and member manifests at the old version (`[workspace.package]`,
+   `[package]`, package.json, pyproject), versioned requirements on the
+   repository's own packages, `version = "…";` in flake.nix, a CHANGELOG.md
+   section in the file's own heading style, and `cargo update --workspace`
+   for Cargo.lock. It is armed for auto-merge like an update; red CI gets
+   agent attempts, then `equilibrium:needs-human`.
+2. **The tag.** Once the manifests name the version, equilibrium makes the
+   annotated tag `vX.Y.Z` at that commit (an ensure; a tag is never moved).
+
+The repository's own tag-push workflow then makes the GitHub Release and
+publishes. Until that Release is there the repository counts as pending, so
+its dependees wait for it. The next version follows the conventional commits
+since the newest release (`feat` → minor, `!`/`BREAKING CHANGE` → major,
+anything else → patch; below 1.0 the minor is the breaking position). A
+repository that has never released gets its first tag at the version its
+manifests name. `publish = true` is refused: publishing is the repository's.
 
 ### Lanes
 

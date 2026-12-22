@@ -18,7 +18,6 @@ import crate::metrics::{PassMetrics, counted, fresh, read, timed}
 import crate::model::{Plan, RepoId, World, action_repo}
 import crate::observe::observe
 import crate::planner::{Analysis, Member, Settings, analyse, plan}
-import crate::publish::Tokens
 
 -- Everything a pass needs besides its capabilities, from the configuration.
 @derive Debug Clone
@@ -57,7 +56,6 @@ setup_of c work =
     pause = Duration::from_secs 1,
     relock = Duration::from_secs 600,
     breaker = crate::policy::github_breaker (),
-    tokens = Tokens::default (),
     metrics = crate::metrics::fresh (),
   }
   Setup {
@@ -252,7 +250,6 @@ setup repos name =
     pause = Duration::from_secs 1,
     relock = Duration::from_secs 600,
     breaker = crate::policy::github_breaker (),
-    tokens = Tokens::default (),
     metrics = crate::metrics::fresh (),
   }
   Setup {
@@ -340,8 +337,10 @@ test "AC3: a release cascades down the chain and the network comes to rest"
   add_commit (&sim) "o/lib" "feat: new things" ([("src/lib.rs".to_string (), "pub fn x() {{}}\n".to_string ())].to_vec ())
   add_release (&sim) "o/lib" "v1.1.0"
   n = converge (&sim) (&s) 20
-  -- depth 2: per hop open and arm, release (2 passes), then one quiet pass.
-  assert! \-> n <= 2 * 2 + 1
+  -- depth 2: per hop open and arm, the release pull request and its arm,
+  -- the tag (3 passes; the repository's workflow makes the Release between
+  -- passes), then one quiet pass.
+  assert! \-> n <= 3 * 2 + 1
   assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some $ "v1.1.0".to_string ()
   assert_eq! \-> tag_of_dep (&sim) "o/app" "mid" \-> Some $ "v1.0.1".to_string ()
   -- and a pass after that does nothing (AC1 again, after real work)
@@ -687,7 +686,7 @@ depth_of edges n =
       d[i] := d[i].max (d[e.1] + 1)
   d.iter ().copied ().max ().unwrap_or 0
 
-test "AC3 holds on any acyclic network: 30 random ones, each settles within 2·depth + 1 passes"
+test "AC3 holds on any acyclic network: 30 random ones, each settles within 3·depth + 1 passes"
   mut it = (0..30u64).into_iter ()
   loop
     Some seed = it.next () else break
@@ -699,7 +698,7 @@ test "AC3 holds on any acyclic network: 30 random ones, each settles within 2·d
     add_release (&sim) (&node_name 0) "v1.1.0"
     depth  = depth_of (&edges) n
     passes = converge (&sim) (&s) $ 3 * depth + 4
-    assert! \-> passes <= 2 * depth + 1
+    assert! \-> passes <= 3 * depth + 1
     -- everything that depends on another repository is on its newest release
     mut it1 = edges.iter ().into_iter ()
     loop
@@ -797,7 +796,7 @@ test "AC2: the state is all on GitHub — a pass with a fresh work root picks up
 @cfg test
 is_release_of_mid : &Action -> bool
 is_release_of_mid a =
-  | a is Action::Publish { repo, .. } = *repo == repo_id "o" "mid"
+  | a is Action::PrepareRelease { repo, .. } = *repo == repo_id "o" "mid"
   | _                                 = false
 
 test "transient GitHub failures and a rate limit are absorbed by the pass"
@@ -830,155 +829,118 @@ is_declined n =
   | n is Note::Declined { .. } = true
   | _                          = false
 
--- ------------------------------------------------------------ publishing and metrics
+-- ------------------------------------------------------------ releases (#13)
 
--- lib ← mid, both ours. mid released v1.0.0 as crate `mid` 1.0.0 (on
--- crates.io), then its manifest moved to 1.0.1 for the next release.
 @cfg test
-pair : Sim
-pair =
+logged : &Sim -> &str -> usize
+logged sim prefix = ((log_of sim).iter ().filter (\l -> l.starts_with prefix)).count ()
+
+@cfg test
+is_tag : &Action -> bool
+is_tag a =
+  | a is Action::Tag { .. } = true
+  | _                       = false
+
+@cfg test
+is_prepare : &Action -> bool
+is_prepare a =
+  | a is Action::PrepareRelease { .. } = true
+  | _                                  = false
+
+@cfg test
+done_ok : &Outcome -> bool
+done_ok o =
+  | &o.status is Status::Done _ = true
+  | _                           = false
+
+test "releases cascade: every hop is an update, a release pull request, a tag and the repository's own release"
+  sim = chain ()
+  s   = setup (&chain_members ()) "cascade"
+  add_release (&sim) "o/lib" "v1.1.0"
+  converge (&sim) (&s) 20
+  -- mid: update merged, then its release pull request moved the manifest,
+  -- then the merge was tagged and mid's workflow made the release
+  assert! \-> (head_file (&sim) "o/mid" "Cargo.toml").unwrap_or_default ().contains "version = \"1.0.1\""
+  assert_eq! \-> logged (&sim) "push o/mid equilibrium/release " \-> 1
+  assert_eq! \-> logged (&sim) "tag o/mid v1.0.1 " \-> 1
+  assert_eq! \-> logged (&sim) "release o/mid v1.0.1" \-> 1
+  -- and app followed mid's release, then released itself the same way
+  assert_eq! \-> tag_of_dep (&sim) "o/app" "mid" \-> Some $ "v1.0.1".to_string ()
+  assert_eq! \-> logged (&sim) "tag o/app v1.0.1 " \-> 1
+  assert_eq! \-> logged (&sim) "release o/app v1.0.1" \-> 1
+  -- lib released itself (by hand); equilibrium never tags it
+  assert_eq! \-> logged (&sim) "tag o/lib" \-> 0
+  quiet = pass_and_tick (&sim) $ &s
+  assert! \-> quiet.actions.is_empty ()
+
+test "a release pull request moves the manifests, flake.nix and the CHANGELOG in the repository's own style"
   sim = new "me"
   add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
   add_release (&sim) "o/lib" "v1.0.0"
-  manifest = cargo_toml "mid" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ())
-  add_repo (&sim) "o/mid" Permission::Admin ([("Cargo.toml".to_string (), manifest.replace "0.1.0" "1.0.0")].to_vec ())
-  add_release (&sim) "o/mid" "v1.0.0"
-  crate::sim::publish (&sim) "crates.io" "mid" "1.0.0"
-  add_commit (&sim) "o/mid" "chore: 1.0.1 next" ([("Cargo.toml".to_string (), manifest.replace "0.1.0" "1.0.1")].to_vec ())
+  manifest = cargo_toml "tool" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ())
+  flake    = "{{ version = \"0.1.0\"; }}\n".to_string ()
+  log      = "# Changelog\n\n## 0.1.0\n\n- first\n".to_string ()
+  add_repo (&sim) "o/tool" Permission::Admin ([("Cargo.toml".to_string (), manifest), ("flake.nix".to_string (), flake), ("CHANGELOG.md".to_string (), log)].to_vec ())
+  add_release (&sim) "o/tool" "v0.1.0"
+  s = setup (&["o/lib", "o/tool"]) "release-edits"
   add_release (&sim) "o/lib" "v1.1.0"
-  sim
+  converge (&sim) (&s) 20
+  assert! \-> (head_file (&sim) "o/tool" "Cargo.toml").unwrap_or_default ().contains "version = \"0.1.1\""
+  assert_eq! \-> head_file (&sim) "o/tool" "flake.nix" \-> Some $ "{{ version = \"0.1.1\"; }}\n".to_string ()
+  changes = (head_file (&sim) "o/tool" "CHANGELOG.md").unwrap_or_default ()
+  assert! \-> changes.starts_with "# Changelog\n\n## 0.1.1\n\n### Fixes and other changes\n\n- chore(deps): bump lib to v1.1.0"
+  assert! \-> changes.ends_with "## 0.1.0\n\n- first\n"
+  assert_eq! \-> logged (&sim) "release o/tool v0.1.1" \-> 1
 
-@cfg test
-cargo_token : &str -> Option String
-cargo_token v =
-  | v == "CARGO_REGISTRY_TOKEN" = Some $ "crates-secret".to_string ()
-  | _                           = None
-
--- mid publishes; `tokens` as the edge would read them.
-@cfg test
-publishing_setup : &str -> Tokens -> Setup
-publishing_setup name tokens =
-  names = ["o/lib", "o/mid"].to_vec ()
-  mut s = setup (&names) name
-  s.members[1].publish := true
-  s.exec.tokens := tokens
-  s
-
--- Two passes (update and arm, release) with one scripted runner: every
--- outcome, as text.
-@cfg test
-to_release : &Sim -> &Setup -> &crate::proc::Scripted -> Vec String
-to_release sim s sc =
-  mut out = Vec::new ()
-  mut it = (0..2).into_iter ()
-  loop
-    Some _i = it.next () else break
-    done = passed_with sim s $ crate::proc::scripted $ sc.clone ()
-    out.extend (done.outcomes.iter ().map crate::report::outcome_text)
-  out
-
-@cfg test
-cargo_runs : &crate::proc::Scripted -> Vec crate::run::Cmd
-cargo_runs sc = ((crate::proc::received sc).into_iter ().filter (\c -> c.program == "cargo")).collect ()
-
-@cfg test
-releases_of : &Sim -> &str -> usize
-releases_of sim line = ((log_of sim).iter ().filter (\l -> l.as_str () == line)).count ()
-
-test "publish: after the release, cargo publish in a work tree of the release, the token in that command alone"
-  sim      = pair ()
-  s        = publishing_setup "publish" $ crate::publish::tokens_from cargo_token
-  sc       = crate::proc::script $ Vec::new ()
-  outcomes = to_release (&sim) (&s) $ &sc
-  runs     = cargo_runs $ &sc
-  assert_eq! \-> runs.len () \-> 1
-  assert_eq! \-> crate::run::shown $ &runs[0] \-> "cargo publish"
-  dir = crate::executor::work_dir (&s.exec.work) (&repo_id "o" "mid") "publish-mid"
-  assert_eq! \-> runs[0].cwd \-> Some dir
-  assert_eq! \-> runs[0].env \-> [("CARGO_REGISTRY_TOKEN".to_string (), "crates-secret".to_string ())].to_vec ()
-  assert_eq! \-> runs[0].timeout \-> Some $ Duration::from_secs 900
-  everything = crate::proc::received $ &sc
-  holding    = (everything.iter ().filter (\c -> c.env.iter ().any (\e -> e.1.contains "crates-secret"))).count ()
-  assert_eq! \-> holding \-> 1
-  assert_eq! \-> releases_of (&sim) "release o/mid v1.0.1" \-> 1
-  wanted_text = "o/mid: release and publish: released v1.0.1; published crates.io mid 1.0.1"
-  assert! \-> outcomes.iter ().any (\t -> t == wanted_text)
-  -- the registry has it now: the network is at rest (AC1)
-  crate::sim::publish (&sim) "crates.io" "mid" "1.0.1"
-  last = pass_and_tick (&sim) $ &s
-  assert! \-> last.actions.is_empty ()
-  assert_eq! \-> (cargo_runs $ &sc).len () \-> 1
-
-test "publish: a version the registry already has is success, and nothing runs"
-  sim = pair ()
-  crate::sim::publish (&sim) "crates.io" "mid" "1.0.1"
-  s        = publishing_setup "published" $ crate::publish::tokens_from cargo_token
-  sc       = crate::proc::script $ Vec::new ()
-  outcomes = to_release (&sim) (&s) $ &sc
-  assert! \-> (cargo_runs $ &sc).is_empty ()
-  wanted_text = "o/mid: release and publish: released v1.0.1; crates.io mid 1.0.1 already published"
-  assert! \-> outcomes.iter ().any (\t -> t == wanted_text)
-  assert_eq! \-> releases_of (&sim) "release o/mid v1.0.1" \-> 1
-
-test "publish: a release the registry does not have yet is published again, and 'already exists' is success"
-  sim = pair ()
-  s   = publishing_setup "republish" $ crate::publish::tokens_from cargo_token
-  to_release (&sim) (&s) $ &crate::proc::script (Vec::new ())
-  -- the registry never showed 0.1.0 (say the upload was lost): the next pass
-  -- publishes the same release again, and the registry answers that it has it
-  r = ok $ planned (reads_of $ sim.clone ()) $ s.clone ()
-  assert_eq! \-> r.1.actions.len () \-> 1
-  plan_line = crate::report::action_text $ &r.1.actions[0]
-  assert_eq! \-> plan_line \-> "o/mid: release v1.0.1, then publish crates.io mid 1.0.1"
-  sc    = crate::proc::script $ [("cargo publish".to_string (), crate::proc::ran 101 "" "error: crate mid@1.0.1 already exists on crates.io index")].to_vec ()
-  done  = passed_with (&sim) (&s) $ crate::proc::scripted $ sc.clone ()
-  texts = (done.outcomes.iter ().map crate::report::outcome_text).collect () : Vec String
-  assert_eq! \-> texts \-> ["o/mid: release and publish: released v1.0.1; crates.io mid 1.0.1 already published".to_string ()].to_vec ()
-  assert_eq! \-> releases_of (&sim) "release o/mid v1.0.1" \-> 1
-
-test "publish: a missing token fails the action before anything is released"
-  sim      = pair ()
-  s        = publishing_setup "no-token" $ Tokens::default ()
-  sc       = crate::proc::script $ Vec::new ()
-  outcomes = to_release (&sim) (&s) $ &sc
-  assert! \-> outcomes.iter ().any (\t -> t.contains "o/mid: release and publish failed: config: cannot publish: crates.io mid needs CARGO_REGISTRY_TOKEN")
-  assert! \-> (cargo_runs $ &sc).is_empty ()
-  assert_eq! \-> releases_of (&sim) "release o/mid v1.0.1" \-> 0
-  -- still pending: the next pass tries again
-  r = ok $ planned (reads_of $ sim.clone ()) $ s.clone ()
-  assert! \-> r.1.actions.iter ().any (\a -> crate::executor::kind_of a == "release and publish")
-
-test "publish: the plan lists packages only for a publishing member with a release pending"
-  sim   = pair ()
-  plain = setup (&["o/lib", "o/mid"]) "plan-plain"
-  -- the update, armed as it is pushed, merges once CI passes
-  pass_and_tick (&sim) $ &plain
-  r = ok $ planned (reads_of $ sim.clone ()) $ plain.clone ()
-  assert_eq! \-> r.1.actions.len () \-> 1
-  assert_eq! \-> crate::report::action_text $ &r.1.actions[0] \-> "o/mid: release v1.0.1"
-  publishing = publishing_setup "plan-publishing" $ Tokens::default ()
-  p          = ok $ planned (reads_of $ sim.clone ()) publishing
-  assert_eq! \-> crate::report::action_text $ &p.1.actions[0] \-> "o/mid: release v1.0.1, then publish crates.io mid 1.0.1"
-
-test "publish: a repository we cannot push to never publishes (AC4)"
+test "a first release is a tag at the manifests' version, with no release pull request"
   sim = new "me"
   add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
   add_release (&sim) "o/lib" "v1.0.0"
-  add_repo (&sim) "them/app" Permission::Read ([("Cargo.toml".to_string (), cargo_toml "app" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
-  add_release (&sim) "them/app" "v1.0.0"
-  names = ["o/lib", "them/app"].to_vec ()
-  mut s = setup (&names) "ac4-publish"
-  s.members[1].publish := true
-  s.exec.tokens := crate::publish::tokens_from cargo_token
-  crate::sim::set_maintainers_merge (&sim) true
+  add_repo (&sim) "o/new" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "new" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
+  s = setup (&["o/lib", "o/new"]) "first-release"
   add_release (&sim) "o/lib" "v1.1.0"
-  sc = crate::proc::script $ Vec::new ()
-  mut it = (0..5).into_iter ()
+  pass_and_tick (&sim) $ &s
+  second = pass_and_tick (&sim) $ &s
+  assert! \-> second.actions.iter ().any (\a -> is_tag a)
+  assert! \-> !(second.actions.iter ().any (\a -> is_prepare a))
+  assert_eq! \-> logged (&sim) "tag o/new v0.1.0 " \-> 1
+  assert_eq! \-> logged (&sim) "push o/new equilibrium/release" \-> 0
+  assert_eq! \-> logged (&sim) "release o/new v0.1.0" \-> 1
+
+test "a tag already there at the same commit is a no-op, and the repository stays pending until its release"
+  sim = new "me"
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
+  add_release (&sim) "o/lib" "v1.0.0"
+  add_repo (&sim) "o/new" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "new" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
+  s = setup (&["o/lib", "o/new"]) "tag-twice"
+  add_release (&sim) "o/lib" "v1.1.0"
+  pass_and_tick (&sim) $ &s
+  -- two passes before the repository's workflow runs: the tag is ensured twice
+  first  = ok $ reconcile (reads_of $ sim.clone ()) (writes_of $ sim.clone ()) (s.clone ()) None
+  second = ok $ reconcile (reads_of $ sim.clone ()) (writes_of $ sim.clone ()) (s.clone ()) None
+  assert! \-> first.plan.actions.iter ().any (\a -> is_tag a)
+  assert! \-> second.plan.actions.iter ().any (\a -> is_tag a)
+  assert! \-> second.outcomes.iter ().all (\o -> done_ok o)
+  assert_eq! \-> logged (&sim) "tag o/new v0.1.0 " \-> 1
+  tick $ &sim
+  after = pass_and_tick (&sim) $ &s
+  assert! \-> after.actions.is_empty ()
+
+test "a red release pull request gets agent attempts, then a human, once"
+  sim = chain ()
+  s   = setup (&chain_members ()) "release-red"
+  add_release (&sim) "o/lib" "v1.1.0"
+  -- the update merges green; then mid's CI stays red
+  pass_and_tick (&sim) $ &s
+  set_red (&sim) "o/mid" 9
+  mut it = (0..6).into_iter ()
   loop
     Some _i = it.next () else break
-    done = passed_with (&sim) (&s) $ crate::proc::scripted $ sc.clone ()
-    assert! \-> done.plan.actions.iter ().all (\a -> is_fork_update a)
-  assert! \-> (cargo_runs $ &sc).is_empty ()
+    pass_and_tick (&sim) $ &s
+  -- the release pull request, then max_attempts (2) fixes on its branch
+  assert_eq! \-> logged (&sim) "push o/mid equilibrium/release " \-> 3
+  assert_eq! \-> ((log_of $ &sim).iter ().filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human")).count () \-> 1
+  assert_eq! \-> logged (&sim) "tag o/mid" \-> 0
 
 test "metrics: a pass counts its actions by kind, its GitHub calls and its time"
   sim = chain ()

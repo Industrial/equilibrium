@@ -70,7 +70,7 @@ voltaic!(token);
 #[cfg(test)]
 voltaic!(model_tests);
 
-voltaic!(publish);
+voltaic!(release);
 voltaic!(metrics);
 
 voltaic!(app);

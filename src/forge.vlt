@@ -16,9 +16,9 @@ import std::time::{Duration, SystemTime, UNIX_EPOCH}
 import id_effect::{Effect, HNil, fail, sleep, succeed}
 
 import crate::caps::{ForgeRead, ForgeReader, ForgeWrite, ForgeWriter, Opened, PullDraft}
-import crate::error::EqError::{Repo, Transient}
+import crate::error::EqError::{Conflict, Repo, Transient}
 import crate::error::{EqError, lifted}
-import crate::github::{ARM, Listed, VIEWER, classify, decode_snapshot, first_opened, found, installation_page, opened_of, plain, repo_of, rest_issue_of, snapshot_paths, snapshot_query, viewer_of, within}
+import crate::github::{ARM, Listed, VIEWER, classify, decode_snapshot, first_opened, found, installation_page, opened_of, plain, ref_object, repo_of, rest_issue_of, sha_of, snapshot_paths, snapshot_query, tag_target, viewer_of, within}
 import crate::model::{Issue, Permission, RepoId, Snapshot, can_push, shown}
 import crate::run::{Cmd, Runners, tail_lines}
 
@@ -308,17 +308,37 @@ fork_live l repo =
   again = l.clone ()
   ((call l $ rest "POST" (repo_path (&repo) "/forks") $ Vec::new ()).flat_map (\b -> lifted $ repo_of $ &b)).flat_map (move \fork -> ready again fork FORK_TRIES)
 
-release_live : &Live -> RepoId -> String -> String -> String -> Effect () EqError HNil
-release_live l repo tag commit notes =
+-- The annotated tag `tag` at `commit`: an ensure. A tag there already is
+-- read back to the commit it names: the same commit is success, another a
+-- Conflict (a tag is never moved). Otherwise a tag object, then its ref.
+tag_live : &Live -> RepoId -> String -> String -> String -> Effect () EqError HNil
+tag_live l repo tag commit message =
   again = l.clone ()
-  (probe l $ [repo_path (&repo) (&"/releases/tags/{tag}")].to_vec ()).flat_map (move \seen -> release_unless again repo tag commit notes seen)
+  (probe l $ [repo_path (&repo) (&"/git/ref/tags/{tag}")].to_vec ()).flat_map (move \seen -> tag_unless again repo tag commit message seen)
 
-release_unless : Live -> RepoId -> String -> String -> String -> Option String -> Effect () EqError HNil
-release_unless l repo tag commit notes seen =
-  | seen.is_some () = succeed UNIT
-  | _               =
-    fields = [field "tag_name" (&tag), field "target_commitish" $ &commit, field "name" $ &tag, field "body" $ &notes].to_vec ()
-    ((call (&l) $ rest "POST" (repo_path (&repo) "/releases") fields).map (\_ -> ())).catch already
+tag_unless : Live -> RepoId -> String -> String -> String -> Option String -> Effect () EqError HNil
+tag_unless l repo tag commit message seen =
+  | seen is Some body = tag_there l repo tag commit body
+  | seen is None      =
+    fields = [field "tag" (&tag), field "message" $ &message, field "object" $ &commit, field "type" "commit"].to_vec ()
+    again  = l.clone ()
+    made   = (call (&l) $ rest "POST" (repo_path (&repo) "/git/tags") fields).flat_map (\b -> lifted $ sha_of $ &b)
+    made.flat_map (move \sha -> ((call (&again) $ rest "POST" (repo_path (&repo) "/git/refs") $ [field "ref" (&"refs/tags/{tag}"), field "sha" $ &sha].to_vec ()).map (\_ -> ())).catch already)
+
+-- A tag that exists: success when it names `commit`.
+tag_there : Live -> RepoId -> String -> String -> String -> Effect () EqError HNil
+tag_there l repo tag commit body =
+  | ref_object (&body) is Err e  = fail e
+  | ref_object (&body) is Ok obj =
+    | obj.0 == "tag" =
+      shown_tag = tag.clone ()
+      ((call (&l) $ [repo_path (&repo) (&"/git/tags/{obj.1}")].to_vec ()).flat_map (\b -> lifted $ tag_target $ &b)).flat_map (move \target -> same_commit shown_tag commit target)
+    | _              = same_commit tag commit obj.1
+
+same_commit : String -> String -> String -> Effect () EqError HNil
+same_commit tag wanted found =
+  | wanted == found = succeed UNIT
+  | _               = fail $ Conflict "tag {tag} is at {found}, not {wanted}; a tag is never moved"
 
 instance ForgeWrite Live
   ensure_label : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
@@ -342,8 +362,8 @@ instance ForgeWrite Live
   fork : &Self -> RepoId -> Effect RepoId EqError HNil
   fork it repo = fork_live it repo
 
-  release : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
-  release it repo tag commit notes = release_live it repo tag commit notes
+  ensure_tag : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  ensure_tag it repo tag commit message = tag_live it repo tag commit message
 
 pub writer : Live -> ForgeWriter
 writer l = ForgeWriter $ Arc::new l
@@ -697,14 +717,18 @@ test "a fork is looked for until GitHub has made it, on the executor's clock"
   assert_eq! \-> err_of $ (w_of $ &never).fork (here ()) \-> "Transient"
   assert_eq! \-> (lines_of $ &never).len () \-> 11
 
-test "a release is made only when its tag has none"
-  s = scripted $ [("releases/tags/v1.2.0", answer 200 "{{\"id\":1}}")].to_vec ()
-  w = writer $ live_over $ &s
-  ok_of $ w.0.release (here ()) ("v1.2.0".to_string ()) ("abc".to_string ()) ("notes".to_string ())
-  assert_eq! \-> (lines_of $ &s).len () \-> 1
-  fresh = scripted $ [("releases/tags/v1.2.0", answer 404 "{{\"message\":\"Not Found\"}}"), ("-X POST repos/o/r/releases", answer 201 "{{\"id\":2}}")].to_vec ()
-  ok_of $ (w_of $ &fresh).release (here ()) ("v1.2.0".to_string ()) ("abc".to_string ()) ("notes".to_string ())
+test "a tag is made only when it is not there, and never moved"
+  annotated = scripted $ [("git/ref/tags/v1.2.0", answer 200 "{{\"object\":{{\"sha\":\"t1\",\"type\":\"tag\"}}}}"), ("git/tags/t1", answer 200 "{{\"object\":{{\"sha\":\"abc\",\"type\":\"commit\"}}}}")].to_vec ()
+  ok_of $ (w_of $ &annotated).ensure_tag (here ()) ("v1.2.0".to_string ()) ("abc".to_string ()) ("v1.2.0".to_string ())
+  assert_eq! \-> (lines_of $ &annotated).len () \-> 2
+  light = scripted $ [("git/ref/tags/v1.2.0", answer 200 "{{\"object\":{{\"sha\":\"abc\",\"type\":\"commit\"}}}}")].to_vec ()
+  ok_of $ (w_of $ &light).ensure_tag (here ()) ("v1.2.0".to_string ()) ("abc".to_string ()) ("v1.2.0".to_string ())
+  moved = scripted $ [("git/ref/tags/v1.2.0", answer 200 "{{\"object\":{{\"sha\":\"elsewhere\",\"type\":\"commit\"}}}}")].to_vec ()
+  assert_eq! \-> err_of $ (w_of $ &moved).ensure_tag (here ()) ("v1.2.0".to_string ()) ("abc".to_string ()) ("v1.2.0".to_string ()) \-> "Conflict"
+  fresh = scripted $ [("git/ref/tags/v1.2.0", answer 404 "{{\"message\":\"Not Found\"}}"), ("-X POST repos/o/r/git/tags", answer 201 "{{\"sha\":\"t2\"}}"), ("-X POST repos/o/r/git/refs", answer 201 "{{\"ref\":\"refs/tags/v1.2.0\"}}")].to_vec ()
+  ok_of $ (w_of $ &fresh).ensure_tag (here ()) ("v1.2.0".to_string ()) ("abc".to_string ()) ("chore(release): v1.2.0".to_string ())
   lines = lines_of $ &fresh
-  assert_eq! \-> lines[1] \-> "api --include -X POST repos/o/r/releases -f tag_name=v1.2.0 -f target_commitish=abc -f name=v1.2.0 -f body=notes"
-  denied = scripted $ [("releases/tags/v1.2.0", answer 401 "{{\"message\":\"Bad credentials\"}}")].to_vec ()
-  assert_eq! \-> err_of $ (w_of $ &denied).release (here ()) ("v1.2.0".to_string ()) ("abc".to_string ()) ("notes".to_string ()) \-> "Auth"
+  assert_eq! \-> lines[1] \-> "api --include -X POST repos/o/r/git/tags -f tag=v1.2.0 -f message=chore(release): v1.2.0 -f object=abc -f type=commit"
+  assert_eq! \-> lines[2] \-> "api --include -X POST repos/o/r/git/refs -f ref=refs/tags/v1.2.0 -f sha=t2"
+  denied = scripted $ [("git/ref/tags/v1.2.0", answer 401 "{{\"message\":\"Bad credentials\"}}")].to_vec ()
+  assert_eq! \-> err_of $ (w_of $ &denied).ensure_tag (here ()) ("v1.2.0".to_string ()) ("abc".to_string ()) ("m".to_string ()) \-> "Auth"

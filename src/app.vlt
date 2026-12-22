@@ -132,13 +132,8 @@ writes_of c =
     bounds = bounds c.agent.concurrency c.git_jobs,
   }
 
--- The registry tokens publishing needs, read here and nowhere else; they
--- reach only the publish command that uses each (publish.vlt).
 setup : &Config -> Setup
-setup c =
-  mut s = setup_of c "{cache_root c}/work"
-  s.exec.tokens := crate::publish::tokens_from $ \v -> (std::env::var v).ok ()
-  s
+setup c = setup_of c "{cache_root c}/work"
 
 -- ------------------------------------------------------------ commands
 

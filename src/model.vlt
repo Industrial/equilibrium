@@ -184,6 +184,7 @@ pub data Release
 --             commit (exclusive) or a fixed depth;
 --   branch    the head of equilibrium's branch in this repository, if any;
 --   lanes     the head of each lane's branch here (lane.vlt): (branch, oid);
+--   release_branch  the head of the release branch (release.vlt), if any;
 --   pulls     equilibrium's pull requests here, newest first.
 @derive Debug Clone PartialEq Eq
 pub data Snapshot
@@ -197,6 +198,7 @@ pub data Snapshot
   pub history        (Vec Commit)
   pub branch         (Option String)
   pub lanes          (Vec (String, String))
+  pub release_branch (Option String)
   pub pulls          (Vec Pull)
   pub issue          (Option Issue)
 
@@ -265,9 +267,16 @@ pub data Target
 --               the pass that pushes (GitHub refuses one it calls clean);
 --   Fix         an LLM session on a red pull request, attempt `attempt`;
 --   NeedsHuman  the label, once, when attempts are spent;
---   Publish     a semver release of merged, unreleased work (an ensure: a
---               tag already there is success), then `packages` published to
---               their registries (opt-in; empty when publishing is off).
+--   PrepareRelease  the release pull request (release.vlt) on
+--               RELEASE_BRANCH, built on `head`: the manifests moved from
+--               `previous` to `version` (`manifests` the repository's
+--               manifests, `packages` its own packages), flake.nix and
+--               CHANGELOG.md (`notes`); `branch` the observed head of the
+--               release branch (the push lease); rewritten for a new version;
+--   Tag         an annotated tag `tag` at `commit`, once the manifests name
+--               its version (an ensure: the tag there already is success).
+--               The repository's own tag workflow makes the GitHub Release
+--               and publishes (owner, 2026-12-22); equilibrium does neither.
 @derive Debug Clone PartialEq Eq
 pub data Action
   = Update
@@ -292,13 +301,23 @@ pub data Action
     repo RepoId
     pull Pull
     why  String
-  | Publish
-    repo     RepoId
-    tag      String
-    version  Version
-    commit   String
-    notes    String
-    packages (Vec crate::publish::Publication)
+  | PrepareRelease
+    repo      RepoId
+    base      String
+    head      String
+    branch    (Option String)
+    version   Version
+    previous  Version
+    manifests (Vec String)
+    packages  (Vec String)
+    target    Target
+    pull      (Option Pull)
+    notes     String
+  | Tag
+    repo    RepoId
+    tag     String
+    version Version
+    commit  String
 
 -- What the planner saw and did nothing about, for the report.
 @derive Debug Clone PartialEq Eq
@@ -332,6 +351,8 @@ pub data Note
   | Ignored
     repo RepoId
     dep  String
+  | NoVersion
+    repo RepoId
 
 -- One pass's plan.
 @derive Debug Clone PartialEq Eq Default
@@ -346,7 +367,8 @@ action_repo a =
   | a is ArmMerge { repo, .. }   = repo.clone ()
   | a is Fix { repo, .. }        = repo.clone ()
   | a is NeedsHuman { repo, .. } = repo.clone ()
-  | a is Publish { repo, .. }    = repo.clone ()
+  | a is PrepareRelease { repo, .. } = repo.clone ()
+  | a is Tag { repo, .. }        = repo.clone ()
 
 test "owner/name is case-insensitive and tolerates .git"
   assert_eq! \-> parse_repo_id "Industrial/Assay.git" \-> Some $ repo_id "industrial" "assay"

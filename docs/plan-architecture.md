@@ -551,7 +551,8 @@ commands" gains the process-group and env rules; the exit-code line; `--dry-run`
 | Contents read in batches | `observe::FILES_PER_QUERY` = 8 | The runner keeps the last 1 MiB of a command's output; 32 `Cargo.lock` files in one contents answer (1.5 MB) were cut at the front and read as "not JSON", so the repository was unreadable. Eight files of ≤ ~100 KB stay well under it. A single file over 1 MiB is still unreadable, as before. |
 | The simulator's squash merge | applies the head's changes since its fork point to the default branch as it is now | It replaced the default branch's files with the head's, so the second of two lanes merged in one tick undid the first. GitHub merges changes, not trees. |
 | Attempts and time for a major port | the deployment: `max_attempts = 4`, `timeout = "90m"` | With continuation, attempts add up: 6 h of agent time per target, then `needs-human`. Fewer, longer sessions waste less on re-orientation (each reads the repository, the guide and the logs again); four leave room for CI feedback between them, since a new attempt only starts once CI on the last push is red. |
-| AC3 bound | `2 · depth + 1` passes | A hop is two passes (open and arm, release) since auto-merge is armed in the pass that pushes; it was `3 · depth + 1` (open, arm, release) while arming waited for green. plan.md updated. |
+| AC3 bound | `3 · depth + 1` passes | A hop is three passes since releases are a release pull request and a tag (#13): open the update and arm it, open the release pull request and arm it, tag the merge (the repository's workflow makes the Release between passes). It was `2 · depth + 1` while equilibrium made the release itself, and `3 · depth + 1` before that while arming waited for green. plan.md updated. |
+| Releases | a release pull request + a tag; repositories make their own Releases (owner, 2026-12-22) | "equilibrium is only concerned with the pull requests and merges and tags in the repositories." Each repository's release checks differ (assay: `[workspace.package]`, flake.nix `version`, a `## [X]` CHANGELOG section; id_effect: every crate's version; voltaic: a reproducible bootstrap; id_voomkiller: `Cargo.toml` = tag), and `main` is ruleset-protected, so the version moves through a pull request on `equilibrium/release` (`release.vlt`: manifests and versioned requirements on the repository's own packages at the old version, flake.nix, CHANGELOG.md in its own heading style, `cargo update --workspace`), armed for auto-merge, with agent attempts and `needs-human` like an update. Once the root manifests name the next version, `Action::Tag` ensures an annotated tag at that commit (git API: tag object, then ref; at another commit a Conflict, never moved). The repository's tag-push workflow makes the Release and publishes; until equilibrium observes it the repository stays pending and its dependees wait. A repository's first release is a tag at its manifests' version (equilibrium used to refuse to invent a first version); a manifest a human moved past the newest release is taken as is. `publish = true` is refused and `publish.vlt` is gone with equilibrium's own release and registry uploads. Fixes #13. |
 | When to arm auto-merge | in the pass that pushes, while checks are pending (as vbump does) | Armed on a later green pass, a pull request on a repository with required checks is CLEAN and GitHub refuses to arm it, so it is never merged (Industrial/nixos-dotfiles#897). A red pull request may be armed; auto-merge never merges red. `ArmMerge` on green stays as the fallback; nothing is merged outside auto-merge (GH-314). The simulator refuses to arm a green pull request, as GitHub does. |
 
 ### Spikes
@@ -576,31 +577,19 @@ commands" gains the process-group and env rules; the exit-code line; `--dry-run`
   dependee wait.
 - **SIGTERM (§5.6)**: the signal raises SIGINT, so it takes run_main's
   interrupt path (exit 130, finalizers run) instead of a race of its own.
-- **Releases**: equilibrium releases a repository only when it has released
-  before (it never invents a first version) and only work it merged itself
-  (a merged equilibrium pull request since the newest release). It creates
-  the tag and the GitHub release, then — with `[[repo]] publish = true`
-  (needs `release = true`) — publishes each package the release's manifests
-  name (`publish.vlt`): `cargo publish`; `npm publish --userconfig <npmrc>`
-  for npm and bun; `uv build --out-dir dist` + `uv publish dist/*`; flakes
-  have no registry. The planner lists the packages and the version each
-  manifest names in `Action::Publish.packages` (so `plan` prints exactly what
-  will be published, AC6); equilibrium does not bump manifest versions, so
-  the published version is the manifest's, not the tag's. Each package runs in
-  a work tree of the release commit (`in_worktree`), cwd the manifest's
-  directory, 15 min per command. Tokens (`CARGO_REGISTRY_TOKEN`, `NPM_TOKEN`
-  → `NODE_AUTH_TOKEN` read by an npmrc that holds only `${NODE_AUTH_TOKEN}`,
-  `UV_PUBLISH_TOKEN`) are read at the edge into `Exec.tokens` (a `Tokens`
-  whose Debug shows only set/unset) and reach only the uploading command's
-  `Cmd.env`. A missing token fails the action *before* the release, so the
-  release stays pending. Idempotent: a version `Registry.newest` already has
-  is skipped with no command, and a run that fails with "already
-  exists"/"previously published" is success. A publishing member whose newest
-  release is its head and whose manifest version a registry lacks (a publish
-  lost after its release) gets `Publish` again for that release (the release
-  is an ensure), only when it is not behind on anything; the observer reads
-  those packages' versions (`planner::wanted`). Downstream repositories never
-  publish (AC4).
+- **Releases** (#13; owner, 2026-12-22): equilibrium releases a repository
+  only after work it merged itself (a merged equilibrium pull request since
+  the newest release, or in the observed history before a first release),
+  and only through pull requests, merges and tags. The release pull request
+  on `equilibrium/release` moves the manifests to the next version
+  (`release.vlt`); once merged, `Action::Tag` ensures the annotated tag
+  `vX.Y.Z` at that commit. It never creates the GitHub Release and never
+  publishes: the repository's own tag-push workflow does both, and until
+  equilibrium observes the Release the repository stays pending and its
+  dependees wait. A first release is a tag at the manifests' version.
+  `[[repo]] publish = true` is refused; `publish.vlt`, the registry tokens
+  (`Exec.tokens`) and the uploads are gone. Downstream repositories are
+  never tagged or released (AC4).
 - **Workspaces** (Cargo `[workspace].members`, package.json `workspaces`, uv
   `[tool.uv.workspace]`) are discovered: `workspace.vlt` reads the patterns,
   observe lists `dir/*` globs and fetches the members' manifests through
@@ -626,10 +615,11 @@ commands" gains the process-group and env rules; the exit-code line; `--dry-run`
 
 ### Test inventory
 
-- 214 inline tests: every pure module table-tested; the forge, git, runner and
+- 217 inline tests: every pure module table-tested; the forge, git, runner and
   agent live code over scripted or real local processes; the acceptance suite
   (AC1–AC7, a diamond, faults and rate limits, declined pull requests, AC3 on
-  30 random networks; publishing, its tokens and idempotence; pass metrics;
+  30 random networks; releases as release pull requests and tags, a first
+  release, idempotent tags, a red release pull request; pass metrics;
   workspace discovery) on the simulator in virtual time; the model-based test
   and the interleavings (`model_tests.vlt`).
 - 5 binary tests (`tests/exit_codes.rs`): exits 0, 1 (configuration, auth),

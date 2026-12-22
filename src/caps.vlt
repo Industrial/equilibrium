@@ -114,7 +114,9 @@ pub data Opened
 --                 pull request GitHub calls clean (green already) cannot be
 --                 armed, and is left alone, never merged (GH-314);
 --   fork          the viewer's fork of the repository exists: its id;
---   release       tag + GitHub release at `commit` (tag, commit, notes).
+--   ensure_tag    an annotated tag at `commit` (tag, commit, message); one
+--                 there already at that commit is success, at another a
+--                 Conflict (a tag is never moved).
 pub class ForgeWrite
   ensure_label : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
   ensure_issue : &Self -> RepoId -> Option u64 -> String -> String -> Effect Issue EqError HNil
@@ -123,7 +125,7 @@ pub class ForgeWrite
   edit_body : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
   arm_merge : &Self -> RepoId -> String -> Effect () EqError HNil
   fork : &Self -> RepoId -> Effect RepoId EqError HNil
-  release : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  ensure_tag : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
 
 pub newtype ForgeWriter = ForgeWriter (pub Arc (dyn ForgeWrite + Send + Sync))
 

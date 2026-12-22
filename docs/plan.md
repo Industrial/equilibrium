@@ -17,7 +17,7 @@ nothing is behind.
 |---|---|
 | AC1 | **Idempotent.** A pass run right after a completed pass performs zero mutations. |
 | AC2 | **Stateless.** All durable state is on GitHub (branches, markers in PR/issue bodies, labels, tags). Deleting the local cache loses nothing. |
-| AC3 | **Convergent.** On the forge simulator, any acyclic network with green CI reaches equilibrium within `2 · depth + 1` passes after a release (a hop is two passes — open and arm auto-merge, then release — because each pass acts only on what it observed). |
+| AC3 | **Convergent.** On the forge simulator, any acyclic network with green CI reaches equilibrium within `3 · depth + 1` passes after a release (a hop is three passes — open the update and arm auto-merge, open the release pull request and arm it, tag the merge — because each pass acts only on what it observed; the repository's own workflow makes the Release between passes). |
 | AC4 | **Safe on others' repositories.** No push permission ⇒ fork + PR only; never auto-merge, LLM session or release. |
 | AC5 | **Bounded LLM use.** Max attempts, max concurrency, timeout with kill; exhaustion labels `equilibrium:needs-human` once. |
 | AC6 | **Dry run is pure.** `plan` / `--dry-run` performs zero mutations and prints exactly what `reconcile` would do. |

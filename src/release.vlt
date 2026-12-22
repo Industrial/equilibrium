@@ -1,0 +1,339 @@
+-- Releases as equilibrium cuts them (#13; owner decision 2026-12-22:
+-- "equilibrium is only concerned with the pull requests, merges and tags in
+-- the repositories"). A repository releases from its own tag-push workflow:
+-- that workflow creates the GitHub Release and publishes. equilibrium only
+-- makes the manifests name the next version (the release pull request on
+-- RELEASE_BRANCH) and then tags the merged commit.
+--
+-- Pure: the version a repository's root manifests name, the next version,
+-- and the edits of the release pull request (manifest versions, versioned
+-- requirements on the repository's own packages, flake.nix, CHANGELOG.md).
+
+import semver::Version
+
+
+import crate::version::{Level, next_version}
+
+-- The branch of the release pull request, beside equilibrium/update and the
+-- lanes (lane.vlt).
+pub const RELEASE_BRANCH : &str = "equilibrium/release"
+
+rust """
+  fn toml_doc(text: &str) -> Option<toml_edit::ImDocument<String>> {
+      toml_edit::ImDocument::parse(text.to_string()).ok()
+  }
+
+  fn item_at<'a>(root: &'a toml_edit::Item, path: &[&str]) -> Option<&'a toml_edit::Item> {
+      let mut item = root;
+      for key in path {
+          item = item.get(key)?;
+      }
+      Some(item)
+  }
+
+  /// The version string at `path` of a TOML text (a literal string only, not
+  /// `version.workspace = true`).
+  fn toml_version(text: &str, path: &[&str]) -> Option<semver::Version> {
+      let doc = toml_doc(text)?;
+      let item = item_at(doc.as_item(), path)?;
+      semver::Version::parse(item.as_str()?.trim()).ok()
+  }
+
+  /// package.json's "version".
+  fn json_version(text: &str) -> Option<semver::Version> {
+      let v = serde_json::from_str::<serde_json::Value>(text).ok()?;
+      semver::Version::parse(v["version"].as_str()?).ok()
+  }
+
+  /// Every dependency table of a Cargo manifest: top level, [workspace], and
+  /// each [target.<cfg>], each of dependencies, dev- and build-dependencies.
+  fn dep_tables(root: &toml_edit::Item) -> Vec<&dyn toml_edit::TableLike> {
+      let kinds = ["dependencies", "dev-dependencies", "build-dependencies"];
+      let mut parents: Vec<&dyn toml_edit::TableLike> = Vec::new();
+      if let Some(top) = root.as_table_like() {
+          parents.push(top);
+      }
+      if let Some(ws) = root.get("workspace").and_then(|w| w.as_table_like()) {
+          parents.push(ws);
+      }
+      if let Some(targets) = root.get("target").and_then(|t| t.as_table_like()) {
+          for (_, t) in targets.iter() {
+              if let Some(t) = t.as_table_like() {
+                  parents.push(t);
+              }
+          }
+      }
+      let mut out = Vec::new();
+      for p in parents {
+          for k in kinds {
+              if let Some(t) = p.get(k).and_then(|i| i.as_table_like()) {
+                  out.push(t);
+              }
+          }
+      }
+      out
+  }
+
+  /// A Cargo package name as crates.io compares it.
+  fn crate_key(name: &str) -> String {
+      name.to_lowercase().replace('_', "-")
+  }
+
+  /// `text` with each (span, new string contents) applied; a span covers a
+  /// quoted string, whose quote style is kept.
+  fn respelled(text: &str, mut edits: Vec<(std::ops::Range<usize>, String)>) -> String {
+      edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+      edits.dedup_by(|a, b| a.0 == b.0);
+      let mut out = text.to_string();
+      for (span, new) in edits {
+          let old = &text[span.clone()];
+          let quote = old.chars().next().unwrap_or('"');
+          let quoted = if quote == '\'' || quote == '"' { format!("{quote}{new}{quote}") } else { format!("\"{new}\"") };
+          out.replace_range(span, &quoted);
+      }
+      out
+  }
+
+  /// A Cargo manifest with `old` moved to `new`: `[workspace.package]` and
+  /// `[package]` versions that are `old`, and every requirement on one of
+  /// `own` (the repository's own packages) whose lowest version is `old`.
+  fn cargo_respelled(text: &str, old: &semver::Version, new: &semver::Version, own: &[String]) -> Result<String, String> {
+      let doc = toml_edit::ImDocument::parse(text.to_string()).map_err(|e| format!("not TOML: {}", e.message()))?;
+      let root = doc.as_item();
+      let mut edits = Vec::new();
+      for path in [&["workspace", "package", "version"][..], &["package", "version"][..]] {
+          if let Some(item) = item_at(root, path) {
+              let same = item.as_str().and_then(|s| semver::Version::parse(s.trim()).ok()).as_ref() == Some(old);
+              if let (true, Some(span)) = (same, item.span()) {
+                  edits.push((span, new.to_string()));
+              }
+          }
+      }
+      let own: Vec<String> = own.iter().map(|o| crate_key(o)).collect();
+      for table in dep_tables(root) {
+          for (key, item) in table.iter() {
+              let (name, req) = if item.is_str() {
+                  (key.to_string(), Some(item))
+              } else if let Some(t) = item.as_table_like() {
+                  (t.get("package").and_then(|p| p.as_str()).unwrap_or(key).to_string(), t.get("version"))
+              } else {
+                  continue;
+              };
+              if !own.contains(&crate_key(&name)) {
+                  continue;
+              }
+              let Some(req) = req else { continue };
+              let Some(text) = req.as_str() else { continue };
+              if crate::version::base_version(text).as_ref() == Some(old) {
+                  if let Some(span) = req.span() {
+                      edits.push((span, crate::eco::bump_requirement(text, new)));
+                  }
+              }
+          }
+      }
+      Ok(respelled(text, edits))
+  }
+
+  /// A pyproject.toml with `[project].version` moved from `old` to `new`.
+  fn pyproject_respelled(text: &str, old: &semver::Version, new: &semver::Version) -> Result<String, String> {
+      let doc = toml_edit::ImDocument::parse(text.to_string()).map_err(|e| format!("not TOML: {}", e.message()))?;
+      let mut edits = Vec::new();
+      if let Some(item) = item_at(doc.as_item(), &["project", "version"]) {
+          let same = item.as_str().and_then(|s| semver::Version::parse(s.trim()).ok()).as_ref() == Some(old);
+          if let (true, Some(span)) = (same, item.span()) {
+              edits.push((span, new.to_string()));
+          }
+      }
+      Ok(respelled(text, edits))
+  }
+
+  /// package.json's top-level "version" (the first `"version": "<old>"`),
+  /// moved to `new`; the rest of the text as it was.
+  fn json_respelled(text: &str, old: &semver::Version, new: &semver::Version) -> String {
+      let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return text.to_string() };
+      if v["version"].as_str() != Some(old.to_string().as_str()) {
+          return text.to_string();
+      }
+      let mut at = 0;
+      while let Some(found) = text[at..].find("\"version\"") {
+          let key_end = at + found + "\"version\"".len();
+          let rest = &text[key_end..];
+          let trimmed = rest.trim_start();
+          if let Some(after_colon) = trimmed.strip_prefix(':') {
+              let value = after_colon.trim_start();
+              let wanted = format!("\"{old}\"");
+              if value.starts_with(&wanted) {
+                  let start = text.len() - value.len();
+                  let mut out = text.to_string();
+                  out.replace_range(start..start + wanted.len(), &format!("\"{new}\""));
+                  return out;
+              }
+          }
+          at = key_end;
+      }
+      text.to_string()
+  }
+
+  /// Whether a `## ` heading names a version: `## 1.2.3`, `## [1.2.3]`,
+  /// `## v1.2.3 - 2026-01-01`; `## [Unreleased]` does not.
+  fn version_heading(line: &str) -> Option<(bool, bool)> {
+      let rest = line.strip_prefix("## ")?.trim_start();
+      let bracketed = rest.starts_with('[');
+      let inner = rest.trim_start_matches('[');
+      let word: String = inner.chars().take_while(|c| !c.is_whitespace() && *c != ']').collect();
+      let bare = word.trim_start_matches('v');
+      if semver::Version::parse(bare).is_err() {
+          return None;
+      }
+      let after = &inner[word.len()..];
+      let dated = after.contains(" - ") || after.trim_start_matches(']').trim_start().starts_with('-');
+      Some((bracketed, dated))
+  }
+
+  /// CHANGELOG.md with a section for `v` (heading, then `notes`): before the
+  /// newest version's section, in its heading style (brackets, a date or
+  /// not); with no version section yet, `## [v] - date` after the preamble.
+  fn changelog_with(text: &str, v: &semver::Version, date: &str, notes: &str) -> String {
+      let lines: Vec<&str> = text.split_inclusive('\n').collect();
+      let found = lines.iter().enumerate().find_map(|(i, l)| version_heading(l.trim_end()).map(|style| (i, style)));
+      let (at, (bracketed, dated)) = match found {
+          Some(f) => f,
+          None => (lines.iter().position(|l| l.starts_with("## ")).unwrap_or(lines.len()), (true, true)),
+      };
+      let name = if bracketed { format!("[{v}]") } else { v.to_string() };
+      let when = if dated { format!(" - {date}") } else { String::new() };
+      let body = if notes.trim().is_empty() { format!("- Release {v}.\n") } else { format!("{}\n", notes.trim_end()) };
+      let section = format!("## {name}{when}\n\n{body}\n");
+      let mut out = String::new();
+      for (i, l) in lines.iter().enumerate() {
+          if i == at {
+              out.push_str(&section);
+          }
+          out.push_str(l);
+      }
+      if at >= lines.len() {
+          if !out.is_empty() && !out.ends_with("\n\n") {
+              out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
+          }
+          out.push_str(&section);
+      }
+      out
+  }
+"""
+
+-- The version a repository's root manifests name: Cargo
+-- `[workspace.package].version`, else `[package].version`, else
+-- package.json's "version", else pyproject's `[project].version`.
+pub root_version : &[(String, String)] -> Option Version
+root_version files =
+  cargo = (file files "Cargo.toml").and_then (\t -> (toml_version (&t) (&["workspace", "package", "version"])).or (toml_version (&t) (&["package", "version"])))
+  json  = (file files "package.json").and_then (\t -> json_version $ &t)
+  py    = (file files "pyproject.toml").and_then (\t -> toml_version (&t) (&["project", "version"]))
+  (cargo.or json).or py
+
+file : &[(String, String)] -> &str -> Option String
+file files path = (files.iter ().find (\f -> f.0 == path)).map (\f -> f.1.clone ())
+
+
+-- The version of the next release: a repository's first is its manifests'
+-- version as it is; after that, the manifests' when a human moved them past
+-- the newest release, else the next version by the commits' level.
+pub next_release : Option (&Version) -> Option (&Version) -> Level -> Option Version
+next_release newest manifest level =
+  | newest is None   = manifest.cloned ()
+  | newest is Some n =
+    | manifest.is_some_and (\m -> m > n) = manifest.cloned ()
+    | _                                  = Some $ next_version (Some n) level
+
+-- A manifest of the release pull request, moved from `old` to `new` (by
+-- its file name; anything else as it was). `own`: the packages this
+-- repository publishes, whose versioned requirements move with it.
+pub versioned : &str -> &str -> &Version -> &Version -> &[String] -> Result String String
+versioned path text old new own =
+  name = (path.rsplit '/').next ().unwrap_or path
+  | name == "Cargo.toml"     = cargo_respelled text old new own
+  | name == "pyproject.toml" = pyproject_respelled text old new
+  | name == "package.json"   = Ok $ json_respelled text old new
+  | _                        = Ok $ text.to_string ()
+
+-- flake.nix with each `version = "<old>";` moved to `new`.
+pub flake_versioned : &str -> &Version -> &Version -> String
+flake_versioned text old new = text.replace (&"version = \"{old}\";") (&"version = \"{new}\";")
+
+-- CHANGELOG.md with a section for `v`.
+pub changelog : &str -> &Version -> &str -> &str -> String
+changelog text v date notes = changelog_with text v date notes
+
+-- The release pull request's title and commit headline.
+pub release_title : &Version -> String
+release_title v = "chore(release): v{v}"
+
+@cfg test
+v : u64 -> u64 -> u64 -> Version
+v a b c = Version::new a b c
+
+@cfg test
+files_of : &[(&str, &str)] -> Vec (String, String)
+files_of xs = (xs.iter ().map (\x -> (x.0.to_string (), x.1.to_string ()))).collect ()
+
+test "the release version: workspace, package, package.json, pyproject, or none"
+  ws = files_of $ &[("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n\n[workspace.package]\nversion = \"0.13.0\"\n")]
+  assert_eq! \-> root_version $ &ws \-> Some $ v 0 13 0
+  pkg = files_of $ &[("Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.2\"\n")]
+  assert_eq! \-> root_version $ &pkg \-> Some $ v 0 1 2
+  inherited = files_of $ &[("Cargo.toml", "[package]\nname = \"x\"\nversion.workspace = true\n")]
+  assert_eq! \-> root_version $ &inherited \-> None
+  npm = files_of $ &[("package.json", "{{\"name\": \"x\", \"version\": \"2.0.1\"}}")]
+  assert_eq! \-> root_version $ &npm \-> Some $ v 2 0 1
+  py = files_of $ &[("pyproject.toml", "[project]\nname = \"x\"\nversion = \"1.4.0\"\n")]
+  assert_eq! \-> root_version $ &py \-> Some $ v 1 4 0
+  assert_eq! \-> root_version $ &files_of (&[("flake.nix", "{{ }}")]) \-> None
+
+test "the next release: the first is the manifests', a human's bump wins, else by level"
+  assert_eq! \-> next_release None (Some $ &v 0 1 0) Level::Minor \-> Some $ v 0 1 0
+  assert_eq! \-> next_release None None Level::Patch \-> None
+  assert_eq! \-> next_release (Some $ &v 0 1 2) (Some $ &v 0 1 2) Level::Patch \-> Some $ v 0 1 3
+  assert_eq! \-> next_release (Some $ &v 0 1 2) (Some $ &v 0 1 2) Level::Minor \-> Some $ v 0 2 0
+  assert_eq! \-> next_release (Some $ &v 1 0 0) (Some $ &v 0 1 0) Level::Patch \-> Some $ v 1 0 1
+  assert_eq! \-> next_release (Some $ &v 0 1 2) (Some $ &v 0 3 0) Level::Patch \-> Some $ v 0 3 0
+
+test "a package and a workspace move, with the requirements on their own crates"
+  pkg = "[package]\nname = \"tool\"\nversion = \"0.1.2\" # the version\n\n[dependencies]\nserde = \"1\"\n"
+  assert_eq! \-> versioned "Cargo.toml" pkg (&v 0 1 2) (&v 0 1 3) (&["tool".to_string ()]) \-> Ok $ pkg.replace "\"0.1.2\"" "\"0.1.3\""
+  ws = "[workspace.package]\nversion = '0.13.0'\n\n[workspace.dependencies]\nid_effect = {{ path = \"crates/id_effect\", version = \"=0.13.0\" }}\nother = \"=0.13.0\"\n"
+  moved = (versioned "Cargo.toml" ws (&v 0 13 0) (&v 0 14 0) $ &["id_effect".to_string ()]).expect "moved"
+  assert_eq! \-> moved \-> "[workspace.package]\nversion = '0.14.0'\n\n[workspace.dependencies]\nid_effect = {{ path = \"crates/id_effect\", version = \"=0.14.0\" }}\nother = \"=0.13.0\"\n"
+
+test "a member crate moves only when it is at the release version, and its own requirements"
+  member = "[package]\nname = \"id_effect_cli\"\nversion = \"0.13.0\"\n\n[dependencies]\nid-effect = {{ path = \"../id_effect\", version = \"=0.13.0\" }}\n\n[build-dependencies]\nid_effect_macros = \"0.13.0\"\n"
+  own = ["id_effect".to_string (), "id_effect_macros".to_string (), "id_effect_cli".to_string ()]
+  moved = (versioned "crates/cli/Cargo.toml" member (&v 0 13 0) (&v 0 13 1) $ &own).expect "moved"
+  assert_eq! \-> moved \-> member.replace "0.13.0" "0.13.1"
+  lints = "[package]\nname = \"lints\"\nversion = \"0.2.0\"\n"
+  assert_eq! \-> versioned "lints/Cargo.toml" lints (&v 0 13 0) (&v 0 13 1) (&own) \-> Ok $ lints.to_string ()
+  assert! \-> (versioned "Cargo.toml" "[package" (&v 0 1 0) (&v 0 1 1) (&own)).is_err ()
+
+test "package.json, pyproject and flake.nix move their version and nothing else"
+  json = "{{\n  \"name\": \"x\",\n  \"version\": \"1.2.3\",\n  \"dependencies\": {{ \"y\": \"1.2.3\" }}\n}}\n"
+  assert_eq! \-> versioned "package.json" json (&v 1 2 3) (&v 1 3 0) (&[]) \-> Ok $ json.replacen "\"version\": \"1.2.3\"" "\"version\": \"1.3.0\"" 1
+  py = "[project]\nname = \"x\"\nversion = \"1.2.3\"\n"
+  assert_eq! \-> versioned "pyproject.toml" py (&v 1 2 3) (&v 1 2 4) (&[]) \-> Ok $ py.replace "1.2.3" "1.2.4"
+  flake = "  packages.default = pkgs.rustPlatform.buildRustPackage {{\n    pname = \"assay\";\n    version = \"0.4.1\";\n"
+  assert_eq! \-> flake_versioned flake (&v 0 4 1) (&v 0 4 2) \-> flake.replace "0.4.1" "0.4.2"
+
+test "a CHANGELOG section in the bracketed, dated style, after Unreleased"
+  text = "# Changelog\n\n## [Unreleased]\n\n## [0.4.1] - 2026-12-01\n\n- old\n"
+  out  = changelog text (&v 0 4 2) "2026-12-22" "### Fixes and other changes\n\n- fix: x (abc)\n"
+  assert_eq! \-> out \-> "# Changelog\n\n## [Unreleased]\n\n## [0.4.2] - 2026-12-22\n\n### Fixes and other changes\n\n- fix: x (abc)\n\n## [0.4.1] - 2026-12-01\n\n- old\n"
+
+test "a CHANGELOG section in the bare style keeps it bare and undated"
+  text = "# Changelog\n\n## 0.1.2\n\n- older\n"
+  out  = changelog text (&v 0 1 3) "2026-12-22" ""
+  assert_eq! \-> out \-> "# Changelog\n\n## 0.1.3\n\n- Release 0.1.3.\n\n## 0.1.2\n\n- older\n"
+
+test "a CHANGELOG without a version section gets the default style after its preamble"
+  text = "# Changelog\n\nAll notable changes.\n"
+  out  = changelog text (&v 1 0 0) "2026-12-22" "- feat: y (def)\n"
+  assert_eq! \-> out \-> "# Changelog\n\nAll notable changes.\n\n## [1.0.0] - 2026-12-22\n\n- feat: y (def)\n\n"
+  with_unreleased = "# Changelog\n\n## Unreleased\n\n- next\n"
+  assert! \-> (changelog with_unreleased (&v 1 0 0) "2026-12-22" "").starts_with "# Changelog\n\n## [1.0.0] - 2026-12-22\n"
