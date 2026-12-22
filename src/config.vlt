@@ -24,7 +24,7 @@ pub data AgentConfig
 
 -- One member repository, the manifests to read besides the ones found by
 -- convention, whether equilibrium releases it after a merge, and whether it
--- then publishes its packages to their registries (publish.vlt; needs release).
+-- then publishes (refused: repositories publish from their own tag workflows).
 @derive Debug Clone PartialEq Eq
 pub data RepoConfig
   pub repo      RepoId
@@ -100,10 +100,11 @@ max_lines = 2000
 github = "Industrial/id_effect"
 # Manifests to read besides the ones found by convention.
 manifests = ["crates/id_effect/Cargo.toml"]
-# After its release, publish its packages to their registries (cargo
-# publish, npm publish, uv publish), with CARGO_REGISTRY_TOKEN, NPM_TOKEN or
-# UV_PUBLISH_TOKEN from equilibrium's environment. Needs release = true.
-publish = false
+# Released after equilibrium's merged work (default true): a release pull
+# request moves the manifests to the next version, then equilibrium tags the
+# merge. The repository's own tag workflow makes the GitHub Release and
+# publishes; `publish = true` is refused.
+release = true
 
 [[repo]]
 github = "Industrial/equilibrium"
@@ -366,8 +367,8 @@ repo_of t =
     Some p = it.next () else break
     | (crate::lane::split_parent p).is_none () =
       return Err $ problem "{shown (&repo)}: `repo.split` patterns are `dir/*` (each child directory a lane), not {p | ?}"
-  | publish && !release =
-    return Err $ problem "{shown (&repo)}: `repo.publish = true` needs `release = true` (equilibrium publishes after its own releases)"
+  | publish =
+    return Err $ problem "{shown (&repo)}: `repo.publish = true`: equilibrium no longer publishes; a repository publishes from its own tag workflow (equilibrium makes the release pull request and the tag)"
   Ok (RepoConfig {
     repo,
     manifests,
@@ -619,14 +620,12 @@ test "ignored dependencies are a list of names, empty by default"
   assert! \-> plain.repos[0].ignore.is_empty ()
   assert! \-> (config_error $ &"{ONE}ignore = \"serde\"\n").contains "list of strings"
 
-test "publishing: off by default, opt-in per repository, only with releases"
-  c = (parse $ &"{ONE}publish = true\n").expect "parsed"
-  assert! \-> c.repos[0].publish && c.repos[0].release
+test "publishing is the repositories' own: publish = true is refused, false accepted"
+  e = config_error $ &"{ONE}publish = true\n"
+  assert! \-> e.contains "o/a: `repo.publish = true`: equilibrium no longer publishes"
+  assert! \-> (config_error $ &"{ONE}publish = 1\n").contains "`repo.publish` must be true or false"
   plain = (parse ONE).expect "parsed"
   assert! \-> !(plain.repos[0].publish)
-  e = config_error $ &"{ONE}release = false\npublish = true\n"
-  assert! \-> e.contains "o/a: `repo.publish = true` needs `release = true`"
-  assert! \-> (config_error $ &"{ONE}publish = 1\n").contains "`repo.publish` must be true or false"
   assert! \-> (parse $ &"{ONE}release = false\npublish = false\n").is_ok ()
 
 test "TOML that does not parse names its line"

@@ -38,6 +38,11 @@ const RELEASES : &str = "releases(first: 30, orderBy: {{field: CREATED_AT, direc
 const BRANCH_REF : &str = "branch: ref(qualifiedName: \"refs/heads/equilibrium/update\") {{ target {{ oid }} }}"
 const PULLS : &str = "pullRequests(headRefName: \"equilibrium/update\", first: 10, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ number id url state body headRepositoryOwner {{ login }} headRefName headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }} }} }}"
 
+-- The release pull request (release.vlt): its branch and its pull requests,
+-- with the same fields as PULLS.
+const RELEASE_REF : &str = "releaseBranch: ref(qualifiedName: \"refs/heads/equilibrium/release\") {{ target {{ oid }} }}"
+const RELEASE_PULLS : &str = "releasePulls: pullRequests(headRefName: \"equilibrium/release\", first: 5, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ number id url state body headRepositoryOwner {{ login }} headRefName headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }} }} }}"
+
 -- Every lane's branch (lane.vlt) and its pull requests, newest first: one
 -- field, whatever the lanes are (a branch named `equilibrium/lane/…` is
 -- one). Same pull request fields as PULLS.
@@ -89,7 +94,7 @@ snapshot_query paths label =
   files  = file_fields paths
   wanted = quoted label
   issues = "issues(labels: [{wanted}], states: OPEN, first: 1, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ number url body }} }}"
-  "query($owner: String!, $name: String!) {{ rateLimit {{ cost remaining }} repository(owner: $owner, name: $name) {{ viewerPermission isArchived {HISTORY} {files}{RELEASES} {BRANCH_REF} {PULLS} {LANES} {issues} }} }}"
+  "query($owner: String!, $name: String!) {{ rateLimit {{ cost remaining }} repository(owner: $owner, name: $name) {{ viewerPermission isArchived {HISTORY} {files}{RELEASES} {BRANCH_REF} {PULLS} {LANES} {RELEASE_REF} {RELEASE_PULLS} {issues} }} }}"
 
 -- ------------------------------------------------------------ answers
 
@@ -450,6 +455,7 @@ decode_snapshot repo paths body =
   releases = ((nodes_at r "/releases/nodes").iter ().filter_map (\n -> release_of n)).collect () : Vec Release
   newest   = (releases.iter ().max_by (\a b -> a.version.cmp (&b.version))).map (\x -> x.commit.clone ())
   mut pulls = ((nodes_at r "/pullRequests/nodes").iter ().map (\n -> pull_of n)).collect () : Vec Pull
+  pulls.extend ((nodes_at r "/releasePulls/nodes").iter ().map (\n -> pull_of n))
   mut lanes : Vec (String, String) = Vec::new ()
   mut it = (nodes_at r "/lanes/nodes").iter ().into_iter ()
   loop
@@ -473,6 +479,7 @@ decode_snapshot repo paths body =
     history = history_of r newest,
     branch = some_text_at r "/branch/target/oid",
     lanes,
+    release_branch = some_text_at r "/releaseBranch/target/oid",
     pulls,
     issue,
   })
@@ -596,6 +603,39 @@ repo_of body =
   doc  = (json_of body)?
   name = text_of (&doc) "full_name"
   (parse_repo_id $ &name).ok_or (Repo "GitHub answered a repository named {name | ?}")
+
+-- A tag ref (`git/ref/tags/<tag>`): the type and id of the object it names
+-- (`tag` for an annotated tag, `commit` for a lightweight one).
+pub ref_object : &str -> Result (String, String) EqError
+ref_object body =
+  doc = (json_of body)?
+  kind = text_at (&doc) "/object/type"
+  sha  = text_at (&doc) "/object/sha"
+  | sha.is_empty () = Err $ Repo $ "GitHub answered a ref without an object".to_string ()
+  | _               = Ok (kind, sha)
+
+-- An annotated tag object (`git/tags/<sha>`): the commit it tags.
+pub tag_target : &str -> Result String EqError
+tag_target body =
+  doc = (json_of body)?
+  sha = text_at (&doc) "/object/sha"
+  | sha.is_empty () = Err $ Repo $ "GitHub answered a tag without an object".to_string ()
+  | _               = Ok sha
+
+-- The id of an object GitHub just made (`"sha"`).
+pub sha_of : &str -> Result String EqError
+sha_of body =
+  doc = (json_of body)?
+  sha = text_of (&doc) "sha"
+  | sha.is_empty () = Err $ Repo $ "GitHub answered without a sha".to_string ()
+  | _               = Ok sha
+
+test "a tag ref, an annotated tag and a made object, decoded"
+  assert_eq! \-> (ref_object "{{\"ref\":\"refs/tags/v1.0.0\",\"object\":{{\"sha\":\"abc\",\"type\":\"tag\"}}}}").ok () \-> Some ("tag".to_string (), "abc".to_string ())
+  assert_eq! \-> (tag_target "{{\"tag\":\"v1.0.0\",\"object\":{{\"sha\":\"c0ffee\",\"type\":\"commit\"}}}}").ok () \-> Some $ "c0ffee".to_string ()
+  assert_eq! \-> (sha_of "{{\"sha\":\"d00d\"}}").ok () \-> Some $ "d00d".to_string ()
+  assert! \-> (ref_object "{{}}").is_err ()
+  assert! \-> (sha_of "not json").is_err ()
 
 -- `text` without terminal escape sequences: CSI (`ESC [ … final byte`),
 -- charset designations (`ESC ( B`), and any other ESC with the character

@@ -26,10 +26,10 @@ import crate::fix::{Briefing, Limits, brief, refusal}
 import crate::lane::branch_of
 import crate::marker::{issue_body, issue_title, message_of, parse, pull_body, title_of, with_marker}
 import crate::metrics::{Metrics, action_done}
-import crate::model::{Action, Bump, Ecosystem, Marker, Pull, PullState, RepoId, Target, action_repo}
+import crate::model::{Action, Bump, Marker, Pull, PullState, RepoId, Target, action_repo}
+import crate::release::{RELEASE_BRANCH, changelog, flake_versioned, release_title, versioned}
 import crate::policy::{guarded, patient}
-import crate::publish::{NPMRC, Publication, Tokens, already_published, already_there, missing_tokens, publication_text, publish_cmds, slug, token_for}
-import crate::run::{Cmd, checked}
+import crate::run::{Cmd, checked, cmd}
 
 -- How the executor goes.
 --   work          the root of its work trees;
@@ -38,7 +38,6 @@ import crate::run::{Cmd, checked}
 --   guard_limits  what the diff guard accepts from one agent session;
 --   pause         after each GitHub mutation (GitHub asks for ≥ 1 s);
 --   relock        the limit on one relock command;
---   tokens        the registry tokens (publish.vlt; never shown by Debug);
 --   metrics       this pass's counters (metrics.vlt).
 @derive Debug Clone
 pub data Exec
@@ -53,7 +52,6 @@ pub data Exec
   pub pause         Duration
   pub relock        Duration
   pub breaker       id_effect_resilience::CircuitBreaker
-  pub tokens        Tokens
   pub metrics       Metrics
 
 pub const NEEDS_HUMAN : &str = "equilibrium:needs-human"
@@ -76,12 +74,8 @@ kind_of a =
   | a is Action::ArmMerge { .. }          = "arm auto-merge".to_string ()
   | a is Action::Fix { .. }               = "agent fix".to_string ()
   | a is Action::NeedsHuman { .. }        = "needs human".to_string ()
-  | a is Action::Publish { packages, .. } = release_kind $ !packages.is_empty ()
-
-release_kind : bool -> String
-release_kind publishing =
-  | publishing = "release and publish".to_string ()
-  | _          = "release".to_string ()
+  | a is Action::Tag { .. }               = "tag".to_string ()
+  | a is Action::PrepareRelease { .. }    = "release pull request".to_string ()
 
 update_kind : bool -> String
 update_kind fork =
@@ -148,7 +142,7 @@ failed_with cause =
   | cause.fail_option () is None   = Bug shown_cause
 
 perform : WriteCaps -> ForgeReader -> RegistryTool -> Exec -> Action -> Effect String EqError HNil
-perform caps reader reg ex a =
+perform caps reader _reg ex a =
   | a is Action::Update { repo, base, head, branch, lane, target, fork, pull, issue } = updated caps ex (Job {
     repo,
     base,
@@ -163,12 +157,20 @@ perform caps reader reg ex a =
   | a is Action::ArmMerge { repo, pull }                                        = armed caps ex repo pull
   | a is Action::Fix { repo, pull, target, attempt }                            = fixed caps reader ex repo pull target attempt
   | a is Action::NeedsHuman { repo, pull, why }                                 = handed caps ex repo pull why
-  | a is Action::Publish { repo, tag, commit, notes, packages, .. }             = published caps reg ex (Release {
+  | a is Action::Tag { repo, tag, commit, .. }                                  = tagged caps ex repo tag commit
+  | a is Action::PrepareRelease { repo, base, head, branch, version, previous, manifests, packages, target, pull, notes } = release_prepared caps ex (Prep {
     repo,
-    tag,
-    commit,
+    base,
+    head,
+    branch,
+    version,
+    previous,
+    manifests,
+    packages,
+    target,
+    pull,
     notes,
-  }) packages
+  })
 
 -- ------------------------------------------------------------ steps
 
@@ -375,97 +377,141 @@ armed caps ex repo p =
   url  = p.url.clone ()
   (mutation caps ex $ Arc::new $ move \-> f.0.arm_merge (repo.clone ()) (node.clone ())).map (move \_u -> "auto-merge armed on {url}")
 
--- A release's fields (Action::Publish), as one value.
+-- ------------------------------------------------------------ releases
+
+-- The tag of a release (an ensure): the repository's own tag workflow makes
+-- the GitHub Release and publishes (owner, 2026-12-22).
+tagged : WriteCaps -> Exec -> RepoId -> String -> String -> Effect String EqError HNil
+tagged caps ex repo tag commit =
+  f     = caps.forge.clone ()
+  shown = "tagged {tag} at {crate::version::short (&commit)}"
+  (mutation caps ex $ Arc::new $ move \-> f.0.ensure_tag (repo.clone ()) (tag.clone ()) (commit.clone ()) (tag.clone ())).map (move \_u -> shown)
+
+-- The release pull request's fields (Action::PrepareRelease), as one value.
 @derive Debug Clone
-pub data Release
-  pub repo   RepoId
-  pub tag    String
-  pub commit String
-  pub notes  String
+pub data Prep
+  pub repo      RepoId
+  pub base      String
+  pub head      String
+  pub branch    (Option String)
+  pub version   semver::Version
+  pub previous  semver::Version
+  pub manifests (Vec String)
+  pub packages  (Vec String)
+  pub target    Target
+  pub pull      (Option Pull)
+  pub notes     String
 
--- The release (an ensure), then each package published from a work tree at
--- the release's commit. Every token a package needs is checked first: a
--- missing one fails the action before anything is released, so the release
--- stays pending and the next pass tries again.
-published : WriteCaps -> RegistryTool -> Exec -> Release -> Vec Publication -> Effect String EqError HNil
-published caps reg ex rel pubs = effect!
-  ~lifted(tokens_ready(&ex.tokens, &pubs));
+rust """
+  /// Today's date, UTC, as YYYY-MM-DD (days since the epoch to a civil date).
+  fn today() -> String {
+      let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+      let z = (secs / 86_400) as i64 + 719_468;
+      let era = z.div_euclid(146_097);
+      let doe = z - era * 146_097;
+      let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+      let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+      let mp = (5 * doy + 2) / 153;
+      let d = doy - (153 * mp + 2) / 5 + 1;
+      let m = if mp < 10 { mp + 3 } else { mp - 9 };
+      let y = yoe + era * 400 + i64::from(m <= 2);
+      format!("{y:04}-{m:02}-{d:02}")
+  }
+"""
+
+-- A file of the work tree rewritten by `change` (a missing file is left
+-- alone; an unchanged one is not written).
+rewritten : &str -> &str -> (impl FnOnce(&str) -> Result String String) -> Result () EqError
+rewritten dir path change =
+  full = "{dir}/{path}"
+  | !((std::path::Path::new $ &full).exists ()) =
+    return Ok (())
+
+  text = ((std::fs::read_to_string $ &full).map_err (\e -> EqError::Repo "reading {path}: {e}"))?
+  next = ((change $ &text).map_err (\e -> EqError::Repo "versioning {path}: {e}"))?
+  | next == text = Ok (())
+  | _            = (std::fs::write (&full) next).map_err (\e -> EqError::Repo "writing {path}: {e}")
+
+-- The release's edits in the work tree: every manifest's version (and the
+-- versioned requirements on the repository's own packages), flake.nix's
+-- `version = "…";` and a CHANGELOG.md section.
+pub release_edits : &str -> &Prep -> &str -> Result () EqError
+release_edits dir p date =
+  mut it = p.manifests.iter ().into_iter ()
+  loop
+    Some m = it.next () else break
+    (rewritten dir m $ \t -> versioned m t (&p.previous) (&p.version) $ &p.packages)?
+  (rewritten dir "flake.nix" $ \t -> Ok $ flake_versioned t (&p.previous) $ &p.version)?
+  rewritten dir "CHANGELOG.md" $ \t -> Ok $ changelog t (&p.version) date $ &p.notes
+
+-- `cargo update --workspace` when the repository has a Cargo.lock: its own
+-- packages' versions in the lock follow the manifests.
+release_relock : &str -> Duration -> Option Cmd
+release_relock dir limit =
+  | !((std::path::Path::new $ &"{dir}/Cargo.lock").exists ()) = None
+  | _                                                          =
+    mut c = cmd "cargo" $ &["update", "--workspace"]
+    c.cwd := Some $ dir.to_string ()
+    c.timeout := Some limit
+    Some c
+
+-- The release commit's message.
+pub release_message : &Prep -> String
+release_message p = "{release_title $ &p.version}\n\nequilibrium: {p.previous} → {p.version}.\n\n{p.notes}"
+
+-- The release pull request's body: what it does, the notes, the marker.
+pub release_body : &Prep -> String
+release_body p =
+  lockless = p.manifests.iter ().any (\m -> m.ends_with "package.json" || m.ends_with "pyproject.toml")
+  locks =
+    | lockless = "\n\nnpm and uv lock files are not refreshed by equilibrium; CI says whether they need it."
+    | _        = ""
+  marker = crate::marker::render $ &Marker {
+    target = p.target.hash.clone (),
+    attempt = 0,
+    human = false,
+  }
+  "Moves this repository from {p.previous} to {p.version}: the manifests (and requirements on its own packages), flake.nix and CHANGELOG.md where they name it, and Cargo.lock. Once merged, equilibrium tags the merge commit v{p.version}; this repository's own tag workflow makes the release and publishes.{locks}\n\n{p.notes}\n\n{marker}\n"
+
+-- Edit, relock, commit and push the release in the work tree: whether a
+-- commit went out.
+release_pushed : WriteCaps -> Exec -> Prep -> Lease -> String -> Effect bool EqError HNil
+release_pushed caps ex p lease dir = effect!
+  ~lifted(release_edits(&dir, &p, &today()));
+  if let Some(c) = release_relock(&dir, ex.relock) {
+    ~ran_checked(caps.clone(), c);
+  }
+  let sha = ~caps.git.0.commit(dir.clone(), release_message(&p));
+  match sha {
+    None => false,
+    Some(_) => {
+      let g = caps.git.clone();
+      let (d, r, l) = (dir.clone(), p.repo.clone(), lease.clone());
+      ~networked(caps.clone(), ex.clone(), Arc::new(move || g.0.push(d.clone(), r.clone(), RELEASE_BRANCH.to_string(), l.clone())));
+      true
+    }
+  }
+
+-- The release pull request: branch, pull request, label, auto-merge armed
+-- in the pass that pushes (as an update's). No tracking issue.
+release_prepared : WriteCaps -> Exec -> Prep -> Effect String EqError HNil
+release_prepared caps ex p = effect!
+  let dir = work_dir(&ex.work, &p.repo, &format!("release-{}", p.version));
+  let (c, e, pp) = (caps.clone(), ex.clone(), p.clone());
+  let lease = lease_of(false, p.branch.clone());
+  let pushed = ~in_worktree(caps.clone(), ex.clone(), p.repo.clone(), p.head.clone(), dir, move |d| release_pushed(c, e, pp, lease, d));
+  let draft = PullDraft { base: p.base.clone(), head: RELEASE_BRANCH.to_string(), title: release_title(&p.version), body: release_body(&p), existing: open_number(p.pull.clone()) };
+  let (f, r) = (caps.forge.clone(), p.repo.clone());
+  let opened = ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.ensure_pull(r.clone(), draft.clone())));
   let f = caps.forge.clone();
-  let (r, t, c, n) = (rel.repo.clone(), rel.tag.clone(), rel.commit.clone(), rel.notes.clone());
-  ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.release(r.clone(), t.clone(), c.clone(), n.clone())));
-  let done = ~uploads(caps.clone(), reg.clone(), ex.clone(), rel.clone(), pubs);
-  released_text(&rel.tag, &done)
-
-released_text : &str -> &[String] -> String
-released_text tag done =
-  | done.is_empty () = "released {tag}"
-  | _                = "released {tag}; {done.join "; "}"
-
-tokens_ready : &Tokens -> &[Publication] -> Result () EqError
-tokens_ready t pubs =
-  | missing_tokens t pubs is Some why = Err $ EqError::Config why
-  | missing_tokens t pubs is None     = Ok ()
-
-uploads : WriteCaps -> RegistryTool -> Exec -> Release -> Vec Publication -> Effect (Vec String) EqError HNil
-uploads caps reg ex rel pubs = for_each_par pubs (move \p -> uploaded (caps.clone ()) (reg.clone ()) (ex.clone ()) (rel.clone ()) p) Concurrency::Sequential
-
--- The registry's newest version of the package; None when it cannot be read
--- (then the publish command runs, and "already there" is read from it).
-newest_of : RegistryTool -> Duration -> Publication -> Effect (Option semver::Version) Never HNil
-newest_of reg max_wait p =
-  registry = p.package.registry.clone ()
-  name     = p.package.name.clone ()
-  call     = patient max_wait (Arc::new $ move \-> reg.0.newest (registry.clone ()) (name.clone ()))
-  call.catch (\_e -> succeed None)
-
--- One package: nothing when the registry has its version already, else its
--- commands in a work tree of the release.
-uploaded : WriteCaps -> RegistryTool -> Exec -> Release -> Publication -> Effect String EqError HNil
-uploaded caps reg ex rel p = effect!
-  let newest = ~newest_of(reg.clone(), ex.max_wait, p.clone()).widen::<EqError>();
-  if already_there(&p, newest) {
-    format!("{} already published", publication_text(&p))
-  } else {
-    let token = token_for(&ex.tokens, p.package.ecosystem).unwrap_or_default();
-    let dir = work_dir(&ex.work, &rel.repo, &format!("publish-{}", slug(&p.package)));
-    let npmrc = format!("{}/npmrc", ex.work);
-    let (c, pp) = (caps.clone(), p.clone());
-    ~in_worktree(caps.clone(), ex.clone(), rel.repo.clone(), rel.commit.clone(), dir, move |d| ran_publish(c, pp, token, npmrc, d))
+  let (r, n, l) = (p.repo.clone(), opened.number, ex.label.clone());
+  ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.add_labels(r.clone(), n, vec![l.clone()])));
+  if pushed {
+    let f = caps.forge.clone();
+    let (r, node) = (p.repo.clone(), opened.node.clone());
+    ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.arm_merge(r.clone(), node.clone())));
   }
-
--- The npm user config, which names the token without holding it.
-npmrc_written : &str -> Result () EqError
-npmrc_written path =
-  parent = (std::path::Path::new path).parent ()
-  | parent is Some dir = (std::fs::create_dir_all dir).ok ()
-  (std::fs::write path NPMRC).map_err (\e -> EqError::Command "writing {path}: {e}")
-
-ran_publish : WriteCaps -> Publication -> String -> String -> String -> Effect String EqError HNil
-ran_publish caps p token npmrc dir = effect!
-  if p.package.ecosystem == Ecosystem::Npm {
-    ~lifted(npmrc_written(&npmrc));
-  }
-  let cmds = publish_cmds(&p, &dir, &token, &npmrc);
-  let c = caps.clone();
-  let already = ~for_each_par(cmds, move |cmd| ran_upload(c.clone(), cmd), Concurrency::Sequential);
-  if already.iter().any(|a| *a) {
-    format!("{} already published", publication_text(&p))
-  } else {
-    format!("published {}", publication_text(&p))
-  }
-
--- One publish command: whether it failed only because the version is
--- already on the registry (success all the same).
-ran_upload : WriteCaps -> Cmd -> Effect bool EqError HNil
-ran_upload caps c =
-  shown = c.clone ()
-  (caps.runner.0.run c).flat_map (move \r -> lifted $ upload_result (&shown) r)
-
-upload_result : &Cmd -> crate::run::Ran -> Result bool EqError
-upload_result c r =
-  | r.code == 0            = Ok false
-  | already_published $ &r = Ok true
-  | _                      = (checked c r).map (\_r -> false)
+  if pushed { format!("{} → v{}", opened.url, p.version) } else { format!("{} (branch already at v{})", opened.url, p.version) }
 
 -- The pull request's marker with `change` applied (target kept).
 marked : &Pull -> u32 -> bool -> String

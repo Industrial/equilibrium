@@ -7,7 +7,6 @@ import crate::graph::dot
 import crate::metrics::PassMetrics
 import crate::model::{Action, Note, Plan, RepoId, World, can_push, latest, shown, snapshot_of}
 import crate::planner::{Analysis, Member}
-import crate::publish::{Publication, publication_text}
 
 -- One member's line in `status`.
 @derive Debug Clone PartialEq Eq
@@ -105,6 +104,7 @@ note_text n =
   | n is Note::Unreadable { repo, why } = "{shown repo}: unreadable: {why}"
   | n is Note::Archived { repo } = "{shown repo}: archived"
   | n is Note::Ignored { repo, dep } = "{shown repo}: {dep} is left where it is (ignore)"
+  | n is Note::NoVersion { repo } = "{shown repo}: merged work to release, but no version in its root manifests"
 
 names : &[RepoId] -> String
 names rs = (((rs.iter ()).map shown).collect () : Vec String).join ", "
@@ -122,7 +122,8 @@ action_text a =
   | a is Action::ArmMerge { repo, pull } = "{shown repo}#{pull.number}: arm auto-merge"
   | a is Action::Fix { repo, pull, attempt, .. } = "{shown repo}#{pull.number}: agent attempt {attempt}"
   | a is Action::NeedsHuman { repo, pull, why } = "{shown repo}#{pull.number}: hand to a human ({why})"
-  | a is Action::Publish { repo, tag, packages, .. } = "{shown repo}: release {tag}{publishing_text packages}"
+  | a is Action::PrepareRelease { repo, previous, version, pull, .. } = "{shown repo}: {release_verb (pull.is_some ())} v{previous} → v{version}"
+  | a is Action::Tag { repo, tag, commit, .. } = "{shown repo}: tag {tag} at {crate::version::short commit} (its own workflow releases it)"
 
 -- A lane (lane.vlt) after the repository's name: ` [rust/tools/vci]`.
 lane_text : &str -> String
@@ -130,13 +131,10 @@ lane_text lane =
   | lane.is_empty () = String::new ()
   | _                = " [{lane}]"
 
-publishing_text : &[Publication] -> String
-publishing_text ps =
-  | ps.is_empty () =
-    String::new ()
-  | _ =
-    listed = ((ps.iter ()).map publication_text).collect () : Vec String
-    ", then publish {listed.join ", "}"
+release_verb : bool -> String
+release_verb rewrite =
+  | rewrite = "rewrite the release pull request:".to_string ()
+  | _       = "open a release pull request:".to_string ()
 
 update_verb : bool -> bool -> String
 update_verb fork rewrite =

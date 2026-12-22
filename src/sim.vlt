@@ -69,6 +69,7 @@ pub data SimRepo
   pub commits        (Vec SimCommit)
   pub branches       (Vec (String, SimCommit))
   pub releases       (Vec Release)
+  pub tags           (Vec (String, String))
   pub pulls          (Vec SimPull)
   pub issues         (Vec SimIssue)
   pub labels         (Vec String)
@@ -153,6 +154,7 @@ add_repo sim name permission files =
     commits = [first].to_vec (),
     branches = Vec::new (),
     releases = Vec::new (),
+    tags = Vec::new (),
     pulls = Vec::new (),
     issues = Vec::new (),
     labels = Vec::new (),
@@ -407,7 +409,7 @@ issue_of r = (r.issues.iter ().rev ().find (\i -> i.open && i.labels.iter ().any
 snapshot_in : &State -> &SimRepo -> &[String] -> Snapshot
 snapshot_in st r paths =
   head      = head_of r
-  mut pulls = ((r.pulls.iter ().filter (\p -> p.head_branch == BRANCH || p.head_branch.starts_with crate::lane::LANE_PREFIX)).map (\p -> pull_of st r p)).collect () : Vec Pull
+  mut pulls = ((r.pulls.iter ().filter (\p -> p.head_branch == BRANCH || p.head_branch == crate::release::RELEASE_BRANCH || p.head_branch.starts_with crate::lane::LANE_PREFIX)).map (\p -> pull_of st r p)).collect () : Vec Pull
   pulls.reverse ()
   Snapshot {
     repo = r.repo.clone (),
@@ -420,6 +422,7 @@ snapshot_in st r paths =
     history = history_of r,
     branch = (branch_of r BRANCH).map (\c -> c.oid),
     lanes = ((r.branches.iter ().filter (\b -> b.0.starts_with crate::lane::LANE_PREFIX)).map (\b -> (b.0.clone (), b.1.oid.clone ()))).collect (),
+    release_branch = (branch_of r crate::release::RELEASE_BRANCH).map (\c -> c.oid),
     pulls,
     issue = issue_of r,
   }
@@ -620,23 +623,45 @@ fork_in st r =
     copy.pulls := Vec::new ()
     copy.issues := Vec::new ()
     copy.branches := Vec::new ()
+    copy.tags := Vec::new ()
     st.repos.push copy
     logged st "fork {shown (&r)} {shown (&mine)}"
   Ok mine
 
-release_in : &mut State -> RepoId -> String -> String -> Result () EqError
-release_in st r tag commit =
-  i      = (found st $ &r)?
-  exists = st.repos[i].releases.iter ().any (\x -> x.tag == tag)
-  | !exists =
-    | parse_version (&tag) is Some version =
-      st.repos[i].releases.push (Release {
-        tag = tag.clone (),
-        version,
-        commit,
-      })
-      logged st "release {shown (&r)} {tag}"
-  Ok ()
+-- An annotated tag, as GitHub's git API makes one: there already at the
+-- same commit is success, at another a Conflict.
+tag_in : &mut State -> RepoId -> String -> String -> Result () EqError
+tag_in st r tag commit =
+  i     = (found st $ &r)?
+  there = (st.repos[i].tags.iter ().find (\t -> t.0 == tag)).map (\t -> t.1.clone ())
+  | there is Some at =
+    | at == commit = Ok (())
+    | _            = Err $ EqError::Conflict "tag {tag} is at {at}, not {commit}"
+  | there is None    =
+    st.repos[i].tags.push (tag.clone (), commit.clone ())
+    logged st "tag {shown (&r)} {tag} {commit}"
+    Ok (())
+
+-- A repository's own tag workflow: each tag with a version and no Release
+-- yet gets its Release (equilibrium makes the tag, the repository the
+-- Release; owner, 2026-12-22).
+released : &mut State -> usize -> ()
+released st i =
+  r    = st.repos[i].repo.clone ()
+  tags = st.repos[i].tags.clone ()
+  mut it = tags.into_iter ()
+  loop
+    Some t = it.next () else break
+    exists = st.repos[i].releases.iter ().any (\x -> x.tag == t.0)
+    | !exists =
+      | parse_version (&t.0) is Some version =
+        st.repos[i].releases.push (Release {
+          tag = t.0.clone (),
+          version,
+          commit = t.1.clone (),
+        })
+        logged st "release {shown (&r)} {t.0}"
+  ()
 
 instance ForgeWrite Sim
   ensure_label : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
@@ -674,10 +699,10 @@ instance ForgeWrite Sim
     sim = it.clone ()
     suspend $ move \-> lifted $ on (&sim) "fork" $ move \st -> fork_in st r
 
-  release : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
-  release it r tag commit _notes =
+  ensure_tag : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  ensure_tag it r tag commit _message =
     sim = it.clone ()
-    suspend $ move \-> lifted $ on (&sim) "release" $ move \st -> release_in st r tag commit
+    suspend $ move \-> lifted $ on (&sim) "ensure_tag" $ move \st -> tag_in st r tag commit
 
 -- ------------------------------------------------------------ git
 
@@ -869,8 +894,9 @@ instance Registry Sim
 
 -- ------------------------------------------------------------ between passes
 
--- CI on every open pull request's new head; armed green pull requests merge;
--- downstream maintainers merge green ones when they do.
+-- Each repository's tag workflow makes the Release of a new tag; CI on every
+-- open pull request's new head; armed green pull requests merge; downstream
+-- maintainers merge green ones when they do.
 pub tick : &Sim -> ()
 tick sim =
   mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
@@ -878,6 +904,7 @@ tick sim =
   mut it = (0..n).into_iter ()
   loop
     Some i = it.next () else break
+    released (&mut g) i
     ticked (&mut g) i
   ()
 

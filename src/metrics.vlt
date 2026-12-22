@@ -161,8 +161,8 @@ instance ForgeWrite CountedWrite
   fork : &Self -> RepoId -> Effect RepoId EqError HNil
   fork it r = gh_call (&it.metrics) (it.inner.0.fork r)
 
-  release : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
-  release it r tag commit notes = gh_call (&it.metrics) (it.inner.0.release r tag commit notes)
+  ensure_tag : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  ensure_tag it r tag commit message = gh_call (&it.metrics) (it.inner.0.ensure_tag r tag commit message)
 
 -- git: not GitHub's API, but a push or fetch GitHub rate-limits is counted.
 pub data CountedGit

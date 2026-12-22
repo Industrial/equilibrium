@@ -14,7 +14,7 @@
 --    command, hence the runner here.
 --
 -- 2. Interleavings. One pass with five concurrent dependee jobs — two agent
---    fixes, a release, an update and a fork update — explored over 64 seeds of
+--    fixes, a release pull request, an update and a fork update — explored over 64 seeds of
 --    `TestExecutor::seeded`, every forge write, git network call and agent
 --    session wrapped in a gauge that yields around the call: no deadlock, no
 --    two forge writes at once, no more sessions or git calls than their
@@ -285,7 +285,7 @@ invariants sim m =
 
 mutates_theirs : &str -> bool
 mutates_theirs l =
-  forbidden = ["push them/", "arm them/", "release them/", "issue them/", "label them/", "labels them/", "body them/"]
+  forbidden = ["push them/", "arm them/", "release them/", "tag them/", "issue them/", "label them/", "labels them/", "body them/"]
   forbidden.iter ().any (\p -> l.starts_with p)
 
 no_open_pull : &Sim -> bool
@@ -475,8 +475,8 @@ instance ForgeWrite WatchedForge
   fork : &Self -> RepoId -> Effect RepoId EqError HNil
   fork it r = watched (it.gauge.clone ()) $ it.inner.fork r
 
-  release : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
-  release it r tag commit notes = watched (it.gauge.clone ()) $ it.inner.release r tag commit notes
+  ensure_tag : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  ensure_tag it r tag commit message = watched (it.gauge.clone ()) $ it.inner.ensure_tag r tag commit message
 
 -- The simulator's git, its network calls (checkout, push) gauged.
 @derive Clone
@@ -518,7 +518,7 @@ fixer_session brief dir limit =
 -- lib ← d1, d2, d3 and lib2 ← d4, them/d5. After the first pass (lib
 -- released; d1 and d2 red, every update armed as it is pushed, so d3 merges
 -- on GitHub's turn), lib2 is released: the next pass fixes d1 and d2,
--- releases d3, updates d4 and forks for them/d5 — five jobs at once.
+-- opens d3's release pull request, updates d4 and forks for them/d5 — five jobs at once.
 busy_members : Vec (&'static str)
 busy_members = ["o/lib", "o/lib2", "o/d1", "o/d2", "o/d3", "o/d4", "them/d5"].to_vec ()
 
@@ -606,7 +606,7 @@ test "interleavings: five concurrent dependee jobs never deadlock, never overlap
   fifo = interleaved (&TestExecutor::new ()) 1 "interleave"
   assert_eq! \-> fifo.0.len () \-> 5
   assert! \-> fifo.0.iter ().all (\o -> o.contains "Done")
-  assert! \-> fifo.0.iter ().any (\o -> o.contains "kind: \"release\"")
+  assert! \-> fifo.0.iter ().any (\o -> o.contains "kind: \"release pull request\"")
   id_effect::testing::assert_interleavings (0..64u64) (\exec -> one_seed exec $ &fifo.0)
 
 -- The gauges see overlap where the bound allows it: the yields around each

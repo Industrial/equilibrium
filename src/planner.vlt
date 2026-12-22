@@ -26,15 +26,20 @@
 --   open, red, owned, attempts spent            NeedsHuman (once), then Handed
 --   open, downstream                            TheirTurn
 --   closed unmerged, same target                Declined (until the next release)
---   merged equilibrium work, unreleased, owned  Publish
+--   merged equilibrium work, unreleased, owned:
+--     manifests name the next version           Tag (the repository's tag
+--                                               workflow makes the Release)
+--     otherwise                                 the release pull request,
+--                                               decided like an update's
+--     no version in the root manifests          NoVersion
 
 import crate::eco::{Package, deps_of, normalise, packages_of}
 import crate::graph::{Graph, blocked, build, cycles, dependencies_of, in_cycle, waves}
 import crate::lane::{branch_of, lane_of}
-import crate::marker::{parse, target_of}
-import crate::model::{Action, Bump, Ci, Dep, Edge, Note, Plan, Pull, PullState, Release, RepoId, Snapshot, Source, Target, World, can_push, lane_head, latest, newest_pull_on, package_key, snapshot_of}
-import crate::publish::{Publication, already_there, publications_of}
-import crate::version::{Level, next_version, notes_of, release_level, tag_of}
+import crate::marker::{fnv, parse, target_of}
+import crate::model::{Action, Bump, Ci, Dep, Edge, Note, Plan, Pull, PullState, RepoId, Snapshot, Source, Target, World, can_push, lane_head, latest, newest_pull_on, package_key, snapshot_of}
+import crate::release::{RELEASE_BRANCH, next_release, root_version}
+import crate::version::{Level, notes_of, release_level, tag_of}
 
 -- A configured repository: whether equilibrium may release it, whether it
 -- publishes its packages after a release, and extra
@@ -142,9 +147,7 @@ ignores : &[Member] -> &RepoId -> &str -> bool
 ignores members r name = members.iter ().any (\m -> &m.repo == r && m.ignore.iter ().any (\i -> i == name))
 
 -- The registry packages whose newest published version the observer must
--- read: every registry dependency that resolves to a member, and every
--- package a publishing member publishes (to see whether its release is
--- published yet).
+-- read: every registry dependency that resolves to a member.
 pub wanted : &[Member] -> &[Snapshot] -> Vec (String, String)
 wanted members snapshots =
   found = edges_of members snapshots
@@ -155,22 +158,7 @@ wanted members snapshots =
     | &e.dep.source is Source::Registry { registry, package, .. } =
       key = (registry.clone (), package.clone ())
       | !out.contains (&key) = out.push key
-  mut it = (publishing members snapshots).into_iter ()
-  loop
-    Some p = it.next () else break
-    key = (p.package.registry.clone (), p.package.name.clone ())
-    | !out.contains (&key) = out.push key
   out.sort ()
-  out
-
--- What the publishing members publish.
-publishing : &[Member] -> &[Snapshot] -> Vec Publication
-publishing members snapshots =
-  mut out = Vec::new ()
-  mut it = snapshots.into_iter ()
-  loop
-    Some s = it.next () else break
-    | member_of members (&s.repo) is Some m = out.extend (publications_of m.publish s)
   out
 
 -- ------------------------------------------------------------ behind
@@ -209,10 +197,11 @@ bump_of w e =
 
 -- ------------------------------------------------------------ settled
 
--- Merged equilibrium work on the default branch since the newest release, in
--- a repository equilibrium may release (one that has released before).
+-- Merged equilibrium work on the default branch since the newest release (or
+-- in the observed history, before a first release), in a repository
+-- equilibrium may release.
 pub release_pending : &Member -> &Snapshot -> bool
-release_pending m s = m.release && can_push s.permission && !s.archived && !s.releases.is_empty () && s.pulls.iter ().any (\p -> merged_in s p)
+release_pending m s = m.release && can_push s.permission && !s.archived && s.pulls.iter ().any (\p -> merged_in s p)
 
 merged_in : &Snapshot -> &Pull -> bool
 merged_in s p =
@@ -319,56 +308,88 @@ update s lane t p =
     issue,
   }
 
--- The release of merged, unreleased work: the next version by its commits,
--- and what it publishes when the member publishes (the release is at the
--- head, so the head's manifests are the release's).
-pub publish_of : &Member -> &Snapshot -> Action
-publish_of m s =
-  prev  = (latest s).map (\r -> r.version)
-  level = (release_level $ &s.history).unwrap_or Level::Patch
-  v     = next_version (prev.as_ref ()) level
-  Action::Publish {
+-- ------------------------------------------------------------ releasing
+--
+-- A release is a release pull request and a tag (release.vlt; owner,
+-- 2026-12-22): equilibrium moves the manifests to the next version through
+-- a pull request on RELEASE_BRANCH, and once they name it, tags the merged
+-- commit. The repository's own tag workflow makes the GitHub Release and
+-- publishes; until that Release is observed the member stays pending, so its
+-- dependees wait, and the tag is a no-op ensure.
+
+-- The manifests the release pull request moves.
+release_manifests : &Snapshot -> Vec String
+release_manifests s = ((s.files.iter ().filter (\f -> is_manifest $ &f.0)).map (\f -> f.0.clone ())).collect ()
+
+is_manifest : &str -> bool
+is_manifest path =
+  name = (path.rsplit '/').next ().unwrap_or path
+  name == "Cargo.toml" || name == "package.json" || name == "pyproject.toml"
+
+-- The target a release pull request carries in its marker: the version.
+pub release_target : &semver::Version -> Target
+release_target v = Target {
+  hash = fnv $ &"release v{v}",
+  bumps = Vec::new (),
+}
+
+-- A member with merged, unreleased work (release_pending): the tag when
+-- the manifests name the next version, else the release pull request.
+releasing : &Settings -> &Snapshot -> (Vec Action, Vec Note)
+releasing st s =
+  newest   = (latest s).map (\r -> r.version)
+  manifest = root_version $ &s.files
+  level    = (release_level $ &s.history).unwrap_or Level::Patch
+  next     = next_release (newest.as_ref ()) (manifest.as_ref ()) level
+  | (next, manifest) is (Some v, Some m) =
+    | m == v = act (Action::Tag {
+      repo = s.repo.clone (),
+      tag = tag_of $ &v,
+      version = v,
+      commit = s.head.clone (),
+    })
+    | _      = release_pull st s v m
+  | _                                    = note (Note::NoVersion {
     repo = s.repo.clone (),
-    tag = tag_of $ &v,
-    version = v,
-    commit = s.head.clone (),
-    notes = notes_of $ &s.history,
-    packages = publications_of m.publish s,
-  }
-
--- A publishing member whose newest release is its head and names a version
--- a registry does not have yet (a publish that failed or was interrupted
--- after its release): those packages, published again under the same
--- release (the release itself is an ensure, already there).
-pub unpublished : &Member -> &World -> &Snapshot -> Vec Publication
-unpublished m w s =
-  | latest s is None   = Vec::new ()
-  | latest s is Some r = unpublished_at m w s $ &r
-
-unpublished_at : &Member -> &World -> &Snapshot -> &Release -> Vec Publication
-unpublished_at m w s r =
-  | !m.release || s.archived || r.commit != s.head = Vec::new ()
-  | _                                              = ((publications_of m.publish s).into_iter ().filter (\p -> registry_behind w p)).collect ()
-
-registry_behind : &World -> &Publication -> bool
-registry_behind w p =
-  | p.version.is_none () = false
-  | _                    =
-    key    = package_key (&p.package.registry) (&p.package.name)
-    newest = ((w.published.iter ().filter (\x -> x.0 == key)).map (\x -> x.1.clone ())).max ()
-    !(already_there p newest)
-
-republish_of : &Snapshot -> Vec Publication -> Option Action
-republish_of s packages =
-  r = (latest s)?
-  Some (Action::Publish {
-    repo = s.repo.clone (),
-    tag = r.tag,
-    version = r.version,
-    commit = r.commit,
-    notes = String::new (),
-    packages,
   })
+
+-- The release pull request towards `v`, by its newest pull request.
+release_pull : &Settings -> &Snapshot -> semver::Version -> semver::Version -> (Vec Action, Vec Note)
+release_pull st s v previous =
+  t = release_target $ &v
+  | newest_pull_on s RELEASE_BRANCH is None   = act $ prepared s v previous t None
+  | newest_pull_on s RELEASE_BRANCH is Some p =
+    same = same_target (&p) $ &t
+    | p.state is PullState::Open   =
+      | same = on_open s st t p
+      | _    = act $ prepared s v previous t $ Some p
+    | p.state is PullState::Closed =
+      | same = note (Note::Declined {
+        repo = s.repo.clone (),
+        pull = p.number,
+      })
+      | _    = act $ prepared s v previous t None
+    | p.state is PullState::Merged =
+      | same = note (Note::Handed {
+        repo = s.repo.clone (),
+        pull = p.number,
+      })
+      | _    = act $ prepared s v previous t None
+
+prepared : &Snapshot -> semver::Version -> semver::Version -> Target -> Option Pull -> Action
+prepared s v previous t p = Action::PrepareRelease {
+  repo = s.repo.clone (),
+  base = s.default_branch.clone (),
+  head = s.head.clone (),
+  branch = s.release_branch.clone (),
+  version = v,
+  previous,
+  manifests = release_manifests s,
+  packages = ((packages_of s).into_iter ().map (\p -> p.name)).collect (),
+  target = t,
+  pull = p,
+  notes = notes_of $ &s.history,
+}
 
 none : (Vec Action, Vec Note)
 none = (Vec::new (), Vec::new ())
@@ -476,8 +497,8 @@ behind_edges a r = ((a.behind.iter ().filter (\b -> &b.0.dependee == r)).map (\b
 decide_member : &Analysis -> &World -> &Settings -> &Member -> &Snapshot -> (Vec Action, Vec Note)
 decide_member a w st m s =
   edges = behind_edges a $ &m.repo
-  | release_pending m s = act $ publish_of m s
-  | edges.is_empty ()   = republished s $ unpublished m w s
+  | release_pending m s = releasing st s
+  | edges.is_empty ()   = none ()
   | _                   =
     mut actions = Vec::new ()
     mut notes : Vec Note = Vec::new ()
@@ -519,14 +540,6 @@ decide_lane a w st m s lane edges =
   | _                    =
     bumps = (edges.iter ().filter_map (\e -> bump_of w e)).collect () : Vec Bump
     on_bumps st s lane edges bumps
-
-republished : &Snapshot -> Vec Publication -> (Vec Action, Vec Note)
-republished s stale =
-  | stale.is_empty () =
-    return none ()
-
-  | republish_of s stale is Some a = act a
-  | republish_of s stale is None   = none ()
 
 on_bumps : &Settings -> &Snapshot -> &str -> Vec Edge -> Vec Bump -> (Vec Action, Vec Note)
 on_bumps st s lane edges bumps =
