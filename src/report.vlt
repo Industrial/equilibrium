@@ -99,6 +99,7 @@ note_text n =
   | n is Note::TheirTurn { repo, pull } = "{shown repo}#{pull}: with its maintainers"
   | n is Note::Declined { repo, pull } = "{shown repo}#{pull}: declined; waits for the next release"
   | n is Note::Handed { repo, pull } = "{shown repo}#{pull}: with a human"
+  | n is Note::Queued { repo, pull, position } = "{shown repo}#{pull}: queued for an agent ({ordinal $ *position})"
   | n is Note::Cycle { path } = "cycle: {cycle_text path}"
   | n is Note::Unpinned { repo, dep, why } = "{shown repo}: {dep}: {why}"
   | n is Note::Unreadable { repo, why } = "{shown repo}: unreadable: {why}"
@@ -179,6 +180,28 @@ outcomes_text os =
 
 -- A pass's counters, one line (printed after each pass: reconcile, and each
 -- watch tick).
+-- 1st, 2nd, 3rd, 4th, …, 11th, 12th, 13th, 21st, …
+pub ordinal : usize -> String
+ordinal n =
+  suffix =
+    | n % 100 >= 11 && n % 100 <= 13 = "th"
+    | n % 10 == 1                    = "st"
+    | n % 10 == 2                    = "nd"
+    | n % 10 == 3                    = "rd"
+    | _                              = "th"
+  "{n}{suffix}"
+
+-- How many fixes the plan left queued for an agent (`[agent] concurrency`).
+pub queued_of : &Plan -> usize
+queued_of p = (p.notes.iter ().filter (\n -> n is Note::Queued { .. })).count ()
+
+-- The pass summary line, with the fixes left queued when there are any.
+pub summary_with : &PassMetrics -> usize -> String
+summary_with m queued =
+  line = summary_text m
+  | queued == 0 = line
+  | _           = "{line}, {queued} queued for an agent"
+
 pub summary_text : &PassMetrics -> String
 summary_text m =
   total = ((m.actions.iter ()).map (\a -> a.1)).sum () : u64

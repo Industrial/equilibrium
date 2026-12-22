@@ -409,7 +409,9 @@ issue_of r = (r.issues.iter ().rev ().find (\i -> i.open && i.labels.iter ().any
 snapshot_in : &State -> &SimRepo -> &[String] -> Snapshot
 snapshot_in st r paths =
   head      = head_of r
-  mut pulls = ((r.pulls.iter ().filter (\p -> p.head_branch == BRANCH || p.head_branch == crate::release::RELEASE_BRANCH || p.head_branch.starts_with crate::lane::LANE_PREFIX)).map (\p -> pull_of st r p)).collect () : Vec Pull
+  -- Not the lanes' pull requests: GitHub's refs answer nothing for them, so
+  -- equilibrium asks for them by head name (`pulls_on`).
+  mut pulls = ((r.pulls.iter ().filter (\p -> p.head_branch == BRANCH || p.head_branch == crate::release::RELEASE_BRANCH)).map (\p -> pull_of st r p)).collect () : Vec Pull
   pulls.reverse ()
   Snapshot {
     repo = r.repo.clone (),
@@ -455,6 +457,26 @@ instance ForgeRead Sim
   contents it r dirs files =
     sim = it.clone ()
     suspend $ move \-> lifted $ on (&sim) "contents" $ move \st -> contents_in st r dirs files
+
+  pulls_on : &Self -> RepoId -> Vec String -> Effect (Vec Pull) EqError HNil
+  pulls_on it r branches =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "pulls_on" $ move \st -> pulls_on_in st r branches
+
+-- The pull requests whose head is one of `branches`, in the repository itself,
+-- newest first per branch (as `pullRequests(headRefName:)` answers).
+pulls_on_in : &mut State -> RepoId -> Vec String -> Result (Vec Pull) EqError
+pulls_on_in st r branches =
+  i       = (found st $ &r)?
+  rr      = st.repos[i].clone ()
+  mut out = Vec::new ()
+  mut it = branches.iter ().into_iter ()
+  loop
+    Some b = it.next () else break
+    mut these = ((rr.pulls.iter ().filter (\p -> &p.head_branch == b && p.head_repo == rr.repo)).map (\p -> pull_of st (&rr) p)).collect () : Vec Pull
+    these.reverse ()
+    out.extend these
+  Ok out
 
 -- The subdirectories of `dirs` and the texts of `files`, at the head.
 contents_in : &mut State -> RepoId -> Vec String -> Vec String -> Result crate::caps::Contents EqError

@@ -23,7 +23,7 @@ import crate::error::EqError
 import crate::executor::Outcome
 import crate::model::{Action, Note, Plan}
 import crate::pass::{Passed, Setup, bugs_in, only_for, planned, reconcile, setup_of, status, watch}
-import crate::report::{compact, dot_of, outcomes_text, pass_json, plan_json, plan_text, rows, status_json, status_text, summary_text}
+import crate::report::{compact, dot_of, outcomes_text, pass_json, plan_json, plan_text, queued_of, rows, status_json, status_text, summary_with}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
@@ -152,6 +152,7 @@ status_rendered members w a format =
   rs = rows members w a
   notes = (crate::planner::plan members w (&crate::planner::Settings {
     max_attempts = 1,
+    concurrency = 3,
   })).notes
   | format is Format::Json = status_json (&rs) (&notes)
   | format is Format::Dot  = dot_of a
@@ -187,7 +188,7 @@ ended caps strict json done =
 pub passed_text : &Passed -> bool -> String
 passed_text done json =
   | json = pass_json (&done.plan) (&done.outcomes) (&done.metrics)
-  | _    = "{plan_text (&done.plan)}{outcomes_text (&done.outcomes)}{summary_text (&done.metrics)}"
+  | _    = "{plan_text (&done.plan)}{outcomes_text (&done.outcomes)}{summary_with (&done.metrics) $ queued_of (&done.plan)}"
 
 verdict : Vec Outcome -> bool -> Effect () Failure HNil
 verdict bugs handed =

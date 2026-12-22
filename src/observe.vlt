@@ -39,9 +39,62 @@ snapshot_of caps max_wait breaker m =
   b2    = breaker.clone ()
   c2    = caps.clone ()
   split = crate::lane::patterns_of $ &m.split
-  call  = (guarded breaker (patient max_wait (Arc::new $ move \-> f.0.snapshot (r.clone ()) (paths.clone ())))).flat_map (move \s -> discovered c2 max_wait b2 split s)
+  (c3, b3, lanes) = (caps.clone (), breaker.clone (), m.split.clone ())
+  call  = ((guarded breaker (patient max_wait (Arc::new $ move \-> f.0.snapshot (r.clone ()) (paths.clone ())))).flat_map (move \s -> discovered c2 max_wait b2 split s)).flat_map (move \s -> laned c3 max_wait b3 lanes s)
   shown = m.repo.clone ()
   (call.map (\s -> Ok s)).catch (move \e -> unreadable shown e)
+
+-- The snapshot with its lanes' pull requests (lane.vlt), asked for by head
+-- name: GitHub's refs answer nothing for them. Every lane a discovered
+-- manifest names, and every lane branch there is (one whose manifests are
+-- gone), PULLS_PER_QUERY branches to a query. A failure makes the repository
+-- unreadable this pass: without its pull requests every lane would look new.
+laned : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> Vec String -> Snapshot -> Effect Snapshot EqError HNil
+laned caps max_wait breaker split s =
+  branches = lane_branches (&split) $ &s
+  | branches.is_empty () = succeed s
+  | _                    =
+    r      = s.repo.clone ()
+    chunks = ((branches.chunks PULLS_PER_QUERY).map (\c -> c.to_vec ())).collect () : Vec (Vec String)
+    read   = for_each_par chunks (move \c -> read_pulls (caps.clone ()) max_wait (breaker.clone ()) (r.clone ()) c) Concurrency::Sequential
+    read.map (move \all -> with_pulls s ((all.into_iter ().flatten ()).collect ()))
+
+-- Lane branches per pull request query. A pull request answer is up to ~11 KB
+-- (its check contexts); ten branches of five each stay under the runner's
+-- 1 MiB output cap.
+pub const PULLS_PER_QUERY : usize = 10
+
+-- The lane branches to ask about: the lanes of the snapshot's files, and the
+-- lane branches observed, each once, in order.
+pub lane_branches : &[String] -> &Snapshot -> Vec String
+lane_branches split s =
+  mut out : Vec String = Vec::new ()
+  | split.is_empty () = out
+  | _                 =
+    mut it = s.files.iter ().into_iter ()
+    loop
+      Some f = it.next () else break
+      lane = crate::lane::lane_of split $ &f.0
+      | !lane.is_empty () = out.push (crate::lane::branch_of $ &lane)
+    out.extend (s.lanes.iter ().map (\l -> l.0.clone ()))
+    out.sort ()
+    out.dedup ()
+    out
+
+-- One `pulls_on` call, patient and behind the breaker.
+read_pulls : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> RepoId -> Vec String -> Effect (Vec crate::model::Pull) EqError HNil
+read_pulls caps max_wait breaker r branches =
+  f = caps.forge.clone ()
+  guarded breaker (patient max_wait (Arc::new $ move \-> f.0.pulls_on (r.clone ()) (branches.clone ())))
+
+with_pulls : Snapshot -> Vec crate::model::Pull -> Snapshot
+with_pulls s more =
+  mut pulls = s.pulls.clone ()
+  pulls.extend more
+  Snapshot {
+    pulls,
+    ...s
+  }
 
 -- One `contents` call, patient and behind the breaker.
 read_contents : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> RepoId -> Vec String -> Vec String -> Effect Contents EqError HNil
@@ -175,6 +228,7 @@ test "a workspace member's dependency is found without configuring its manifest 
   assert_eq! \-> paths \-> ["Cargo.toml".to_string (), "crates/app/Cargo.toml".to_string (), "crates/core/Cargo.toml".to_string ()].to_vec ()
   p = crate::planner::plan (&members) (&w) (&crate::planner::Settings {
     max_attempts = 1,
+    concurrency = 3,
   })
   manifests = (p.actions.iter ().filter_map (\a -> bumped_manifest a)).collect () : Vec String
   assert_eq! \-> manifests \-> ["crates/app/Cargo.toml".to_string ()].to_vec ()
@@ -217,6 +271,7 @@ test "split lanes are discovered like workspace members, their manifests read a 
   assert! \-> contents_calls > 2
   p = crate::planner::plan (&members) (&w) (&crate::planner::Settings {
     max_attempts = 1,
+    concurrency = 3,
   })
   updates = (p.actions.iter ().filter_map (\a -> bumped_manifest a)).count ()
   assert_eq! \-> updates \-> 20

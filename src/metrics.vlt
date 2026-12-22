@@ -135,6 +135,9 @@ instance ForgeRead CountedRead
   contents : &Self -> RepoId -> Vec String -> Vec String -> Effect crate::caps::Contents EqError HNil
   contents it r dirs files = gh_call (&it.metrics) (it.inner.0.contents r dirs files)
 
+  pulls_on : &Self -> RepoId -> Vec String -> Effect (Vec crate::model::Pull) EqError HNil
+  pulls_on it r branches = gh_call (&it.metrics) (it.inner.0.pulls_on r branches)
+
 pub data CountedWrite
   inner   ForgeWriter
   metrics Metrics

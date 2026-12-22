@@ -19,7 +19,7 @@ import crate::caps::{ForgeRead, ForgeReader, ForgeWrite, ForgeWriter, Opened, Pu
 import crate::error::EqError::{Conflict, Repo, Transient}
 import crate::error::{EqError, lifted}
 import crate::github::{ARM, Listed, VIEWER, classify, decode_snapshot, first_opened, found, installation_page, opened_of, plain, ref_object, repo_of, rest_issue_of, sha_of, snapshot_paths, snapshot_query, tag_target, viewer_of, within}
-import crate::model::{Issue, Permission, RepoId, Snapshot, can_push, shown}
+import crate::model::{Issue, Permission, Pull, RepoId, Snapshot, can_push, shown}
 import crate::run::{Cmd, Runners, tail_lines}
 
 -- The live forge: `gh` is the gh program, `token` the GitHub token (None:
@@ -190,6 +190,13 @@ contents_live l repo dirs files =
   args  = graphql (&query) $ [field "owner" (&repo.owner), field "name" $ &repo.name].to_vec ()
   (call l args).flat_map (move \body -> lifted $ crate::github::decode_contents (&repo) (&dirs) (&files) (&body))
 
+
+-- The pull requests on each of `branches`, by head name (one query).
+pulls_on_live : &Live -> RepoId -> Vec String -> Effect (Vec Pull) EqError HNil
+pulls_on_live l repo branches =
+  query = crate::github::pulls_query $ &branches
+  args  = graphql (&query) $ [field "owner" (&repo.owner), field "name" $ &repo.name].to_vec ()
+  (call l args).flat_map (move \body -> lifted $ crate::github::decode_pulls (&repo) (&branches) (&body))
 instance ForgeRead Live
   contents : &Self -> RepoId -> Vec String -> Vec String -> Effect crate::caps::Contents EqError HNil
   contents it repo dirs files = contents_live it repo dirs files
@@ -202,6 +209,9 @@ instance ForgeRead Live
 
   log_tail : &Self -> RepoId -> u64 -> Effect String EqError HNil
   log_tail it repo job = log_tail_live it repo job
+
+  pulls_on : &Self -> RepoId -> Vec String -> Effect (Vec Pull) EqError HNil
+  pulls_on it repo branches = pulls_on_live it repo branches
 
 pub reader : Live -> ForgeReader
 reader l = ForgeReader $ Arc::new l

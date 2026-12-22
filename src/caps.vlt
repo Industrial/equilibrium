@@ -19,7 +19,7 @@ import id_effect::{Effect, HNil, Never, Semaphore}
 import semver::Version
 
 import crate::error::EqError
-import crate::model::{Issue, RepoId, Snapshot}
+import crate::model::{Issue, Pull, RepoId, Snapshot}
 import crate::run::Runners
 
 -- ------------------------------------------------------------ reads
@@ -32,12 +32,17 @@ import crate::run::Runners
 --   log_tail  the last lines of an Actions job's log, for the agent's brief;
 --   contents  at the default branch's head: the subdirectories of each of
 --             `dirs` and the texts of `files` (absent ones left out), in one
---             query (workspace discovery, #6).
+--             query (workspace discovery, #6);
+--   pulls_on  equilibrium's pull requests whose head is one of `branches`
+--             (exact names), newest first per branch, in one query: the
+--             lanes' (lane.vlt). GitHub's `Ref.associatedPullRequests` answers
+--             nothing for them, so they are asked for by head name.
 pub class ForgeRead
   viewer : &Self -> Effect String EqError HNil
   snapshot : &Self -> RepoId -> Vec String -> Effect Snapshot EqError HNil
   log_tail : &Self -> RepoId -> u64 -> Effect String EqError HNil
   contents : &Self -> RepoId -> Vec String -> Vec String -> Effect Contents EqError HNil
+  pulls_on : &Self -> RepoId -> Vec String -> Effect (Vec Pull) EqError HNil
 
 -- What `contents` found: each listed directory's subdirectories, and the
 -- files that exist.

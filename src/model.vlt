@@ -337,6 +337,10 @@ pub data Note
   | Handed
     repo RepoId
     pull u64
+  | Queued
+    repo     RepoId
+    pull     u64
+    position usize
   | Cycle
     path (Vec RepoId)
   | Unpinned

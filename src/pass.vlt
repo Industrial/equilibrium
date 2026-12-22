@@ -62,6 +62,7 @@ setup_of c work =
     members = members_of c,
     settings = Settings {
       max_attempts = c.agent.max_attempts,
+      concurrency = c.agent.concurrency,
     },
     exec,
     observe = c.observe,
@@ -256,6 +257,7 @@ setup repos name =
     members,
     settings = Settings {
       max_attempts = 2,
+      concurrency = 3,
     },
     exec,
     observe = 4,
@@ -434,6 +436,27 @@ test "lanes: each split directory moves in its own pull request, the root in equ
   quiet = pass_and_tick (&sim) (&s)
   assert! \-> quiet.actions.is_empty ()
 
+-- Industrial/nixos-dotfiles #903–#933: GitHub's `Ref.associatedPullRequests`
+-- answers nothing for lane refs, so a snapshot alone sees no lane pull
+-- request and every pass opened all 31 again, never reading their CI. The
+-- simulator's refs answer nothing either; the lanes' pull requests come from
+-- `pulls_on`, by head name.
+test "lanes find their pull requests by head name: a pass after they exist opens none again"
+  sim = mono ()
+  s   = split_setup "lanes-seen"
+  add_release (&sim) "o/lib" "v1.1.0"
+  set_red (&sim) "o/mono" 99
+  first   = pass_and_tick (&sim) (&s)
+  opened  = (first.actions.iter ().filter_map lane_of_action).count ()
+  assert_eq! \-> opened \-> 3
+  second  = pass_and_tick (&sim) (&s)
+  reopened = (second.actions.iter ().filter_map lane_of_action).count ()
+  assert_eq! \-> reopened \-> 0
+  fixes   = (second.actions.iter ().filter (\a -> a is Action::Fix { .. })).count ()
+  assert! \-> fixes > 0
+  calls = (crate::sim::state_of $ &sim).calls
+  assert! \-> calls.iter ().any (\c -> c.as_str () == "pulls_on")
+
 test "lanes: red CI on the first lanes is fixed by their own attempts, and every lane still lands"
   sim = mono ()
   s   = split_setup "lanes-red"
@@ -542,6 +565,105 @@ pass_with_agent sim s agent =
   assert! \-> (bugs_in $ &done.outcomes).is_empty ()
   tick sim
   ()
+
+-- An agent that counts how many of its sessions are under way at once
+-- (the most it saw), holds each open a moment, then leaves a fix.
+@cfg test
+import std::sync::atomic::{AtomicUsize, Ordering}
+
+@cfg test
+@derive Clone Default
+pub data Counting
+  now  (std::sync::Arc AtomicUsize)
+  most (std::sync::Arc AtomicUsize)
+
+@cfg test
+entered : std::sync::Arc AtomicUsize -> std::sync::Arc AtomicUsize -> ()
+entered now most =
+  n = (now.fetch_add 1 Ordering::SeqCst) + 1
+  most.fetch_max n Ordering::SeqCst
+  ()
+
+@cfg test
+left : std::sync::Arc AtomicUsize -> String -> ()
+left now dir =
+  now.fetch_sub 1 Ordering::SeqCst
+  (std::fs::write "{dir}/FIXED" "fixed\n").ok ()
+  ()
+
+@cfg test
+instance crate::caps::Agent Counting
+  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session it _brief dir _limit =
+    (now, most, now2) = (it.now.clone (), it.most.clone (), it.now.clone ())
+    enter = id_effect::sync $ move \-> entered now most
+    hold  = (id_effect::sleep $ Duration::from_millis 200).widen ()
+    leave = id_effect::sync $ move \-> left now2 dir
+    (enter.flat_map (move \_u -> hold)).flat_map (move \_u -> leave)
+
+-- A repository of `n` standalone tools (tools/t0 …), each depending on o/lib.
+@cfg test
+tools_of : usize -> Sim
+tools_of n =
+  sim = new "me"
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
+  add_release (&sim) "o/lib" "v1.0.0"
+  dep       = [("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()
+  mut files = [("flake.nix".to_string (), "{{ }}\n".to_string ())].to_vec ()
+  mut it = (0 .. n).into_iter ()
+  loop
+    Some i = it.next () else break
+    files.push ("tools/t{i}/Cargo.toml", cargo_toml (&"t{i}") (dep.clone ()))
+  add_repo (&sim) "o/mono" Permission::Admin files
+  sim
+
+@cfg test
+fixes_in : &Plan -> Vec u64
+fixes_in p = (p.actions.iter ().filter_map (\a -> fix_number a)).collect ()
+
+@cfg test
+fix_number : &Action -> Option u64
+fix_number a =
+  | a is Action::Fix { pull, .. } = Some pull.number
+  | _                             = None
+
+@cfg test
+queued_in : &Plan -> Vec u64
+queued_in p = (p.notes.iter ().filter_map (\n -> queued_number n)).collect ()
+
+@cfg test
+queued_number : &Note -> Option u64
+queued_number n =
+  | n is Note::Queued { pull, .. } = Some (*pull)
+  | _                              = None
+
+test "the agent queue: five red lanes, three agents at once, two queued; the next pass takes those two first"
+  sim = tools_of 5
+  s   = split_of $ setup (&["o/lib", "o/mono"]) "queue-five"
+  add_release (&sim) "o/lib" "v1.1.0"
+  set_red (&sim) "o/mono" 99
+  opened = pass_and_tick (&sim) (&s)
+  assert_eq! \-> (opened.actions.iter ().filter_map lane_of_action).count () \-> 5
+  counting = Counting::default ()
+  caps     = WriteCaps {
+    bounds = crate::caps::bounds 3 2,
+    ...(with_agent (sim.clone ()) $ crate::caps::AgentTool $ std::sync::Arc::new $ counting.clone ())
+  }
+  second = ok $ reconcile (reads_of $ sim.clone ()) caps (s.clone ()) None
+  tick $ &sim
+  first_fixes = fixes_in $ &second.plan
+  waiting     = queued_in $ &second.plan
+  assert_eq! \-> first_fixes.len () \-> 3
+  assert_eq! \-> waiting.len () \-> 2
+  assert_eq! \-> second.metrics.agent_attempts \-> 3
+  assert! \-> (crate::report::summary_with (&second.metrics) $ crate::report::queued_of $ &second.plan).ends_with ", 2 queued for an agent"
+  -- the three ran side by side, never more
+  most = counting.most.load Ordering::SeqCst
+  assert! \-> (2 ..= 3).contains (&most)
+  third      = pass_and_tick (&sim) (&s)
+  next_fixes = fixes_in $ &third
+  assert_eq! \-> next_fixes.len () \-> 3
+  assert! \-> waiting.iter ().all (\n -> next_fixes.contains n)
 
 test "AC5: a session cut off by its limit keeps its work, and the next attempt continues from it"
   sim = chain ()
