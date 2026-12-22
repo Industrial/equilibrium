@@ -38,7 +38,12 @@ const RELEASES : &str = "releases(first: 30, orderBy: {field: CREATED_AT, direct
 
 const BRANCH_REF : &str = "branch: ref(qualifiedName: \"refs/heads/equilibrium/update\") { target { oid } }"
 
-const PULLS : &str = "pullRequests(headRefName: \"equilibrium/update\", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number id url state body headRepositoryOwner { login } headRefOid autoMergeRequest { enabledAt } labels(first: 20) { nodes { name } } mergeCommit { oid } commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 50) { nodes { __typename ... on CheckRun { name conclusion detailsUrl databaseId } ... on StatusContext { context state targetUrl } } } } } } } } }"
+const PULLS : &str = "pullRequests(headRefName: \"equilibrium/update\", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number id url state body headRepositoryOwner { login } headRefName headRefOid autoMergeRequest { enabledAt } labels(first: 20) { nodes { name } } mergeCommit { oid } commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 50) { nodes { __typename ... on CheckRun { name conclusion detailsUrl databaseId } ... on StatusContext { context state targetUrl } } } } } } } } }"
+
+-- Every lane's branch (lane.vlt) and its pull requests, newest first: one
+-- field, whatever the lanes are (a branch named `equilibrium/lane/…` is
+-- one). Same pull request fields as PULLS.
+const LANES : &str = "lanes: refs(refPrefix: \"refs/heads/equilibrium/lane/\", first: 100) { nodes { name target { oid } associatedPullRequests(first: 5, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number id url state body headRepositoryOwner { login } headRefName headRefOid autoMergeRequest { enabledAt } labels(first: 20) { nodes { name } } mergeCommit { oid } commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 50) { nodes { __typename ... on CheckRun { name conclusion detailsUrl databaseId } ... on StatusContext { context state targetUrl } } } } } } } } } } }"
 
 -- The paths a snapshot reads: the root files, then `paths`, each once.
 export snapshot_paths : &[String] -> Vec<String>
@@ -83,7 +88,7 @@ snapshot_query paths label =
   files = file_fields paths
   wanted = quoted label
   issues = "issues(labels: [#{wanted}], states: OPEN, first: 1, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number url body } }"
-  "query($owner: String!, $name: String!) { rateLimit { cost remaining } repository(owner: $owner, name: $name) { viewerPermission isArchived #{HISTORY} #{files}#{RELEASES} #{BRANCH_REF} #{PULLS} #{issues} } }"
+  "query($owner: String!, $name: String!) { rateLimit { cost remaining } repository(owner: $owner, name: $name) { viewerPermission isArchived #{HISTORY} #{files}#{RELEASES} #{BRANCH_REF} #{PULLS} #{LANES} #{issues} } }"
 
 -- ------------------------------------------------------------ answers
 
@@ -409,7 +414,12 @@ pull_of n =
   failing = nodes_at (&rollup) "/contexts/nodes" |> .iter |> .filter_map (\c -> check_of c) |> .collect
   labels = nodes_at n "/labels/nodes" |> .iter |> .map (\l -> text_of l "name") |> .collect
   auto_merge = n.get "autoMergeRequest" |> .map (\a -> !(a.is_null ())) |> .unwrap_or false
-  Pull { number = number_of n "number", node = text_of n "id", url = text_of n "url", state = pull_state (&text_of n "state"), head_owner = text_at n "/headRepositoryOwner/login" |> .to_lowercase, head_sha = text_of n "headRefOid", body = text_of n "body", marker = None, ci = ci_of (&text_at (&rollup) "/state"), failing, auto_merge, labels, merge_commit = some_text_at n "/mergeCommit/oid" }
+  named = text_of n "headRefName"
+  branch = if named.is_empty ()
+    BRANCH.to_string ()
+  else
+    named
+  Pull { number = number_of n "number", node = text_of n "id", url = text_of n "url", state = pull_state (&text_of n "state"), head_owner = text_at n "/headRepositoryOwner/login" |> .to_lowercase, head_sha = text_of n "headRefOid", branch, body = text_of n "body", marker = None, ci = ci_of (&text_at (&rollup) "/state"), failing, auto_merge, labels, merge_commit = some_text_at n "/mergeCommit/oid" }
 
 issue_of : &Value -> Issue
 issue_of n = Issue { number = number_of n "number", url = text_of n "url", body = text_of n "body" }
@@ -422,9 +432,16 @@ decode_snapshot repo paths body =
   r = (doc.pointer "/data/repository" |> .filter (\x -> !(x.is_null ())) |> .ok_or (Repo ("#{shown repo}: no such repository")))?
   releases = nodes_at r "/releases/nodes" |> .iter |> .filter_map (\n -> release_of n) |> .collect : Vec<Release>
   newest = releases.iter () |> .max_by (\a b -> a.version.cmp (&b.version)) |> .map (\x -> x.commit.clone ())
-  pulls = nodes_at r "/pullRequests/nodes" |> .iter |> .map (\n -> pull_of n) |> .collect
+  mut pulls = nodes_at r "/pullRequests/nodes" |> .iter |> .map (\n -> pull_of n) |> .collect : Vec<Pull>
+  mut lanes : Vec<(String, String)> = Vec::new ()
+  for l in nodes_at r "/lanes/nodes" |> .iter
+    -- `refs(refPrefix:)` names a ref without its prefix.
+    branch = "#{crate::lane::LANE_PREFIX}#{text_of l "name"}"
+    lanes.push ((branch, text_at l "/target/oid"))
+    for n in nodes_at l "/associatedPullRequests/nodes" |> .iter
+      pulls.push (pull_of n)
   issue = nodes_at r "/issues/nodes" |> .first |> .map (\n -> issue_of n)
-  Ok (Snapshot { repo = repo.clone (), permission = permission_of (&text_of r "viewerPermission"), archived = flag r "isArchived", default_branch = text_at r "/defaultBranchRef/name", head = text_at r "/defaultBranchRef/target/oid", files = files_of r paths, releases, history = history_of r newest, branch = some_text_at r "/branch/target/oid", pulls, issue })
+  Ok (Snapshot { repo = repo.clone (), permission = permission_of (&text_of r "viewerPermission"), archived = flag r "isArchived", default_branch = text_at r "/defaultBranchRef/name", head = text_at r "/defaultBranchRef/target/oid", files = files_of r paths, releases, history = history_of r newest, branch = some_text_at r "/branch/target/oid", lanes, pulls, issue })
 
 -- ------------------------------------------------------------ contents (#6)
 

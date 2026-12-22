@@ -208,7 +208,7 @@ import crate::model::{Permission, repo_id}
 snapshot_with : Permission -> Vec<(&str, &str)> -> Snapshot
 snapshot_with permission files =
   owned = files.iter () |> .map (\f -> (f.0.to_string (), f.1.to_string ())) |> .collect : Vec<(String, String)>
-  Snapshot { repo = repo_id "o" "a", permission, archived = false, default_branch = .to_string "main", head = .to_string "h", files = owned, releases = Vec::new (), history = Vec::new (), branch = None, pulls = Vec::new (), issue = None }
+  Snapshot { repo = repo_id "o" "a", permission, archived = false, default_branch = .to_string "main", head = .to_string "h", files = owned, releases = Vec::new (), history = Vec::new (), branch = None, lanes = Vec::new (), pulls = Vec::new (), issue = None }
 
 #[cfg(test)]
 const CRATE : &str = "[package]\nname = \"my_crate\"\nversion = \"1.2.3\"\n"

@@ -121,11 +121,19 @@ cycle_text path =
 export action_text : &Action -> String
 action_text a =
   case a of
-    Action::Update { repo, target, fork, pull, .. } -> "#{shown repo}: #{update_verb (*fork) (pull.is_some ())} #{bumps_text target}"
+    Action::Update { repo, lane, target, fork, pull, .. } -> "#{shown repo}#{lane_text lane}: #{update_verb (*fork) (pull.is_some ())} #{bumps_text target}"
     Action::ArmMerge { repo, pull } -> "#{shown repo}##{pull.number}: arm auto-merge"
     Action::Fix { repo, pull, attempt, .. } -> "#{shown repo}##{pull.number}: agent attempt #{attempt}"
     Action::NeedsHuman { repo, pull, why } -> "#{shown repo}##{pull.number}: hand to a human (#{why})"
     Action::Publish { repo, tag, packages, .. } -> "#{shown repo}: release #{tag}#{publishing_text packages}"
+
+-- A lane (lane.vlt) after the repository's name: ` [rust/tools/vci]`.
+lane_text : &str -> String
+lane_text lane =
+  if lane.is_empty ()
+    String::new ()
+  else
+    " [#{lane}]"
 
 publishing_text : &[Publication] -> String
 publishing_text ps =

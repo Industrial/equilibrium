@@ -136,9 +136,11 @@ joined dir name =
     "#{dir}/#{name}"
 
 -- The member manifests to fetch: every member's manifest not already read.
-export manifests_wanted : &[(String, String)] -> &[(String, Vec<String>)] -> Vec<String>
-manifests_wanted files listed =
-  ps = patterns files
+-- `extra` are patterns from the configuration (lane.vlt's split patterns).
+export manifests_wanted : &[(String, String)] -> &[Pattern] -> &[(String, Vec<String>)] -> Vec<String>
+manifests_wanted files extra listed =
+  mut ps = patterns files
+  ps.extend (extra.iter () |> .cloned ())
   skip = excluded files
   members (&ps) (&skip) listed |> .into_iter |> .map (\m -> m.1) |> .filter (\path -> !(files.iter () |> .any (\f -> &f.0 == path))) |> .collect
 
@@ -157,11 +159,11 @@ test "Cargo, npm and uv workspaces declare their member patterns"
 test "members expand globs over the listings, skip excluded ones and what was read already"
   files = files_of (&[("Cargo.toml", "[workspace]\nmembers = [\"crates/*\", \"tools/cli\", \"weird/**\"]\nexclude = [\"crates/old\"]\n"), ("tools/cli/Cargo.toml", "[package]\nname = \"cli\"\n")])
   listed = .to_vec ([(.to_string "crates", .to_vec ([.to_string "a", .to_string "b", .to_string "old"]))])
-  assert_eq! \-> manifests_wanted (&files) (&listed) \-> .to_vec ([.to_string "crates/a/Cargo.toml", .to_string "crates/b/Cargo.toml"])
+  assert_eq! \-> manifests_wanted (&files) (&Vec::new ()) (&listed) \-> .to_vec ([.to_string "crates/a/Cargo.toml", .to_string "crates/b/Cargo.toml"])
 
 test "a repository that is not a workspace wants nothing"
   files = files_of (&[("Cargo.toml", "[package]\nname = \"x\"\n"), ("package.json", "{\"name\": \"x\"}")])
   assert! \-> patterns (&files) |> .is_empty
-  assert! \-> manifests_wanted (&files) (&Vec::new ()) |> .is_empty
+  assert! \-> manifests_wanted (&files) (&Vec::new ()) (&Vec::new ()) |> .is_empty
   assert_eq! \-> glob_parent "*" \-> Some (String::new ())
   assert_eq! \-> glob_parent "a/b*/*" \-> None

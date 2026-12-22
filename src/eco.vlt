@@ -526,7 +526,7 @@ number s = s.parse () |> .ok
 snapshot_of : Vec<(&str, &str)> -> Snapshot
 snapshot_of files =
   owned = files.iter () |> .map (\f -> (f.0.to_string (), f.1.to_string ())) |> .collect : Vec<(String, String)>
-  Snapshot { repo = crate::model::repo_id "o" "r", permission = crate::model::Permission::Write, archived = false, default_branch = .to_string "main", head = .to_string "abc", files = owned, releases = Vec::new (), history = Vec::new (), branch = None, pulls = Vec::new (), issue = None }
+  Snapshot { repo = crate::model::repo_id "o" "r", permission = crate::model::Permission::Write, archived = false, default_branch = .to_string "main", head = .to_string "abc", files = owned, releases = Vec::new (), history = Vec::new (), branch = None, lanes = Vec::new (), pulls = Vec::new (), issue = None }
 
 test "deps_of reads every manifest in every directory, and reports the broken ones"
   s = snapshot_of (.to_vec ([("Cargo.toml", crate::eco_cargo::MANIFEST), ("web/package.json", crate::eco_npm::PACKAGE), ("flake.nix", crate::eco_nix::FLAKE), ("py/pyproject.toml", crate::eco_uv::PYPROJECT), ("bad/Cargo.toml", "[dependencies\n"), ("bad/package.json", "{"), ("README.md", "# hi")]))

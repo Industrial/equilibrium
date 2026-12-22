@@ -176,7 +176,7 @@ bump_of name repo to =
 test "the brief names the upstream release once per tag, its guide, the limits and the continuation"
   t = Target { hash = .to_string "aa", bumps = .to_vec ([bump_of "voltaic-driver" "voltaic" (Version::new 3 0 0), bump_of "voltaic-diag" "voltaic" (Version::new 3 0 0), bump_of "id_effect" "id_effect" (Version::new 2 1 0)]) }
   assert_eq! \-> upstream (&t.bumps) |> .len \-> 2
-  p = crate::model::Pull { number = 7, node = String::new (), url = .to_string "u", state = crate::model::PullState::Open, head_owner = .to_string "industrial", head_sha = .to_string "s", body = String::new (), marker = None, ci = crate::model::Ci::Failing, failing = Vec::new (), auto_merge = false, labels = Vec::new (), merge_commit = None }
+  p = crate::model::Pull { number = 7, node = String::new (), url = .to_string "u", state = crate::model::PullState::Open, head_owner = .to_string "industrial", head_sha = .to_string "s", branch = crate::marker::BRANCH.to_string (), body = String::new (), marker = None, ci = crate::model::Ci::Failing, failing = Vec::new (), auto_merge = false, labels = Vec::new (), merge_commit = None }
   s = Briefing { attempt = 2, max = 4, limit = Duration::from_secs 5400, limits = Limits { files = 200, lines = 40000 } }
   text = brief (&crate::model::repo_id "Industrial" "id_voomkiller") (&t) (&p) (&s) (&Vec::new ())
   assert! \-> text.contains "(attempt 2 of 4)"

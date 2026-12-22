@@ -123,7 +123,8 @@ export data Marker { export target String, export attempt u32, export human bool
   deriving (Debug, Clone, PartialEq, Eq, Default)
 
 -- A pull request whose head branch is equilibrium's. `head_owner` is the
--- owner of the head repository (the viewer's fork for a downstream repo).
+-- owner of the head repository (the viewer's fork for a downstream repo),
+-- `branch` its head branch (`equilibrium/update`, or a lane's).
 export data Pull
   { export number u64
   , export node String
@@ -131,6 +132,7 @@ export data Pull
   , export state PullState
   , export head_owner String
   , export head_sha String
+  , export branch String
   , export body String
   , export marker Option<Marker>
   , export ci Ci
@@ -159,6 +161,7 @@ export data Release { export tag String, export version Version, export commit S
 --   history   the default branch, newest first, back to the newest release's
 --             commit (exclusive) or a fixed depth;
 --   branch    the head of equilibrium's branch in this repository, if any;
+--   lanes     the head of each lane's branch here (lane.vlt): (branch, oid);
 --   pulls     equilibrium's pull requests here, newest first.
 export data Snapshot
   { export repo RepoId
@@ -170,6 +173,7 @@ export data Snapshot
   , export releases Vec<Release>
   , export history Vec<Commit>
   , export branch Option<String>
+  , export lanes Vec<(String, String)>
   , export pulls Vec<Pull>
   , export issue Option<Issue>
   }
@@ -183,9 +187,17 @@ file_of s path = s.files.iter () |> .find (\f -> f.0 == path) |> .map (\f -> f.1
 export latest : &Snapshot -> Option<Release>
 latest s = s.releases.iter () |> .max_by (\a b -> a.version.cmp (&b.version)) |> .cloned ()
 
--- equilibrium's newest pull request here.
+-- equilibrium's newest pull request here, on its own branch.
 export newest_pull : &Snapshot -> Option<Pull>
-newest_pull s = s.pulls.first () |> .cloned ()
+newest_pull s = newest_pull_on s crate::marker::BRANCH
+
+-- equilibrium's newest pull request on `branch` (a lane's, lane.vlt).
+export newest_pull_on : &Snapshot -> &str -> Option<Pull>
+newest_pull_on s branch = s.pulls.iter () |> .find (\p -> p.branch == branch) |> .cloned ()
+
+-- The observed head of a lane's branch.
+export lane_head : &Snapshot -> &str -> Option<String>
+lane_head s branch = s.lanes.iter () |> .find (\l -> l.0 == branch) |> .map (\l -> l.1.clone ())
 
 -- Everything one pass observed. `published` is the newest version each
 -- registry package has (key: `registry/package`); `unobserved` the members
@@ -220,7 +232,8 @@ export data Target { export hash String, export bumps Vec<Bump> }
 --               `head` (the default branch `base`'s commit); `branch` is the
 --               commit equilibrium's branch was observed at (the push lease);
 --               the branch is rewritten when the pull request moves to a new
---               target; `fork`: through the viewer's fork (downstream);
+--               target; `lane` the lane it is for ("" the repository's own,
+--               lane.vlt); `fork`: through the viewer's fork (downstream);
 --   ArmMerge    GitHub's auto-merge (squash) on a green pull request that is
 --               not armed: the fallback, since an owned Update arms it in
 --               the pass that pushes (GitHub refuses one it calls clean);
@@ -230,7 +243,7 @@ export data Target { export hash String, export bumps Vec<Bump> }
 --               tag already there is success), then `packages` published to
 --               their registries (opt-in; empty when publishing is off).
 export data Action
-  = Update { repo RepoId, base String, head String, branch Option<String>, target Target, fork bool, pull Option<Pull>, issue Option<Issue> }
+  = Update { repo RepoId, base String, head String, branch Option<String>, lane String, target Target, fork bool, pull Option<Pull>, issue Option<Issue> }
   | ArmMerge { repo RepoId, pull Pull }
   | Fix { repo RepoId, pull Pull, target Target, attempt u32 }
   | NeedsHuman { repo RepoId, pull Pull, why String }

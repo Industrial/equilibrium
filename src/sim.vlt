@@ -80,6 +80,7 @@ export data State
   , export limits Vec<(String, u64)>
   , export maintainers_merge bool
   , export calls Vec<String>
+  , export forks Vec<(String, Vec<(String, String)>)>
   }
   deriving (Debug, Clone, PartialEq, Eq, Default)
 
@@ -322,7 +323,7 @@ pull_of st r p =
     .to_vec ([Check { name = .to_string "test", url = "https://github.com/#{shown (&r.repo)}/actions/runs/1", job = Some 1 }])
   else
     Vec::new ()
-  Pull { number = p.number, node = node_of (&r.repo) p.number, url = "https://github.com/#{shown (&r.repo)}/pull/#{p.number}", state = p.state, head_owner = p.head_repo.owner.clone (), head_sha = sha, body = p.body.clone (), marker = None, ci, failing, auto_merge = p.auto_merge, labels = p.labels.clone (), merge_commit = p.merge_commit.clone () }
+  Pull { number = p.number, node = node_of (&r.repo) p.number, url = "https://github.com/#{shown (&r.repo)}/pull/#{p.number}", state = p.state, head_owner = p.head_repo.owner.clone (), head_sha = sha, branch = p.head_branch.clone (), body = p.body.clone (), marker = None, ci, failing, auto_merge = p.auto_merge, labels = p.labels.clone (), merge_commit = p.merge_commit.clone () }
 
 node_of : &RepoId -> u64 -> String
 node_of r n = "PR_#{r.owner}_#{r.name}_#{n}"
@@ -333,9 +334,10 @@ issue_of r = r.issues.iter () |> .rev () |> .find (\i -> i.open && (i.labels.ite
 snapshot_in : &State -> &SimRepo -> &[String] -> Snapshot
 snapshot_in st r paths =
   head = head_of r
-  mut pulls = r.pulls.iter () |> .filter (\p -> p.head_branch == BRANCH) |> .map (\p -> pull_of st r p) |> .collect : Vec<Pull>
+  mut pulls = r.pulls.iter () |> .filter (\p -> p.head_branch == BRANCH || p.head_branch.starts_with crate::lane::LANE_PREFIX) |> .map (\p -> pull_of st r p) |> .collect : Vec<Pull>
   pulls.reverse ()
-  Snapshot { repo = r.repo.clone (), permission = r.permission, archived = r.archived, default_branch = r.default_branch.clone (), head = head.oid.clone (), files = read_files (&head.files) paths, releases = r.releases.clone (), history = history_of r, branch = branch_of r BRANCH |> .map (\c -> c.oid), pulls, issue = issue_of r }
+  lanes = r.branches.iter () |> .filter (\b -> b.0.starts_with crate::lane::LANE_PREFIX) |> .map (\b -> (b.0.clone (), b.1.oid.clone ())) |> .collect : Vec<(String, String)>
+  Snapshot { repo = r.repo.clone (), permission = r.permission, archived = r.archived, default_branch = r.default_branch.clone (), head = head.oid.clone (), files = read_files (&head.files) paths, releases = r.releases.clone (), history = history_of r, branch = branch_of r BRANCH |> .map (\c -> c.oid), lanes, pulls, issue = issue_of r }
 
 -- What a snapshot reads, as the live forge does: the root manifests and lock
 -- files, and `paths`.
@@ -671,6 +673,11 @@ push_in st dir remote branch lease =
   (leased (&lease) (&current) (&remote) (&branch))?
   st.repos[i].branches.retain (\b -> b.0 != branch)
   st.repos[i].branches.push ((branch.clone (), head.clone ()))
+  -- Where the pushed head forked from the default branch: the work tree's
+  -- base, or (a fix on a pushed head) that head's own fork point.
+  base = st.worktrees[k].base.clone ()
+  fork = st.forks.iter () |> .find (\f -> f.0 == base.oid) |> .map (\f -> f.1.clone ()) |> .unwrap_or (base.files.clone ())
+  st.forks.push ((head.oid.clone (), fork))
   logged st ("push #{shown (&remote)} #{branch} #{head.oid}")
   Ok ()
 
@@ -772,11 +779,18 @@ maybe_merged st i k =
     merged st i k sha
   ()
 
--- The squash merge: the head's files become a new commit on the default branch.
+-- The squash merge: what the head changed since it forked from the default
+-- branch, applied to the default branch as it is now (as GitHub does), so
+-- two pull requests merged one after the other (lanes) both land.
 merged : &mut State -> usize -> usize -> String -> ()
 merged st i k sha =
   p = st.repos[i].pulls[k].clone ()
-  files = head_files st (&p) |> .unwrap_or_default
+  head = head_files st (&p) |> .unwrap_or_default
+  now = st.repos[i].commits.last () |> .map (\c -> c.files.clone ()) |> .unwrap_or_default
+  fork = st.forks.iter () |> .find (\f -> f.0 == sha) |> .map (\f -> f.1.clone ())
+  files = case fork of
+    None -> head
+    Some base -> squashed (&base) (&head) (&now)
   oid = fresh_oid st
   st.repos[i].commits.push (SimCommit { oid = oid.clone (), headline = "#{p.title} (##{p.number})", body = String::new (), files })
   st.repos[i].pulls[k].state := PullState::Merged
@@ -787,6 +801,32 @@ merged st i k sha =
   line = "merge #{shown (&st.repos[i].repo)} ##{p.number} #{oid}"
   logged st line
   ()
+
+-- `now` with the changes from `base` to `head` applied: each file the head
+-- added, changed or removed, and nothing else.
+export squashed : &[(String, String)] -> &[(String, String)] -> &[(String, String)] -> Vec<(String, String)>
+squashed base head now =
+  mut out = now.to_vec ()
+  for f in head
+    before = base.iter () |> .find (\b -> b.0 == f.0)
+    if before.map (\b -> &b.1) != Some (&f.1)
+      out.retain (\o -> o.0 != f.0)
+      out.push (f.clone ())
+  for b in base
+    if !(head.iter () |> .any (\f -> f.0 == b.0))
+      out.retain (\o -> o.0 != b.0)
+  out.sort ()
+  out
+
+#[cfg(test)]
+pair : &str -> &str -> (String, String)
+pair p t = (p.to_string (), t.to_string ())
+
+test "a squash merge applies the head's changes, not its whole tree"
+  base = .to_vec ([pair "a" "1", pair "b" "1", pair "gone" "x"])
+  head = .to_vec ([pair "a" "2", pair "b" "1"])
+  now = .to_vec ([pair "a" "1", pair "b" "3", pair "gone" "x", pair "new" "n"])
+  assert_eq! \-> squashed (&base) (&head) (&now) \-> .to_vec ([pair "a" "2", pair "b" "3", pair "new" "n"])
 
 head_files : &State -> &SimPull -> Option<Vec<(String, String)>>
 head_files st p =

@@ -24,7 +24,7 @@ export data AgentConfig
 -- One member repository, the manifests to read besides the ones found by
 -- convention, whether equilibrium releases it after a merge, and whether it
 -- then publishes its packages to their registries (publish.vlt; needs release).
-export data RepoConfig { export repo RepoId, export manifests Vec<String>, export release bool, export publish bool, export ignore Vec<String> }
+export data RepoConfig { export repo RepoId, export manifests Vec<String>, export release bool, export publish bool, export ignore Vec<String>, export split Vec<String> }
   deriving (Debug, Clone, PartialEq, Eq)
 
 -- Everything equilibrium.toml says, defaults filled in.
@@ -106,6 +106,14 @@ github = "Industrial/equilibrium"
 ignore = ["voltaic-driver", "voltaic-diag"]
 # Ours, but not released after a merge.
 release = false
+
+[[repo]]
+github = "Industrial/nixos-dotfiles"
+release = false
+# Each child directory of these is its own lane: its own branch
+# (equilibrium/update-<dir>), pull request and agent attempts. For a
+# repository of standalone projects (rust/tools/<tool>/Cargo.toml).
+split = ["rust/tools/*"]
 """
 
 problem : String -> EqError
@@ -318,7 +326,7 @@ git_table t =
 
 repo_of : &Table -> Result<RepoConfig, EqError>
 repo_of t =
-  known = ["github", "manifests", "release", "publish", "ignore"]
+  known = ["github", "manifests", "release", "publish", "ignore", "split"]
   (closed t "repo." (&known))?
   github = (t.get "github" |> .ok_or (problem (.to_string "every [[repo]] needs `github = \"owner/name\"`")))?
   name = (text_of github "repo." "github")?
@@ -327,9 +335,13 @@ repo_of t =
   release = (flag_or t "repo." "release" true)?
   publish = (flag_or t "repo." "publish" false)?
   ignore = (strings_or t "repo." "ignore" (Vec::new ()))?
+  split = (strings_or t "repo." "split" (Vec::new ()))?
+  for p in split.iter ()
+    if crate::lane::split_parent p |> .is_none ()
+      return Err (problem ("#{shown (&repo)}: `repo.split` patterns are `dir/*` (each child directory a lane), not #{p:?}"))
   if publish && !release
     return Err (problem ("#{shown (&repo)}: `repo.publish = true` needs `release = true` (equilibrium publishes after its own releases)"))
-  Ok (RepoConfig { repo, manifests, release, publish, ignore })
+  Ok (RepoConfig { repo, manifests, release, publish, ignore, split })
 
 -- Every [[repo]], each repository once.
 repos_of : Option<&Item> -> Result<Vec<RepoConfig>, EqError>
@@ -412,7 +424,7 @@ test "durations that are not"
 
 test "the smallest config takes every default"
   c = parse ONE |> .expect "parsed"
-  assert_eq! \-> c.repos \-> .to_vec ([RepoConfig { repo = repo_id "o" "a", manifests = Vec::new (), release = true, publish = false, ignore = Vec::new () }])
+  assert_eq! \-> c.repos \-> .to_vec ([RepoConfig { repo = repo_id "o" "a", manifests = Vec::new (), release = true, publish = false, ignore = Vec::new (), split = Vec::new () }])
   assert_eq! \-> c.agent \-> default_agent ()
   brief = "{brief}"
   assert_eq! \-> c.agent.command[2] \-> brief
@@ -425,7 +437,8 @@ test "the smallest config takes every default"
 
 test "the example parses and says what it shows"
   c = parse EXAMPLE |> .expect "the example parses"
-  assert_eq! \-> c.repos.len () \-> 2
+  assert_eq! \-> c.repos.len () \-> 3
+  assert_eq! \-> c.repos[2].split \-> .to_vec ([.to_string "rust/tools/*"])
   assert_eq! \-> c.repos[0].repo \-> repo_id "industrial" "id_effect"
   assert_eq! \-> c.repos[0].manifests \-> .to_vec ([.to_string "crates/id_effect/Cargo.toml"])
   assert! \-> c.repos[0].release && !(c.repos[1].release)
@@ -473,7 +486,7 @@ release = false
   assert_eq! \-> (c.agent.max_attempts, c.agent.concurrency) \-> (10, 1)
   assert_eq! \-> c.agent.timeout \-> Duration::from_secs 5400
   assert_eq! \-> (c.agent.max_files, c.agent.max_lines) \-> (300, 60000)
-  assert_eq! \-> c.repos \-> .to_vec ([RepoConfig { repo = repo_id "owner" "name", manifests = .to_vec ([.to_string "a/Cargo.toml", .to_string "b/package.json"]), release = false, publish = false, ignore = Vec::new () }])
+  assert_eq! \-> c.repos \-> .to_vec ([RepoConfig { repo = repo_id "owner" "name", manifests = .to_vec ([.to_string "a/Cargo.toml", .to_string "b/package.json"]), release = false, publish = false, ignore = Vec::new (), split = Vec::new () }])
 
 test "inline and dotted tables read like sections"
   text = "agent = { max_attempts = 1 }\nlimits.jobs = 9\n[[repo]]\ngithub = \"o/a\"\n"
@@ -487,6 +500,13 @@ test "unknown keys are refused, by name"
   assert! \-> config_error (&"[git]\nuser = \"x\"\n#{ONE}") |> .contains "unknown key `git.user`"
   assert! \-> config_error (&"#{ONE}branch = \"main\"\n") |> .contains "unknown key `repo.branch`"
   assert! \-> config_error (&"[extra]\n#{ONE}") |> .contains "unknown key `extra`"
+
+test "split: dir/* patterns only"
+  c = parse (&"[[repo]]\ngithub = \"o/a\"\nsplit = [\"rust/tools/*\"]\n") |> .expect "parsed"
+  assert_eq! \-> c.repos[0].split \-> .to_vec ([.to_string "rust/tools/*"])
+  assert! \-> config_error "[[repo]]\ngithub = \"o/a\"\nsplit = [\"rust/tools\"]\n" |> .contains "`repo.split` patterns are `dir/*`"
+  assert! \-> config_error "[[repo]]\ngithub = \"o/a\"\nsplit = [\"*\"]\n" |> .contains "`repo.split` patterns are `dir/*`"
+  assert! \-> config_error "[[repo]]\ngithub = \"o/a\"\nsplit = [\"a/**\"]\n" |> .contains "`repo.split` patterns are `dir/*`"
 
 test "repositories: required, owner/name, each once"
   assert! \-> config_error "label = \"x\"\n" |> .contains "at least one [[repo]]"
