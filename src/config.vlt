@@ -89,7 +89,9 @@ email = "equilibrium@users.noreply.github.com"
 # {{brief_file}} a file holding it.
 command = ["claude", "-p", "{{brief}}"]
 max_attempts = 3
-concurrency = 2
+# Agent sessions at once, across all repositories: a queue. A pass starts at
+# most this many fixes, oldest pull request first; the rest wait (queued).
+concurrency = 3
 timeout = "45m"
 # The most one session may change (files; lines added + removed). Raise them
 # for ports to a new major version that touch most of a repository.
@@ -263,7 +265,7 @@ pub default_agent : AgentConfig
 default_agent = AgentConfig {
   command = default_command (),
   max_attempts = 3,
-  concurrency = 2,
+  concurrency = 3,
   timeout = Duration::from_secs 2700,
   max_files = crate::fix::MAX_FILES,
   max_lines = crate::fix::MAX_LINES,
@@ -284,7 +286,7 @@ agent_table t =
   (check_command $ &command)?
   attempts     = (count_or t "agent." "max_attempts" 3 1 10)?
   max_attempts = ((u32::try_from attempts).map_err (\_ -> problem $ "`agent.max_attempts`".to_string ()))?
-  concurrency  = (size_or t "agent." "concurrency" 2 64)?
+  concurrency  = (size_or t "agent." "concurrency" 3 64)?
   timeout      = (duration_or t "agent." "timeout" "45m")?
   max_files    = (size_or t "agent." "max_files" 50 100000)?
   max_lines    = (count_or t "agent." "max_lines" crate::fix::MAX_LINES 1 10000000)?
@@ -587,6 +589,12 @@ test "the agent command runs something and is handed the brief"
   assert! \-> (config_error $ &"[agent]\ncommand = [\"claude\", \"-p\"]\n{ONE}").contains "must pass the brief"
   assert! \-> (config_error $ &"[agent]\ncommand = \"claude\"\n{ONE}").contains "list of strings"
   assert! \-> (parse $ &"[agent]\ncommand = [\"sh\", \"-c\", \"llm < {{brief_file}}\"]\n{ONE}").is_ok ()
+
+test "the agent queue holds three sessions unless told otherwise"
+  assert_eq! \-> (default_agent ()).concurrency \-> 3
+  c = (parse $ &"[agent]\nconcurrency = 5\n{ONE}").expect "parsed"
+  assert_eq! \-> c.agent.concurrency \-> 5
+  assert! \-> (config_error $ &"[agent]\nconcurrency = 65\n{ONE}").contains "`agent.concurrency` must be between 1 and 64"
 
 test "numbers in range"
   assert! \-> (config_error $ &"[agent]\nmax_attempts = 0\n{ONE}").contains "`agent.max_attempts` must be between 1 and 10, not 0"

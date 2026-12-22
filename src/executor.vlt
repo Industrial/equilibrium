@@ -17,7 +17,7 @@
 import std::sync::Arc
 import std::time::Duration
 
-import id_effect::{Concurrency, Effect, HNil, Never, acquire_use_release, effect, for_each_par, sleep, succeed}
+import id_effect::{Concurrency, Effect, HNil, Never, Semaphore, acquire_use_release, effect, for_each_par, sleep, succeed}
 
 import crate::caps::{ForgeReader, Lease, Opened, PullDraft, RegistryTool, WriteCaps}
 import crate::eco::{edit, lock_files_for, relock}
@@ -111,8 +111,25 @@ by_repo actions =
     | _                                                                = out.push ([a].to_vec ())
   out
 
+-- One repository's actions: everything but its agent fixes one after another,
+-- then its fixes side by side (the planner has capped them at the agent
+-- queue's size, and the agent semaphore bounds the sessions). The fixes share
+-- the repository's bare mirror, so the steps that touch it (checkout, push,
+-- discard) take this repository's `lock` in turn; the sessions, which take
+-- the time, do not.
 in_turn : WriteCaps -> ForgeReader -> RegistryTool -> Exec -> Vec Action -> Effect (Vec Outcome) Never HNil
-in_turn caps reader reg ex group = for_each_par group (move \a -> settled (ex.metrics.clone ()) (a.clone ()) $ (perform (caps.clone ()) (reader.clone ()) (reg.clone ()) (ex.clone ()) $ a.clone ()).with_span_attrs "dependee" (spanned $ &a)) Concurrency::Sequential
+in_turn caps reader reg ex group =
+  lock   = Semaphore::new 1
+  fixes  = ((group.iter ().filter (\a -> a is Action::Fix { .. })).cloned ()).collect () : Vec Action
+  others = ((group.into_iter ().filter (\a -> !(a is Action::Fix { .. })))).collect () : Vec Action
+  width  = fixes.len ().max 1
+  (c1, r1, g1, e1, l1) = (caps.clone (), reader.clone (), reg.clone (), ex.clone (), lock.clone ())
+  first  = for_each_par others (move \a -> one (c1.clone ()) (r1.clone ()) (g1.clone ()) (e1.clone ()) (l1.clone ()) a) Concurrency::Sequential
+  first.flat_map (move \done -> (for_each_par fixes (move \a -> one (caps.clone ()) (reader.clone ()) (reg.clone ()) (ex.clone ()) (lock.clone ()) a) (Concurrency::Bounded width)).map (move \fixed -> [done, fixed].concat ()))
+
+-- One action, its outcome counted.
+one : WriteCaps -> ForgeReader -> RegistryTool -> Exec -> Semaphore -> Action -> Effect Outcome Never HNil
+one caps reader reg ex lock a = settled (ex.metrics.clone ()) (a.clone ()) $ (perform caps reader reg ex lock $ a.clone ()).with_span_attrs "dependee" (spanned $ &a)
 
 settled : Metrics -> Action -> Effect String EqError HNil -> Effect Outcome Never HNil
 settled m a eff = (eff.exit ().map (move \exit -> outcome_of (&a) $ exit.into_result ())).flat_map (move \o -> counted_outcome m o)
@@ -141,8 +158,8 @@ failed_with cause =
   | cause.fail_option () is Some e = Failed $ e.to_string ()
   | cause.fail_option () is None   = Bug shown_cause
 
-perform : WriteCaps -> ForgeReader -> RegistryTool -> Exec -> Action -> Effect String EqError HNil
-perform caps reader _reg ex a =
+perform : WriteCaps -> ForgeReader -> RegistryTool -> Exec -> Semaphore -> Action -> Effect String EqError HNil
+perform caps reader _reg ex lock a =
   | a is Action::Update { repo, base, head, branch, lane, target, fork, pull, issue } = updated caps ex (Job {
     repo,
     base,
@@ -155,7 +172,7 @@ perform caps reader _reg ex a =
     issue,
   })
   | a is Action::ArmMerge { repo, pull }                                        = armed caps ex repo pull
-  | a is Action::Fix { repo, pull, target, attempt }                            = fixed caps reader ex repo pull target attempt
+  | a is Action::Fix { repo, pull, target, attempt }                            = fixed caps reader ex (Fixing { repo, pull, attempt, lock }) target
   | a is Action::NeedsHuman { repo, pull, why }                                 = handed caps ex repo pull why
   | a is Action::Tag { repo, tag, commit, .. }                                  = tagged caps ex repo tag commit
   | a is Action::PrepareRelease { repo, base, head, branch, version, previous, manifests, packages, target, pull, notes } = release_prepared caps ex (Prep {
@@ -194,6 +211,20 @@ in_worktree caps ex repo rev dir body =
   call    = Arc::new $ move \-> fresh_checkout (git.clone ()) (repo.clone ()) (rev.clone ()) $ d.clone ()
   acquire = (networked caps ex call).map (move \_u -> dir)
   acquire_use_release acquire body (move \d _kind -> done.0.discard d)
+
+-- `in_worktree` for one of a repository's side-by-side fixes: the checkout
+-- (a fetch into the shared mirror and a `worktree add`) and the discard (a
+-- `worktree remove` and prune) take the repository's `lock`, so two fixes
+-- never race on its mirror; the body (the agent session) runs unlocked.
+in_worktree_locked : given <A: Send + 'static> WriteCaps -> Exec -> Semaphore -> RepoId -> String -> String -> (impl FnOnce(String) -> Effect A EqError HNil + Send + 'static) -> Effect A EqError HNil
+in_worktree_locked caps ex lock repo rev dir body =
+  git     = caps.git.clone ()
+  done    = caps.git.clone ()
+  d       = dir.clone ()
+  l2      = lock.clone ()
+  call    = Arc::new $ move \-> fresh_checkout (git.clone ()) (repo.clone ()) (rev.clone ()) $ d.clone ()
+  acquire = (lock.with_permit (networked caps ex call)).map (move \_u -> dir)
+  acquire_use_release acquire body (move \d _kind -> l2.with_permit (done.0.discard d))
 
 -- A checkout into a directory cleared first (a retried attempt may have left
 -- one behind).
@@ -547,17 +578,28 @@ log_of reader repo job =
   name = job.0.clone ()
   ((reader.0.log_tail repo job.1).map (move \text -> Some (name, text))).catch (\_e -> succeed None)
 
+-- One agent fix to make: the repository, its pull request, which attempt, and
+-- the repository's lock (`in_turn`) for the steps that touch its mirror.
+@derive Clone
+pub data Fixing
+  pub repo    RepoId
+  pub pull    Pull
+  pub attempt u32
+  pub lock    Semaphore
+
 -- One agent attempt in a work tree of the pull request's head: the session,
 -- the guard, and — when the guard passes — the fix committed and pushed.
 -- Whatever happens, the attempt is spent (written into the marker).
-fixed : WriteCaps -> ForgeReader -> Exec -> RepoId -> Pull -> Target -> u32 -> Effect String EqError HNil
-fixed caps reader ex repo p t attempt = effect!
+fixed : WriteCaps -> ForgeReader -> Exec -> Fixing -> Target -> Effect String EqError HNil
+fixed caps reader ex job t = effect!
+  let Fixing { repo, pull: p, attempt, lock } = job.clone();
   let logs = ~logs_of(reader.clone(), repo.clone(), p.clone()).widen::<EqError>();
   let briefing = Briefing { attempt, max: ex.max_attempts, limit: ex.agent_timeout, limits: ex.guard_limits };
   let text = brief(&repo, &t, &p, &briefing, &logs);
-  let dir = work_dir(&ex.work, &repo, &format!("fix-{attempt}"));
-  let (c, e, r, pp) = (caps.clone(), ex.clone(), repo.clone(), p.clone());
-  let verdict = ~in_worktree(caps.clone(), ex.clone(), repo.clone(), p.head_sha.clone(), dir, move |d| attempted(c, e, r, pp, attempt, text, d));
+  // One work tree per pull request and attempt: a repository's fixes run side by side.
+  let dir = work_dir(&ex.work, &repo, &format!("fix-{}-{attempt}", p.number));
+  let (c, e, j) = (caps.clone(), ex.clone(), job.clone());
+  let verdict = ~in_worktree_locked(caps.clone(), ex.clone(), lock.clone(), repo.clone(), p.head_sha.clone(), dir, move |d| attempted(c, e, j, text, d));
   let f = caps.forge.clone();
   let (r2, n, body) = (repo.clone(), p.number, marked(&p, attempt, false));
   ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.edit_body(r2.clone(), n, body.clone())));
@@ -574,8 +616,9 @@ fixed caps reader ex repo p t attempt = effect!
 -- redo the same first stretch and be cut off at the same place. CI judges
 -- the pushed head like any other, and auto-merge never merges it red. A
 -- session that fails any other way keeps nothing.
-attempted : WriteCaps -> Exec -> RepoId -> Pull -> u32 -> String -> String -> Effect (Result String EqError) EqError HNil
-attempted caps ex repo p attempt text dir = effect!
+attempted : WriteCaps -> Exec -> Fixing -> String -> String -> Effect (Result String EqError) EqError HNil
+attempted caps ex job text dir = effect!
+  let Fixing { repo, pull: p, attempt, lock } = job;
   let session = ~caps.bounds.agent.with_permit(caps.agent.0.session(text, dir.clone(), ex.agent_timeout)).exit::<EqError>();
   let ended = match session.into_result() {
     Ok(()) => None,
@@ -593,7 +636,7 @@ attempted caps ex repo p attempt text dir = effect!
           ~caps.git.0.commit(dir.clone(), fix_message(attempt, unfinished.as_deref()));
           let g = caps.git.clone();
           let (d, r, sha, b) = (dir.clone(), repo.clone(), p.head_sha.clone(), p.branch.clone());
-          ~networked(caps.clone(), ex.clone(), Arc::new(move || g.0.push(d.clone(), r.clone(), b.clone(), Lease::At(sha.clone()))));
+          ~lock.with_permit(networked(caps.clone(), ex.clone(), Arc::new(move || g.0.push(d.clone(), r.clone(), b.clone(), Lease::At(sha.clone())))));
           match unfinished {
             None => Ok(format!("{} file(s) changed and pushed", changes.len())),
             Some(why) => Ok(format!("{why}; its unfinished work ({} file(s)) pushed for the next attempt", changes.len())),

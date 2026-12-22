@@ -43,10 +43,41 @@ const PULLS : &str = "pullRequests(headRefName: \"equilibrium/update\", first: 1
 const RELEASE_REF : &str = "releaseBranch: ref(qualifiedName: \"refs/heads/equilibrium/release\") {{ target {{ oid }} }}"
 const RELEASE_PULLS : &str = "releasePulls: pullRequests(headRefName: \"equilibrium/release\", first: 5, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ number id url state body headRepositoryOwner {{ login }} headRefName headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }} }} }}"
 
--- Every lane's branch (lane.vlt) and its pull requests, newest first: one
--- field, whatever the lanes are (a branch named `equilibrium/lane/…` is
--- one). Same pull request fields as PULLS.
-const LANES : &str = "lanes: refs(refPrefix: \"refs/heads/equilibrium/lane/\", first: 100) {{ nodes {{ name target {{ oid }} associatedPullRequests(first: 5, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ number id url state body headRepositoryOwner {{ login }} headRefName headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }} }} }} }} }}"
+-- Every lane's branch (lane.vlt) with its head: the push lease. Not its pull
+-- requests: GitHub's `Ref.associatedPullRequests` answers nothing for these
+-- refs (seen live on nixos-dotfiles: 0 for each of 31 lanes with an open pull
+-- request), so `pulls_query` asks for them by head name.
+const LANES : &str = "lanes: refs(refPrefix: \"refs/heads/equilibrium/lane/\", first: 100) {{ nodes {{ name target {{ oid }} }} }}"
+
+-- The fields of a pull request, as PULLS asks for them.
+const PULL_FIELDS : &str = "number id url state body headRepositoryOwner {{ login }} headRefName headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }}"
+
+-- One query: the pull requests whose head is each of `branches` (`p0`, `p1`,
+-- …), newest first, in this repository.
+pub pulls_query : &[String] -> String
+pulls_query branches =
+  mut fields = String::new ()
+  mut it = (branches.iter ().enumerate ()).into_iter ()
+  loop
+    Some e = it.next () else break
+    (i, b) = e
+    head  = quoted b
+    field = "p{i}: pullRequests(headRefName: {head}, first: 5, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ {PULL_FIELDS} }} }} "
+    fields.push_str (&field)
+  "query($owner: String!, $name: String!) {{ rateLimit {{ cost remaining }} repository(owner: $owner, name: $name) {{ {fields}}} }}"
+
+-- The pull requests `pulls_query` found, branch by branch.
+pub decode_pulls : &RepoId -> &[String] -> &str -> Result (Vec Pull) EqError
+decode_pulls repo branches body =
+  doc       = (json_of body)?
+  r         = (((doc.pointer "/data/repository").filter (\x -> !(x.is_null ()))).ok_or (Repo "{shown repo}: no such repository"))?
+  mut pulls = Vec::new ()
+  mut it = (0 .. branches.len ()).into_iter ()
+  loop
+    Some i = it.next () else break
+    ptr = "/p{i}/nodes"
+    pulls.extend ((nodes_at r (&ptr)).iter ().map (\n -> pull_of n))
+  Ok pulls
 
 -- The paths a snapshot reads: the root files, then `paths`, each once.
 pub snapshot_paths : &[String] -> Vec String
@@ -463,10 +494,6 @@ decode_snapshot repo paths body =
     -- `refs(refPrefix:)` names a ref without its prefix.
     branch = "{crate::lane::LANE_PREFIX}{text_of l "name"}"
     lanes.push (branch, text_at l "/target/oid")
-    mut it1 = (nodes_at l "/associatedPullRequests/nodes").iter ().into_iter ()
-    loop
-      Some n = it1.next () else break
-      pulls.push $ pull_of n
   issue    = (nodes_at r "/issues/nodes").first ().map (\n -> issue_of n)
   Ok (Snapshot {
     repo = repo.clone (),

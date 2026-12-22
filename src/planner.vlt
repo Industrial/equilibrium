@@ -56,6 +56,7 @@ pub data Member
 @derive Debug Clone PartialEq Eq
 pub data Settings
   pub max_attempts u32
+  pub concurrency  usize
 
 -- What the planner derived from the world, for `status` as much as for `plan`.
 --   behind   (dependee, dependency, dep, pinned → newest) for every edge behind;
@@ -564,6 +565,59 @@ decide_observed a w st stuck m s =
   | stuck.contains (&m.repo) = none ()
   | _                        = decide_member a w st m $ &s
 
+-- One repository's fixes waiting in the agent queue: (attempts spent, pull
+-- number, index in the plan's actions).
+data InLine
+  repo  RepoId
+  fixes (Vec (u32, u64, usize))
+
+-- The agent queue (`[agent] concurrency`): at most `cap` fixes per pass, the
+-- rest noted Queued with their place in line. The fewest attempts spent first,
+-- then the oldest pull request
+-- (a fix that waited goes before another round on the same one), within a
+-- repository; repositories in turn (plan order, which is member
+-- order), so one repository's many lanes cannot starve another's fix. A
+-- queued fix is planned again next pass, when the ones ahead have run.
+pub queue : Vec Action -> usize -> (Vec Action, Vec Note)
+queue actions cap =
+  mut groups : Vec InLine = Vec::new ()
+  mut it = (actions.iter ().enumerate ()).into_iter ()
+  loop
+    Some e = it.next () else break
+    (i, a) = e
+    | a is Action::Fix { repo, pull, attempt, .. } =
+      | (groups.iter ().position (\g -> &g.repo == repo)) is Some k    = groups[k].fixes.push (*attempt, pull.number, i)
+      | _                                                           = groups.push (InLine { repo = repo.clone (), fixes = [(*attempt, pull.number, i)].to_vec () })
+  mut it1 = groups.iter_mut ().into_iter ()
+  loop
+    Some g = it1.next () else break
+    g.fixes.sort ()
+  mut order : Vec (RepoId, u64, usize) = Vec::new ()
+  mut round = 0 : usize
+  loop
+    mut more = false
+    mut it2 = groups.iter ().into_iter ()
+    loop
+      Some g = it2.next () else break
+      | round < g.fixes.len () =
+        order.push (g.repo.clone (), g.fixes[round].1, g.fixes[round].2)
+        more := true
+    | !more = break
+    round := round + 1
+  kept      = ((order.iter ().take cap).map (\o -> o.2)).collect () : Vec usize
+  mut notes = Vec::new ()
+  mut it3 = ((order.iter ().enumerate ()).skip cap).into_iter ()
+  loop
+    Some e = it3.next () else break
+    (rank, o) = e
+    notes.push (Note::Queued {
+      repo = o.0.clone (),
+      pull = o.1,
+      position = rank + 1,
+    })
+  out = ((actions.into_iter ().enumerate ()).filter (\e -> !(e.1 is Action::Fix { .. }) || kept.contains (&e.0))).map (\e -> e.1)
+  (out.collect (), notes)
+
 -- One pass's plan.
 pub plan : &[Member] -> &World -> &Settings -> Plan
 plan members w st =
@@ -591,7 +645,89 @@ plan members w st =
       repo = u.0.clone (),
       why = u.1.clone (),
     })
+  queued = queue actions st.concurrency
+  notes.extend queued.1
   Plan {
-    actions,
+    actions = queued.0,
     notes,
   }
+
+-- ------------------------------------------------------------ tests
+
+@cfg test
+pull_numbered : u64 -> Pull
+pull_numbered n = Pull {
+  number = n,
+  node = String::new (),
+  url = String::new (),
+  state = PullState::Open,
+  head_owner = "o".to_string (),
+  head_sha = "s".to_string (),
+  branch = crate::marker::BRANCH.to_string (),
+  body = String::new (),
+  marker = None,
+  ci = Ci::Failing,
+  failing = Vec::new (),
+  auto_merge = false,
+  labels = Vec::new (),
+  merge_commit = None,
+}
+
+@cfg test
+fix_of : &str -> u64 -> u32 -> Action
+fix_of name n attempt = Action::Fix {
+  repo = crate::model::repo_id "o" name,
+  pull = pull_numbered n,
+  target = crate::marker::target_of $ Vec::new (),
+  attempt,
+}
+
+@cfg test
+fixed_pulls : &[Action] -> Vec (String, u64)
+fixed_pulls actions = (actions.iter ().filter_map (\a -> fix_key a)).collect ()
+
+@cfg test
+fix_key : &Action -> Option (String, u64)
+fix_key a =
+  | a is Action::Fix { repo, pull, .. } = Some (repo.name.clone (), pull.number)
+  | _                                   = None
+
+@cfg test
+queued_pulls : &[Note] -> Vec (String, u64, usize)
+queued_pulls notes = (notes.iter ().filter_map (\n -> queued_key n)).collect ()
+
+@cfg test
+queued_key : &Note -> Option (String, u64, usize)
+queued_key n =
+  | n is Note::Queued { repo, pull, position } = Some (repo.name.clone (), *pull, *position)
+  | _                                          = None
+
+test "the agent queue: at most the cap, fewest attempts then oldest first, repositories in turn"
+  arm     = Action::ArmMerge {
+    repo = crate::model::repo_id "o" "z",
+    pull = pull_numbered 1,
+  }
+  actions = [fix_of "a" 5 1, fix_of "a" 2 1, arm.clone (), fix_of "b" 9 1, fix_of "a" 7 1, fix_of "c" 1 1].to_vec ()
+  out     = queue actions 3
+  -- round one takes each repository's oldest: a#2, b#9, c#1
+  assert_eq! \-> fixed_pulls (&out.0) \-> [("a".to_string (), 2), ("b".to_string (), 9), ("c".to_string (), 1)].to_vec ()
+  -- everything that is not a fix passes through
+  assert! \-> out.0.contains (&arm)
+  assert_eq! \-> queued_pulls (&out.1) \-> [("a".to_string (), 5, 4), ("a".to_string (), 7, 5)].to_vec ()
+  assert_eq! \-> (crate::report::note_text $ &out.1[0]) \-> "o/a#5: queued for an agent (4th)"
+
+test "the agent queue: a fix that waited goes before another round on a fix that ran"
+  actions = [fix_of "a" 1 2, fix_of "a" 2 2, fix_of "a" 3 1, fix_of "a" 4 1].to_vec ()
+  out     = queue actions 2
+  assert_eq! \-> fixed_pulls (&out.0) \-> [("a".to_string (), 3), ("a".to_string (), 4)].to_vec ()
+  assert_eq! \-> queued_pulls (&out.1) \-> [("a".to_string (), 1, 3), ("a".to_string (), 2, 4)].to_vec ()
+
+test "the agent queue: under the cap nothing waits"
+  actions = [fix_of "a" 1 1, fix_of "b" 2 1].to_vec ()
+  out     = queue (actions.clone ()) 3
+  assert_eq! \-> out.0 \-> actions
+  assert! \-> out.1.is_empty ()
+
+test "ordinals"
+  shown = ([1, 2, 3, 4, 11, 12, 13, 21, 22, 101, 111].into_iter ().map (\n -> crate::report::ordinal n)).collect () : Vec String
+  assert_eq! \-> shown.join " " \-> "1st 2nd 3rd 4th 11th 12th 13th 21st 22nd 101st 111th"

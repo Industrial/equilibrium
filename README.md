@@ -31,10 +31,13 @@ cascades to the next hop. It repeats until nothing is behind: **equilibrium**.
   (never while CI is red). A later pass on a green, unarmed pull request arms
   it as a fallback; GitHub refuses that for one it calls clean, and such a
   pull request is left open, not merged from here.
-- **Bounded.** GitHub mutations one at a time, LLM sessions `agent.concurrency`
-  at a time with attempt and time limits (the whole process group is killed);
-  when attempts run out, the pull request is labelled `equilibrium:needs-human`
-  once.
+- **Bounded.** GitHub mutations one at a time. LLM sessions are a queue:
+  at most `agent.concurrency` (default 3) at once across all repositories and
+  at most that many started per pass, the fix with the fewest attempts spent
+  (then the oldest pull request) first and repositories in turn; the rest are
+  noted `queued for an agent (4th)` and wait for a later pass. Each session has
+  attempt and time limits (the whole process group is killed); when attempts
+  run out, the pull request is labelled `equilibrium:needs-human` once.
 
 ## Usage
 
@@ -71,7 +74,7 @@ interval = "10m"           # watch
 [agent]                    # the LLM CLI for red CI; {brief} or {brief_file}
 command      = ["claude", "-p", "{brief}"]
 max_attempts = 3
-concurrency  = 2
+concurrency  = 3           # agent sessions at once: a queue (see Bounded)
 timeout      = "45m"
 max_files    = 50          # the diff guard: the most one session may change
 max_lines    = 2000        # (lines added + removed); raise both for major-version ports
@@ -135,8 +138,11 @@ workspace members are, with its own branch (`equilibrium/lane/rust/tools/vci`),
 pull request, marker, agent attempts and `needs-human`. A lane waits only on
 the dependencies its own manifests name, so one tool's port neither waits for
 nor blocks another's, and the root manifests keep `equilibrium/update` and the
-tracking issue. A repository's actions run one after another (they share its
-mirror); repositories still run side by side. Lanes apply where equilibrium can
+tracking issue. A lane's pull requests are looked up by their head name
+(`equilibrium/lane/<dir>`; GitHub's refs do not name them). A repository's
+actions run one after another, except its agent fixes, which run side by side
+and take turns only for the steps that touch the shared mirror (checkout, push,
+clean-up); repositories still run side by side. Lanes apply where equilibrium can
 push: a fork gets the one pull request.
 
 ### The agent
