@@ -1,0 +1,47 @@
+name: release
+
+# On a tag vX.Y.Z pushed to this repository (by equilibrium after its release pull
+# request merged, Industrial/equilibrium#13, or by a person): check the tag against
+# Cargo.toml's version, then create the GitHub Release for it. equilibrium only
+# pushes the tag; every repository creates its own Release (owner, 2026-12-22).
+# Tags are not signed. Nothing is published to a registry: equilibrium is consumed
+# as a flake (github:Industrial/equilibrium/vX.Y.Z).
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is Cargo.toml's version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::$TAG is not Cargo.toml's version v$version"
+            exit 1
+          fi
+      - name: The GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$TAG is released already"
+            exit 0
+          fi
+          gh release create "$TAG" --verify-tag --title "equilibrium ${TAG#v}" --generate-notes --repo "$GITHUB_REPOSITORY"
