@@ -66,7 +66,7 @@ registry_site text path key package item =
 git_site : &str -> &str -> &str -> &dyn TableLike -> &str -> Option Site
 git_site text path key t url =
   repo  = (github_repo url)?
-  item  = ((t.get "tag").or (t.get "rev").or (t.get "branch"))?
+  item  = (((t.get "tag").or (t.get "rev")).or (t.get "branch"))?
   found = (item_site text item)?
   source = Git {
     repo,
@@ -118,7 +118,7 @@ locked files manifest package requirement =
 package_for : &Item -> &str -> String
 package_for root key =
   mut found = key.to_string ()
-  mut it = dep_tables root.into_iter ()
+  mut it = (dep_tables root).into_iter ()
   loop
     Some t = it.next () else break
     renamed = ((t.get key).and_then (\i -> i.get "package")).and_then (\p -> p.as_str ())
@@ -137,7 +137,7 @@ relock files manifest names =
       | parse_toml (&text) is Ok doc = (names.iter ().map (\n -> package_for (doc.as_item ()) n)).collect ()
       | parse_toml (&text) is Err _  = names
     mut c = cmd "cargo" (&["update"])
-    mut it = unique packages.into_iter ()
+    mut it = (unique packages).into_iter ()
     loop
       Some p = it.next () else break
       c.args.push ("-p".to_string ())

@@ -80,7 +80,7 @@ default_cache =
   "{base}/equilibrium"
 
 token : Option String
-token = (std::env::var "GH_TOKEN").ok ().or ((std::env::var "GITHUB_TOKEN").ok ().filter) (\t -> !t.is_empty ())
+token = ((std::env::var "GH_TOKEN").ok ().or ((std::env::var "GITHUB_TOKEN").ok ())).filter (\t -> !t.is_empty ())
 
 forge_of : &Config -> crate::forge::Live
 forge_of c = crate::forge::Live {

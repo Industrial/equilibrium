@@ -77,7 +77,7 @@ published_by members snapshots =
   loop
     Some s = it.next () else break
     | is_member members $ &s.repo =
-      mut it1 = packages_of s.into_iter ()
+      mut it1 = (packages_of s).into_iter ()
       loop
         Some p = it1.next () else break
         out.push (s.repo.clone (), p)
@@ -153,7 +153,7 @@ wanted members snapshots =
     | &e.dep.source is Source::Registry { registry, package, .. } =
       key = (registry.clone (), package.clone ())
       | !out.contains (&key) = out.push key
-  mut it = publishing members snapshots.into_iter ()
+  mut it = (publishing members snapshots).into_iter ()
   loop
     Some p = it.next () else break
     key = (p.package.registry.clone (), p.package.name.clone ())
@@ -236,7 +236,7 @@ node_settled members w g behind done r =
 pub settled_of : &[Member] -> &World -> &Graph -> &[(Edge, semver::Version)] -> Vec RepoId
 settled_of members w g behind =
   mut done : Vec RepoId = Vec::new ()
-  mut it = waves g.into_iter ()
+  mut it = (waves g).into_iter ()
   loop
     Some wave = it.next () else break
     mut it1 = wave.into_iter ()

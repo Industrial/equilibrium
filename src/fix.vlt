@@ -207,7 +207,7 @@ test "the brief names the upstream release once per tag, its guide, the limits a
     hash = "aa".to_string (),
     bumps = [bump_of "voltaic-driver" "voltaic" (Version::new 3 0 0), bump_of "voltaic-diag" "voltaic" $ Version::new 3 0 0, bump_of "id_effect" "id_effect" $ Version::new 2 1 0].to_vec (),
   }
-  assert_eq! \-> (upstream $ &t.bumps).len \-> 2
+  assert_eq! \-> (upstream $ &t.bumps).len () \-> 2
   p = crate::model::Pull {
     number = 7,
     node = String::new (),
@@ -236,7 +236,7 @@ test "the brief names the upstream release once per tag, its guide, the limits a
   assert! \-> text.contains "(attempt 2 of 4)"
   assert! \-> text.contains "voltaic-driver (Cargo.toml): 2.0.0 → 3.0.0 — **breaking (semver)**"
   assert! \-> text.contains "https://github.com/industrial/voltaic/releases/tag/v3.0.0"
-  assert_eq! \-> (text.matches "releases/tag/v3.0.0").count \-> 1
+  assert_eq! \-> (text.matches "releases/tag/v3.0.0").count () \-> 1
   assert! \-> text.contains "migration guide"
   assert! \-> text.contains "AGENTS.md"
   assert! \-> text.contains "continue from it"

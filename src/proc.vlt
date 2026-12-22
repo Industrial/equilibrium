@@ -9,129 +9,132 @@
 -- own `env`. Each stream keeps its last MiB. Live children need tokio's IO
 -- driver: tests run them on `Runtime::global () |> .block_on`, never `run_test`.
 
-import crate::error::EqError
-import crate::run::{Cmd, Ran, Runner, Runners, shown}
-import id_effect::{Effect, HNil, succeed}
 import std::process::Stdio
 import std::sync::{Arc, Mutex}
 import std::time::Duration
 
+import id_effect::{Effect, HNil, succeed}
+
+import crate::error::EqError
+import crate::run::{Cmd, Ran, Runner, Runners, shown}
+
 -- The variables a child gets from equilibrium's environment by default. No
 -- token is ever among them: a `Cmd` that needs one (gh, git) adds it itself.
-export const DEFAULT_ENV : [&str; 17] = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "SSH_AUTH_SOCK", "NIX_PATH", "NIX_REMOTE", "NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "CARGO_HOME", "RUSTUP_HOME"]
+pub const DEFAULT_ENV : [&str; 17] = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "SSH_AUTH_SOCK", "NIX_PATH", "NIX_REMOTE", "NIX_SSL_CERT_FILE", "SSL_CERT_FILE", "CARGO_HOME", "RUSTUP_HOME"]
 
 -- DEFAULT_ENV as the argument `live` takes.
-export default_env : Vec<String>
-default_env = DEFAULT_ENV.iter () |> .map (\s -> s.to_string ()) |> .collect
+pub default_env : Vec String
+default_env = (DEFAULT_ENV.iter ().map (\s -> s.to_string ())).collect ()
 
 -- The most each stream keeps: its last MiB.
-export const OUTPUT_CAP : usize = 1048576
+pub const OUTPUT_CAP : usize = 1048576
 
 -- The live runner; `pass` names the variables passed through.
-export data Live { pass Vec<String> }
+pub data Live
+  pass (Vec String)
 
 -- The allowlisted variables that are set in this process, read now.
-passed : &[String] -> Vec<(String, String)>
-passed names =
-  names.iter () |> .filter_map (\n -> std::env::var (n) |> .ok |> .map (\v -> (n.clone (), v))) |> .collect
+passed : &[String] -> Vec (String, String)
+passed names = (names.iter ().filter_map (\n -> (std::env::var n).ok ().map (\v -> (n.clone (), v)))).collect ()
 
 -- A duration as seconds, for messages: `30s`, `0.5s`.
-export seconds : Duration -> String
-seconds d = "#{d.as_secs_f64 ()}s"
+pub seconds : Duration -> String
+seconds d = "{d.as_secs_f64 ()}s"
 
 instance Runner Live
-  run : &self -> Cmd -> Effect<Ran, EqError, HNil>
-  run self c =
-    env = passed (&self.pass)
-    case c.timeout of
-      None -> spawn_live c env OUTPUT_CAP
-      Some limit ->
-        what = shown (&c)
-        spawn_live c env OUTPUT_CAP |> .timeout_fail limit (move \-> EqError::Transient ("#{what} timed out after #{seconds limit}"))
+  run : &Self -> Cmd -> Effect Ran EqError HNil
+  run it c =
+    env = passed $ &it.pass
+    | c.timeout is None       = spawn_live c env OUTPUT_CAP
+    | c.timeout is Some limit =
+      what = shown $ &c
+      (spawn_live c env OUTPUT_CAP).timeout_fail limit (move \-> EqError::Transient "{what} timed out after {seconds limit}")
 
 -- The live runner, passing the variables named in `pass` (see DEFAULT_ENV).
-export live : Vec<String> -> Runners
-live pass = Runners (Arc::new (Live { pass }))
+pub live : Vec String -> Runners
+live pass = Runners $ Arc::new (Live {
+  pass,
+})
 
 rust """
   /// Kills the child's whole process group when dropped armed: the future
   /// was dropped (a timeout, an interrupt) before the child was done.
-  struct GroupGuard {
+  struct GroupGuard {{
       pgid: Option<i32>,
-  }
+  }}
 
-  impl Drop for GroupGuard {
-      fn drop(&mut self) {
-          if let Some(pgid) = self.pgid.filter(|p| *p > 0) {
+  impl Drop for GroupGuard {{
+      fn drop(&mut self) {{
+          if let Some(pgid) = self.pgid.filter(|p| *p > 0) {{
               // SAFETY: killpg takes plain integers; a group already gone is ESRCH.
-              unsafe {
+              unsafe {{
                   libc::killpg(pgid, libc::SIGKILL);
-              }
-          }
-      }
-  }
+              }}
+          }}
+      }}
+  }}
 
   /// Both futures to completion, polled together (tokio's `join!` needs a
   /// feature this crate does not enable).
-  async fn both<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {
+  async fn both<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {{
       use std::task::Poll;
       let mut a = std::pin::pin!(a);
       let mut b = std::pin::pin!(b);
       let (mut ra, mut rb) = (None, None);
-      std::future::poll_fn(move |cx| {
-          if ra.is_none() {
-              if let Poll::Ready(v) = a.as_mut().poll(cx) {
+      std::future::poll_fn(move |cx| {{
+          if ra.is_none() {{
+              if let Poll::Ready(v) = a.as_mut().poll(cx) {{
                   ra = Some(v);
-              }
-          }
-          if rb.is_none() {
-              if let Poll::Ready(v) = b.as_mut().poll(cx) {
+              }}
+          }}
+          if rb.is_none() {{
+              if let Poll::Ready(v) = b.as_mut().poll(cx) {{
                   rb = Some(v);
-              }
-          }
-          match (ra.take(), rb.take()) {
+              }}
+          }}
+          match (ra.take(), rb.take()) {{
               (Some(x), Some(y)) => Poll::Ready((x, y)),
-              (x, y) => {
+              (x, y) => {{
                   ra = x;
                   rb = y;
                   Poll::Pending
-              }
-          }
-      })
+              }}
+          }}
+      }})
       .await
-  }
+  }}
 """
 
 rust """
   /// A stream read to its end, keeping at most its last `cap` bytes.
-  async fn capped<S: tokio::io::AsyncRead + Unpin>(stream: Option<S>, cap: usize) -> Vec<u8> {
-      let Some(mut stream) = stream else { return Vec::new() };
+  async fn capped<S: tokio::io::AsyncRead + Unpin>(stream: Option<S>, cap: usize) -> Vec<u8> {{
+      let Some(mut stream) = stream else {{ return Vec::new() }};
       let mut kept = Vec::new();
       let mut chunk = vec![0u8; 64 * 1024];
-      loop {
+      loop {{
           let mut buf = tokio::io::ReadBuf::new(&mut chunk);
           let read = std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_read(cx, &mut buf)).await;
-          match read {
+          match read {{
               Ok(()) if buf.filled().is_empty() => break,
               Ok(()) => kept.extend_from_slice(buf.filled()),
               Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
               Err(_) => break,
-          }
-          if kept.len() > cap.saturating_mul(2) {
+          }}
+          if kept.len() > cap.saturating_mul(2) {{
               kept.drain(..kept.len() - cap);
-          }
-      }
-      if kept.len() > cap {
+          }}
+      }}
+      if kept.len() > cap {{
           kept.drain(..kept.len() - cap);
-      }
+      }}
       kept
-  }
+  }}
 
   /// The exit code, or 128 + the signal that killed the child.
-  fn code_of(status: std::process::ExitStatus) -> i32 {
+  fn code_of(status: std::process::ExitStatus) -> i32 {{
       use std::os::unix::process::ExitStatusExt;
       status.code().or_else(|| status.signal().map(|s| 128 + s)).unwrap_or(-1)
-  }
+  }}
 """
 
 rust """
@@ -139,36 +142,36 @@ rust """
   /// the reactor even when the caller's root fiber does not (`block_on`,
   /// `run_main`; plan-architecture.md §5). Interrupting the caller interrupts
   /// the fork (a fiber's children end with it), which drops the child.
-  fn spawn_live(c: Cmd, pass: Vec<(String, String)>, cap: usize) -> Effect<Ran, EqError, HNil> {
+  fn spawn_live(c: Cmd, pass: Vec<(String, String)>, cap: usize) -> Effect<Ran, EqError, HNil> {{
       child_of(c, pass, cap).fork().widen().flat_map(|h| h.join())
-  }
+  }}
 
   /// One child to completion on the runtime's reactor, in its own process
   /// group, with a cleared environment. Dropping the future kills the group.
-  fn child_of(c: Cmd, pass: Vec<(String, String)>, cap: usize) -> Effect<Ran, EqError, HNil> {
-      id_effect::from_async(move || async move {
+  fn child_of(c: Cmd, pass: Vec<(String, String)>, cap: usize) -> Effect<Ran, EqError, HNil> {{
+      id_effect::from_async(move || async move {{
           let mut command = tokio::process::Command::new(&c.program);
           command.args(&c.args).env_clear().envs(pass).envs(c.env.iter().cloned());
           command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
           command.kill_on_drop(true).process_group(0);
-          if let Some(dir) = &c.cwd {
+          if let Some(dir) = &c.cwd {{
               command.current_dir(dir);
-          }
+          }}
           let mut child = command
               .spawn()
-              .map_err(|e| EqError::Command(format!("starting {}: {e}", shown(&c))))?;
-          let mut guard = GroupGuard { pgid: child.id().and_then(|p| i32::try_from(p).ok()) };
+              .map_err(|e| EqError::Command(format!("starting {{}}: {{e}}", shown(&c))))?;
+          let mut guard = GroupGuard {{ pgid: child.id().and_then(|p| i32::try_from(p).ok()) }};
           let (out, err) = (child.stdout.take(), child.stderr.take());
           let ((stdout, stderr), status) = both(both(capped(out, cap), capped(err, cap)), child.wait()).await;
-          let status = status.map_err(|e| EqError::Command(format!("waiting for {}: {e}", shown(&c))))?;
+          let status = status.map_err(|e| EqError::Command(format!("waiting for {{}}: {{e}}", shown(&c))))?;
           guard.pgid = None;
-          Ok(Ran {
+          Ok(Ran {{
               code: code_of(status),
               stdout: String::from_utf8_lossy(&stdout).into_owned(),
               stderr: String::from_utf8_lossy(&stderr).into_owned(),
-          })
-      })
-  }
+          }})
+      }})
+  }}
 """
 
 -- ------------------------------------------------------------ the double
@@ -176,144 +179,161 @@ rust """
 -- A scripted runner for tests: each command is answered by the first rule
 -- whose prefix its shown line (`run::shown`) starts with, else by `fallback`;
 -- every command received is kept in `seen`, in order.
-export data Scripted { export rules Vec<(String, Ran)>, export fallback Ran, export seen Arc<Mutex<Vec<Cmd>>> }
-  deriving (Clone)
+@derive Clone
+pub data Scripted
+  pub rules    (Vec (String, Ran))
+  pub fallback Ran
+  pub seen     (Arc (Mutex (Vec Cmd)))
 
 -- What a command printed and its exit code, as a `Ran`.
-export ran : i32 -> &str -> &str -> Ran
-ran code stdout stderr = Ran { code, stdout = stdout.to_string (), stderr = stderr.to_string () }
+pub ran : i32 -> &str -> &str -> Ran
+ran code stdout stderr = Ran {
+  code,
+  stdout = stdout.to_string (),
+  stderr = stderr.to_string (),
+}
 
 -- A scripted runner with these rules; anything else exits 0 printing nothing.
-export script : Vec<(String, Ran)> -> Scripted
-script rules = Scripted { rules, fallback = ran 0 "" "", seen = Arc::new (Mutex::new (Vec::new ())) }
+pub script : Vec (String, Ran) -> Scripted
+script rules = Scripted {
+  rules,
+  fallback = ran 0 "" "",
+  seen = Arc::new $ Mutex::new $ Vec::new (),
+}
 
 -- Every command the scripted runner received so far.
-export received : &Scripted -> Vec<Cmd>
-received s = s.seen.lock () |> .map (\v -> v.clone ()) |> .unwrap_or_default
+pub received : &Scripted -> Vec Cmd
+received s = (s.seen.lock ().map (\v -> v.clone ())).unwrap_or_default ()
 
 answer : &Scripted -> &Cmd -> Ran
 answer s c =
   line = shown c
-  s.rules.iter () |> .find (\r -> line.starts_with (r.0.as_str ())) |> .map (\r -> r.1.clone ()) |> .unwrap_or (s.fallback.clone ())
+  ((s.rules.iter ().find (\r -> line.starts_with (r.0.as_str ()))).map (\r -> r.1.clone ())).unwrap_or (s.fallback.clone ())
 
 instance Runner Scripted
-  run : &self -> Cmd -> Effect<Ran, EqError, HNil>
-  run self c =
-    r = answer self (&c)
-    if self.seen.lock () is Ok held
+  run : &Self -> Cmd -> Effect Ran EqError HNil
+  run it c =
+    r = answer it $ &c
+    | it.seen.lock () is Ok held =
       mut g = held
       g.push c
+
     succeed r
 
-export scripted : Scripted -> Runners
-scripted s = Runners (Arc::new s)
+pub scripted : Scripted -> Runners
+scripted s = Runners $ Arc::new s
 
 -- ------------------------------------------------------------ tests
 
-#[cfg(test)]
+@cfg test
 ok_live : Runners -> Cmd -> Ran
-ok_live r c = id_effect::testing::expect_exit_success (id_effect::Runtime::global () |> .block_on (r.0.run c))
+ok_live r c = id_effect::testing::expect_exit_success $ (id_effect::Runtime::global ()).block_on (r.0.run c)
 
-#[cfg(test)]
+@cfg test
 err_live : Runners -> Cmd -> EqError
-err_live r c = id_effect::testing::expect_exit_failure (id_effect::Runtime::global () |> .block_on (r.0.run c))
+err_live r c = id_effect::testing::expect_exit_failure $ (id_effect::Runtime::global ()).block_on (r.0.run c)
 
-#[cfg(test)]
+@cfg test
 sh : &str -> Cmd
 sh script = crate::run::cmd "sh" (&["-c", script])
 
-#[cfg(test)]
+@cfg test
 alive : &str -> bool
 alive pid =
-  case std::fs::read_to_string ("/proc/#{pid}/stat") of
-    Err _ -> false
-    Ok stat -> !(stat.contains ") Z ")
+  | std::fs::read_to_string "/proc/{pid}/stat" is Err _   = false
+  | std::fs::read_to_string "/proc/{pid}/stat" is Ok stat = !(stat.contains ") Z ")
 
-#[cfg(test)]
+@cfg test
 dead_soon : &str -> bool
 dead_soon pid =
   mut tries = 0
-  while alive pid && tries < 50
-    std::thread::sleep (Duration::from_millis 100)
-    tries := tries + 1
+  loop
+    | !(alive pid && tries < 50) =
+      break
+    std::thread::sleep $ Duration::from_millis 100
+    tries += 1
   !(alive pid)
 
 test "output, exit code and working directory"
   mut c = sh "pwd; echo out; echo err >&2; exit 3"
-  c.cwd := Some (.to_string "/")
-  r = ok_live (live (default_env ())) c
+  c.cwd := Some $ "/".to_string ()
+  r = ok_live (live $ default_env ()) c
   assert_eq! \-> r.code \-> 3
   assert_eq! \-> r.stdout \-> "/\nout\n"
   assert_eq! \-> r.stderr \-> "err\n"
 
 test "a program that does not exist is a Command error"
-  e = err_live (live (default_env ())) (crate::run::cmd "/nonexistent/equilibrium-nope" (&[]))
-  assert! \-> matches! (e, EqError::Command (_))
+  e = err_live (live $ default_env ()) $ crate::run::cmd "/nonexistent/equilibrium-nope" (&[])
+  assert! \-> matches!(e, EqError::Command (_))
 
 test "the child sees the allowlist and its own env, nothing else"
-  assert! \-> std::env::var ("HOME") |> .is_ok
-  mut c = sh "echo \"${HOME-unset} ${EQ_PROC_TEST-unset} ${GH_TOKEN-unset} ${PATH:+path}\""
-  c.env := .to_vec ([(.to_string "EQ_PROC_TEST", .to_string "given")])
-  r = ok_live (live (.to_vec ([.to_string "PATH"]))) c
+  assert! \-> (std::env::var "HOME").is_ok ()
+  mut c = sh "echo \"${{HOME-unset}} ${{EQ_PROC_TEST-unset}} ${{GH_TOKEN-unset}} ${{PATH:+path}}\""
+  c.env := [("EQ_PROC_TEST".to_string (), "given".to_string ())].to_vec ()
+  r = ok_live (live $ ["PATH".to_string ()].to_vec ()) c
   assert_eq! \-> r.stdout.trim () \-> "unset given unset path"
-  assert! \-> !(DEFAULT_ENV.iter () |> .any (\v -> v.contains "TOKEN"))
+  assert! \-> !(DEFAULT_ENV.iter ().any (\v -> v.contains "TOKEN"))
 
 test "each stream keeps only its last MiB"
-  r = ok_live (live (default_env ())) (sh "head -c 3000000 /dev/zero | tr '\\0' a; printf end")
+  r = ok_live (live $ default_env ()) $ sh "head -c 3000000 /dev/zero | tr '\\0' a; printf end"
   assert_eq! \-> r.stdout.len () \-> OUTPUT_CAP
   assert! \-> r.stdout.ends_with "aend"
 
 test "S4: a timeout kills the child and its grandchild, and is Transient"
-  pid_file = std::env::temp_dir () |> .join "equilibrium-s4-#{std::process::id ()}.pid"
-  std::fs::remove_file (&pid_file) |> .ok ()
-  mut c = sh ("sleep 30 & echo $! > #{pid_file.display ()}; sleep 30" |> .as_str)
-  c.timeout := Some (Duration::from_millis 500)
+  pid_file = (std::env::temp_dir ()).join "equilibrium-s4-{std::process::id ()}.pid"
+  (std::fs::remove_file $ &pid_file).ok ()
+  mut c = sh $ "sleep 30 & echo $! > {pid_file.display ()}; sleep 30".as_str ()
+  c.timeout := Some $ Duration::from_millis 500
   started = std::time::Instant::now ()
-  e = err_live (live (default_env ())) c
+  e       = err_live (live $ default_env ()) c
   assert! \-> started.elapsed () < Duration::from_secs 10
-  assert! \-> matches! (e, EqError::Transient (_))
-  assert! \-> e.to_string () |> .contains "timed out after 0.5s"
-  grandchild = std::fs::read_to_string (&pid_file) |> .expect "the child wrote the grandchild's pid" |> .trim |> .to_string
-  assert! \-> dead_soon (&grandchild)
-  std::fs::remove_file (&pid_file) |> .ok ()
+  assert! \-> matches!(e, EqError::Transient (_))
+  assert! \-> e.to_string ().contains "timed out after 0.5s"
+  grandchild = ((std::fs::read_to_string $ &pid_file).expect "the child wrote the grandchild's pid").trim ().to_string ()
+  assert! \-> dead_soon $ &grandchild
+  (std::fs::remove_file $ &pid_file).ok ()
 
 test "S4: the shell itself is gone after a timeout too"
-  pid_file = std::env::temp_dir () |> .join "equilibrium-s4-self-#{std::process::id ()}.pid"
-  std::fs::remove_file (&pid_file) |> .ok ()
-  mut c = sh ("echo $$ > #{pid_file.display ()}; sleep 30 & sleep 30" |> .as_str)
-  c.timeout := Some (Duration::from_millis 500)
-  err_live (live (default_env ())) c
-  shell = std::fs::read_to_string (&pid_file) |> .expect "the child wrote its pid" |> .trim |> .to_string
-  assert! \-> dead_soon (&shell)
-  std::fs::remove_file (&pid_file) |> .ok ()
+  pid_file = (std::env::temp_dir ()).join "equilibrium-s4-self-{std::process::id ()}.pid"
+  (std::fs::remove_file $ &pid_file).ok ()
+  mut c = sh $ "echo $$ > {pid_file.display ()}; sleep 30 & sleep 30".as_str ()
+  c.timeout := Some $ Duration::from_millis 500
+  err_live (live $ default_env ()) c
+  shell = ((std::fs::read_to_string $ &pid_file).expect "the child wrote its pid").trim ().to_string ()
+  assert! \-> dead_soon $ &shell
+  (std::fs::remove_file $ &pid_file).ok ()
 
 test "S4: interrupting a run kills the child and its grandchild"
-  pid_file = std::env::temp_dir () |> .join "equilibrium-s4-int-#{std::process::id ()}.pid"
-  std::fs::remove_file (&pid_file) |> .ok ()
-  c = sh ("sleep 30 & echo $$ $! > #{pid_file.display ()}.tmp; mv #{pid_file.display ()}.tmp #{pid_file.display ()}; sleep 30" |> .as_str)
-  r = live (default_env ())
-  h = id_effect::Runtime::global () |> .fork (r.0.run c)
+  pid_file = (std::env::temp_dir ()).join "equilibrium-s4-int-{std::process::id ()}.pid"
+  (std::fs::remove_file $ &pid_file).ok ()
+  c         = sh $ "sleep 30 & echo $$ $! > {pid_file.display ()}.tmp; mv {pid_file.display ()}.tmp {pid_file.display ()}; sleep 30".as_str ()
+  r         = live $ default_env ()
+  h         = (id_effect::Runtime::global ()).fork (r.0.run c)
   mut tries = 0
-  while !(pid_file.exists ()) && tries < 100
-    std::thread::sleep (Duration::from_millis 50)
-    tries := tries + 1
-  pids = std::fs::read_to_string (&pid_file) |> .expect "the child wrote both pids"
+  loop
+    | !(!(pid_file.exists ()) && tries < 100) =
+      break
+    std::thread::sleep $ Duration::from_millis 50
+    tries += 1
+  pids = (std::fs::read_to_string $ &pid_file).expect "the child wrote both pids"
   h.interrupt_now ()
-  joined = id_effect::Runtime::global () |> .block_on (h.join ())
-  assert! \-> !(joined.into_result () |> .is_ok)
-  for pid in pids.split_whitespace ()
+  joined = (id_effect::Runtime::global ()).block_on (h.join ())
+  assert! \-> !(joined.into_result ().is_ok ())
+  mut it = pids.split_whitespace ().into_iter ()
+  loop
+    Some pid = it.next () else break
     assert! \-> dead_soon pid
-  std::fs::remove_file (&pid_file) |> .ok ()
+  (std::fs::remove_file $ &pid_file).ok ()
 
 test "the scripted runner answers by prefix in order and records every command"
-  s = script (.to_vec ([(.to_string "git push", ran 1 "" "rejected"), (.to_string "git", ran 0 "abc\n" "")]))
-  r = scripted (s.clone ())
-  pushed = ok_live (r.clone ()) (crate::run::cmd "git" (&["push", "origin"]))
-  head = ok_live (r.clone ()) (crate::run::cmd "git" (&["rev-parse", "HEAD"]))
-  other = ok_live r (crate::run::cmd "gh" (&["api"]))
+  s      = script $ [("git push".to_string (), ran 1 "" "rejected"), ("git".to_string (), ran 0 "abc\n" "")].to_vec ()
+  r      = scripted $ s.clone ()
+  pushed = ok_live (r.clone ()) $ crate::run::cmd "git" (&["push", "origin"])
+  head   = ok_live (r.clone ()) $ crate::run::cmd "git" (&["rev-parse", "HEAD"])
+  other  = ok_live r $ crate::run::cmd "gh" (&["api"])
   assert_eq! \-> pushed.code \-> 1
   assert_eq! \-> head.stdout \-> "abc\n"
   assert_eq! \-> other \-> ran 0 "" ""
-  assert_eq! \-> received (&s) |> .len \-> 3
-  all = received (&s)
+  assert_eq! \-> (received $ &s).len () \-> 3
+  all = received $ &s
   assert_eq! \-> all[2].program \-> "gh"

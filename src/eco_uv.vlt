@@ -100,7 +100,7 @@ git_site : &str -> &str -> &str -> &Item -> Option Site
 git_site text path name src =
   url   = ((src.get "git").and_then (\g -> g.as_str ()))?
   repo  = (github_repo url)?
-  item  = ((src.get "tag").or (src.get "rev").or (src.get "branch"))?
+  item  = (((src.get "tag").or (src.get "rev")).or (src.get "branch"))?
   found = (item_site text item)?
   Some (Site {
     dep = dep_named path name (Git {
@@ -157,7 +157,7 @@ sites path text =
   doc     = (parse_toml text)?
   root    = doc.as_item ()
   mut out = Vec::new () : Vec Site
-  mut it = lists root.into_iter ()
+  mut it = (lists root).into_iter ()
   loop
     Some list = it.next () else break
     | list.as_array () is Some items =
@@ -180,7 +180,7 @@ relock files manifest names =
   | !(has_file files manifest "uv.lock" true) = None
   | _                                         =
     mut c = cmd "uv" (&["lock"])
-    mut it = crate::eco::unique names.into_iter ()
+    mut it = (crate::eco::unique names).into_iter ()
     loop
       Some n = it.next () else break
       c.args.push ("--upgrade-package".to_string ())

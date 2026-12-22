@@ -69,7 +69,7 @@ members_read caps max_wait breaker r s listed =
   mut it = manifests.iter ().into_iter ()
   loop
     Some m = it.next () else break
-    mut it1 = lock_files_for m.into_iter ()
+    mut it1 = (lock_files_for m).into_iter ()
     loop
       Some lock = it1.next () else break
       | !(wanted.contains (&lock)) && !(s.files.iter ().any (\f -> f.0 == lock)) = wanted.push lock

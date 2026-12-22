@@ -238,9 +238,9 @@ test "what a repository publishes: every registry package and its manifest's ver
 
 test "nothing is published with publishing off, or where equilibrium cannot push"
   s = snapshot_with Permission::Admin $ [("Cargo.toml", CRATE)].to_vec ()
-  assert! \-> publications_of false (&s).is_empty ()
+  assert! \-> (publications_of false (&s)).is_empty ()
   theirs = snapshot_with Permission::Read $ [("Cargo.toml", CRATE)].to_vec ()
-  assert! \-> publications_of true (&theirs).is_empty ()
+  assert! \-> (publications_of true (&theirs)).is_empty ()
 
 test "the commands, their directories, and the token in the uploading command only"
   s     = snapshot_with Permission::Admin $ [("Cargo.toml", CRATE), ("web/package.json", NPM), ("py/pyproject.toml", PY)].to_vec ()

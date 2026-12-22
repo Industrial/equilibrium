@@ -20,6 +20,16 @@
 --    two forge writes at once, no more sessions or git calls than their
 --    bounds, and the same outcomes under every seed.
 
+import std::sync::atomic::{AtomicUsize, Ordering}
+import std::sync::{Arc, Mutex, PoisonError}
+import std::time::Duration
+
+import id_effect::testing::TestExecutor
+import id_effect::testing::property::{StateMachine, check_commands, prop_sync}
+import id_effect::{Effect, HNil, Never, Semaphore, sleep, succeed, suspend, sync, yield_fiber}
+import proptest::prelude::{BoxedStrategy, Strategy}
+import proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner}
+
 import crate::caps::{Agent, AgentTool, Bounds, Change, ForgeWrite, ForgeWriter, Git, GitTool, Lease, Opened, PullDraft, WriteCaps}
 import crate::error::EqError
 import crate::executor::{Outcome, Status}
@@ -27,14 +37,6 @@ import crate::marker::BRANCH
 import crate::model::{Issue, Note, Permission, Plan, PullState, RepoId, shown}
 import crate::pass::{Fixer, Setup, bugs_in, newest_tag, reads_of, reconcile, setup, tag_of_dep, writes_of}
 import crate::sim::{Sim, add_commit, add_release, add_repo, cargo_toml, clear_faults, close_pull, copied, fault, human_push, log_of, new, set_maintainers_merge, set_red, state_of, tick}
-import id_effect::testing::TestExecutor
-import id_effect::testing::property::{StateMachine, check_commands, prop_sync}
-import id_effect::{Effect, HNil, Never, Semaphore, sleep, succeed, suspend, sync, yield_fiber}
-import proptest::prelude::{BoxedStrategy, Strategy}
-import proptest::test_runner::{Config, RngSeed, TestCaseError, TestRunner}
-import std::sync::atomic::{AtomicUsize, Ordering}
-import std::sync::{Arc, Mutex, PoisonError}
-import std::time::Duration
 
 -- ------------------------------------------------------------ the world
 
@@ -43,27 +45,28 @@ import std::time::Duration
 world : Sim
 world =
   sim = new "me"
-  add_repo (&sim) "o/lib" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "lib" (Vec::new ()))]))
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
   add_release (&sim) "o/lib" "v1.0.0"
-  add_repo (&sim) "o/mid" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "mid" (.to_vec ([(.to_string "o/lib", .to_string "v1.0.0")])))]))
+  add_repo (&sim) "o/mid" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "mid" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
   add_release (&sim) "o/mid" "v1.0.0"
-  add_repo (&sim) "o/app" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "app" (.to_vec ([(.to_string "o/mid", .to_string "v1.0.0")])))]))
+  add_repo (&sim) "o/app" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "app" ([("o/mid".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
   add_release (&sim) "o/app" "v1.0.0"
-  add_repo (&sim) "them/down" Permission::Read (.to_vec ([(.to_string "Cargo.toml", cargo_toml "down" (.to_vec ([(.to_string "o/mid", .to_string "v1.0.0")])))]))
+  add_repo (&sim) "them/down" Permission::Read ([("Cargo.toml".to_string (), cargo_toml "down" ([("o/mid".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
   set_maintainers_merge (&sim) true
   sim
 
-members : Vec<&'static str>
-members = .to_vec (["o/lib", "o/mid", "o/app", "them/down"])
+members : Vec (&'static str)
+members = ["o/lib", "o/mid", "o/app", "them/down"].to_vec ()
 
 -- (dependee, dependency's crate name, dependency)
-edges : Vec<(&'static str, &'static str, &'static str)>
-edges = .to_vec ([("o/mid", "lib", "o/lib"), ("o/app", "mid", "o/mid"), ("them/down", "mid", "o/mid")])
+edges : Vec (&'static str, &'static str, &'static str)
+edges = [("o/mid", "lib", "o/lib"), ("o/app", "mid", "o/mid"), ("them/down", "mid", "o/mid")].to_vec ()
 
 const DEPTH : usize = 2
 
 -- ------------------------------------------------------------ commands
 
+@derive Debug Clone PartialEq Eq
 data Cmd
   = Release String
   | CiRed String u32
@@ -72,23 +75,21 @@ data Cmd
   | HumanPush String
   | ClosePull String
   | CrashMidPass
-  deriving (Debug, Clone, PartialEq, Eq)
 
 -- A drawn (kind, which, how many) as a command; passes and ticks drawn more
 -- often than disturbances. Shrinking goes towards kind 0 (Tick).
 decode : (u8, usize, u32) -> Cmd
 decode c =
   i = c.1 % 3
-  case c.0 of
-    0 -> Cmd::Tick
-    1 -> Cmd::Pass
-    2 -> Cmd::Release (released_one i)
-    3 -> Cmd::CiRed (reddened_one i) c.2
-    4 -> Cmd::HumanPush (pushed_one i)
-    5 -> Cmd::ClosePull (reddened_one i)
-    6 -> Cmd::CrashMidPass
-    7 -> Cmd::Tick
-    _ -> Cmd::Pass
+  | c.0 is 0 = Cmd::Tick
+  | c.0 is 1 = Cmd::Pass
+  | c.0 is 2 = Cmd::Release $ released_one i
+  | c.0 is 3 = Cmd::CiRed (reddened_one i) c.2
+  | c.0 is 4 = Cmd::HumanPush $ pushed_one i
+  | c.0 is 5 = Cmd::ClosePull $ reddened_one i
+  | c.0 is 6 = Cmd::CrashMidPass
+  | c.0 is 7 = Cmd::Tick
+  | _        = Cmd::Pass
 
 released_one : usize -> String
 released_one i =
@@ -113,73 +114,83 @@ pushed_one i =
 --         are exactly the humans');
 --   mid   how many releases of mid the humans made (mid has those, its
 --         first, and any equilibrium made).
-data Model { lib usize, mid usize }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+data Model
+  lib usize
+  mid usize
 
 stepped : &Model -> &Cmd -> Model
 stepped m c =
   mut next = m.clone ()
-  if c is Cmd::Release r
-    if r == "o/lib"
-      next.lib := next.lib + 1
-    else
-      next.mid := next.mid + 1
+  | c is Cmd::Release r =
+    | r == "o/lib" =
+      next.lib += 1
+    | _            =
+      next.mid += 1
   next
 
 -- The system under test: the world and the configuration of its passes.
-data World { sim Sim, setup Setup }
-  deriving (Clone)
+@derive Clone
+data World
+  sim   Sim
+  setup Setup
 
-data Machine { last Arc<Mutex<Option<World>>>, name String }
+data Machine
+  last (Arc (Mutex (Option World)))
+  name String
 
 instance StateMachine Machine
   type State = Model
   type Sut = World
   type Command = Cmd
 
-  initial_state : &self -> Model
-  initial_state self = Model { lib = 0, mid = 0 }
+  initial_state : &Self -> Model
+  initial_state it = Model {
+    lib = 0,
+    mid = 0,
+  }
 
-  commands : &self -> BoxedStrategy<Cmd>
-  commands self = (0u8 .. 10u8, 0usize .. 3usize, 1u32 .. 4u32) |> .prop_map decode |> .boxed
+  commands : &Self -> BoxedStrategy Cmd
+  commands it = ((0u8..10u8, 0usize..3usize, 1u32..4u32).prop_map decode).boxed ()
 
-  next_state : &self -> &Model -> &Cmd -> Model
-  next_state self m c = stepped m c
+  next_state : &Self -> &Model -> &Cmd -> Model
+  next_state it m c = stepped m c
 
-  init_sut : &self -> Effect<World, TestCaseError, HNil>
-  init_sut self =
-    w = World { sim = world (), setup = setup (&members ()) (&self.name) }
-    mut slot = self.last.lock () |> .unwrap_or_else PoisonError::into_inner
-    *slot := Some (w.clone ())
+  init_sut : &Self -> Effect World TestCaseError HNil
+  init_sut it =
+    w = World {
+      sim = world (),
+      setup = setup (&members ()) (&it.name),
+    }
+    mut slot = it.last.lock ().unwrap_or_else PoisonError::into_inner
+    *slot := Some $ w.clone ()
     succeed w
 
-  apply : &self -> &World -> &Cmd -> &Model -> &Model -> Effect<(), TestCaseError, HNil>
-  apply self w c _before after = applied (w.clone ()) (c.clone ()) (after.clone ())
+  apply : &Self -> &World -> &Cmd -> &Model -> &Model -> Effect () TestCaseError HNil
+  apply it w c _before after = applied (w.clone ()) (c.clone ()) $ after.clone ()
 
 -- ------------------------------------------------------------ applying a command
 
-applied : World -> Cmd -> Model -> Effect<(), TestCaseError, HNil>
+applied : World -> Cmd -> Model -> Effect () TestCaseError HNil
 applied w c m =
-  case c of
-    Cmd::Pass -> checked_pass w m false
-    Cmd::CrashMidPass -> crashed w m
-    _ -> prop_sync (move \-> disturbed (&w) (&c) (&m))
+  | c is Cmd::Pass         = checked_pass w m false
+  | c is Cmd::CrashMidPass = crashed w m
+  | _                      = prop_sync $ move \-> disturbed (&w) (&c) $ &m
 
 -- A disturbance from outside equilibrium, then the invariants.
-disturbed : &World -> &Cmd -> &Model -> Result<(), TestCaseError>
+disturbed : &World -> &Cmd -> &Model -> Result () TestCaseError
 disturbed w c m =
   disturb (&w.sim) c m
   invariants (&w.sim) m
 
 disturb : &Sim -> &Cmd -> &Model -> ()
 disturb sim c m =
-  case c of
-    Cmd::Release r -> released sim r m
-    Cmd::CiRed r n -> set_red sim r (*n)
-    Cmd::Tick -> tick sim
-    Cmd::HumanPush r -> pushed sim r
-    Cmd::ClosePull r -> close_pull sim r
-    _ -> ()
+  | c is Cmd::Release r   = released sim r m
+  | c is Cmd::CiRed r n   = set_red sim r (*n)
+  | c is Cmd::Tick        = tick sim
+  | c is Cmd::HumanPush r = pushed sim r
+  | c is Cmd::ClosePull r = close_pull sim r
+  | _                     = ()
   ()
 
 pushed : &Sim -> &str -> ()
@@ -191,69 +202,63 @@ pushed sim r =
 -- newest release (whoever made that one).
 released : &Sim -> &str -> &Model -> ()
 released sim r m =
-  add_commit sim r "feat: a human's work" (.to_vec ([(.to_string "src/lib.rs", "pub fn v#{m.lib}() {}\n")]))
-  if r == "o/lib"
-    add_release sim r ("v1.#{m.lib}.0" |> .as_str)
-  else
-    tag = newest_tag sim r |> .unwrap_or_default
-    add_release sim r (minor_above (&tag) |> .as_str)
+  add_commit sim r "feat: a human's work" ([("src/lib.rs".to_string (), "pub fn v{m.lib}() {{}}\n")].to_vec ())
+  | r == "o/lib" = add_release sim r ("v1.{m.lib}.0".as_str ())
+  | _            =
+    tag = (newest_tag sim r).unwrap_or_default ()
+    add_release sim r ((minor_above $ &tag).as_str ())
   ()
 
 minor_above : &str -> String
 minor_above tag =
-  v = semver::Version::parse (tag.trim_start_matches 'v') |> .unwrap_or (semver::Version::new 1 0 0)
-  "v#{v.major}.#{v.minor + 1}.0"
+  v = (semver::Version::parse $ tag.trim_start_matches 'v').unwrap_or (semver::Version::new 1 0 0)
+  "v{v.major}.{v.minor + 1}.0"
 
 -- A pass whose `ensure_pull` keeps failing transiently past its retries:
 -- an update's branch is pushed and its issue made, its pull request not.
-crashed : World -> Model -> Effect<(), TestCaseError, HNil>
+crashed : World -> Model -> Effect () TestCaseError HNil
 crashed w m =
   sim = w.sim.clone ()
-  prop_sync (move \-> armed_fault (&sim)) |> .flat_map (move \_u -> checked_pass w m true)
+  (prop_sync $ move \-> armed_fault $ &sim).flat_map (move \_u -> checked_pass w m true)
 
-armed_fault : &Sim -> Result<(), TestCaseError>
+armed_fault : &Sim -> Result () TestCaseError
 armed_fault sim =
   fault sim "ensure_pull" 1000
   Ok ()
 
-checked_pass : World -> Model -> bool -> Effect<(), TestCaseError, HNil>
+checked_pass : World -> Model -> bool -> Effect () TestCaseError HNil
 checked_pass w m crash =
-  eff = reconcile (reads_of (w.sim.clone ())) (writes_of (w.sim.clone ())) (w.setup.clone ()) None
-  eff |> .map_err (\e -> TestCaseError::fail ("the pass failed: #{e}")) |> .flat_map (move \done -> prop_sync (move \-> after_pass (&w) (&m) crash (done.plan, done.outcomes)))
+  eff = reconcile (reads_of $ w.sim.clone ()) (writes_of $ w.sim.clone ()) (w.setup.clone ()) None
+  (eff.map_err (\e -> TestCaseError::fail "the pass failed: {e}")).flat_map (move \done -> prop_sync $ move \-> after_pass (&w) (&m) crash (done.plan, done.outcomes))
 
-after_pass : &World -> &Model -> bool -> (Plan, Vec<Outcome>) -> Result<(), TestCaseError>
+after_pass : &World -> &Model -> bool -> (Plan, Vec Outcome) -> Result () TestCaseError
 after_pass w m crash done =
-  if crash
-    clear_faults (&w.sim)
-  (no_defect (&done.1))?
-  failed = failures (&done.1)
-  (expect (crash || failed.is_empty ()) ("a pass without a crash failed: #{failed:?}"))?
+  | crash = clear_faults $ &w.sim
+  (no_defect $ &done.1)?
+  failed = failures $ &done.1
+  (expect (crash || failed.is_empty ()) "a pass without a crash failed: {failed | ?}")?
   (invariants (&w.sim) m)?
   quiet = done.0.actions.is_empty () && no_open_pull (&w.sim)
-  if quiet
-    (idempotent w)?
+  | quiet = (idempotent w)?
   Ok ()
 
-no_defect : &[Outcome] -> Result<(), TestCaseError>
+no_defect : &[Outcome] -> Result () TestCaseError
 no_defect os =
   bugs = bugs_in os
-  expect (bugs.is_empty ()) ("a defect: #{bugs:?}")
+  expect (bugs.is_empty ()) "a defect: {bugs | ?}"
 
-failures : &[Outcome] -> Vec<Outcome>
-failures os = os.iter () |> .filter (\o -> is_failed (&o.status)) |> .cloned () |> .collect
+failures : &[Outcome] -> Vec Outcome
+failures os = (os.iter ().filter (\o -> is_failed $ &o.status)).cloned ().collect ()
 
 is_failed : &Status -> bool
 is_failed s =
-  case s of
-    Status::Failed _ -> true
-    _ -> false
+  | s is Status::Failed _ = true
+  | _                     = false
 
-expect : bool -> String -> Result<(), TestCaseError>
+expect : bool -> String -> Result () TestCaseError
 expect holds why =
-  if holds
-    Ok ()
-  else
-    Err (TestCaseError::fail why)
+  | holds = Ok ()
+  | _     = Err $ TestCaseError::fail why
 
 -- ------------------------------------------------------------ invariants
 
@@ -262,132 +267,141 @@ expect holds why =
 --   at most one open equilibrium pull request per repository;
 --   lib's releases are exactly the humans' (equilibrium released nothing it
 --   did not merge work into).
-invariants : &Sim -> &Model -> Result<(), TestCaseError>
+invariants : &Sim -> &Model -> Result () TestCaseError
 invariants sim m =
-  log = log_of sim
-  intruding = log.iter () |> .filter (\l -> mutates_theirs l) |> .cloned () |> .collect : Vec<String>
-  (expect (intruding.is_empty ()) ("AC4: a repository without push was mutated: #{intruding:?}"))?
+  log       = log_of sim
+  intruding = (log.iter ().filter (\l -> mutates_theirs l)).cloned ().collect () : Vec String
+  (expect (intruding.is_empty ()) "AC4: a repository without push was mutated: {intruding | ?}")?
   st = state_of sim
-  for r in st.repos.iter ()
-    open = r.pulls.iter () |> .filter (\p -> p.state == PullState::Open && p.head_branch == BRANCH) |> .count
-    (expect (open <= 1) ("#{open} open equilibrium pull requests in #{shown (&r.repo)}"))?
-  libs = st.repos.iter () |> .find (\r -> shown (&r.repo) == "o/lib") |> .map (\r -> r.releases.len ()) |> .unwrap_or 0
-  (expect (libs == m.lib + 1) ("lib has #{libs} releases, the humans made #{m.lib + 1}"))?
-  mids = st.repos.iter () |> .find (\r -> shown (&r.repo) == "o/mid") |> .map (\r -> r.releases.len ()) |> .unwrap_or 0
-  expect (mids > m.mid) ("mid has #{mids} releases, the humans made #{m.mid + 1}")
+  mut it = st.repos.iter ().into_iter ()
+  loop
+    Some r = it.next () else break
+    open = (r.pulls.iter ().filter (\p -> p.state == PullState::Open && p.head_branch == BRANCH)).count ()
+    (expect (open <= 1) "{open} open equilibrium pull requests in {shown (&r.repo)}")?
+  libs = ((st.repos.iter ().find (\r -> shown (&r.repo) == "o/lib")).map (\r -> r.releases.len ())).unwrap_or 0
+  (expect (libs == m.lib + 1) "lib has {libs} releases, the humans made {m.lib + 1}")?
+  mids = ((st.repos.iter ().find (\r -> shown (&r.repo) == "o/mid")).map (\r -> r.releases.len ())).unwrap_or 0
+  expect (mids > m.mid) "mid has {mids} releases, the humans made {m.mid + 1}"
 
 mutates_theirs : &str -> bool
 mutates_theirs l =
   forbidden = ["push them/", "arm them/", "release them/", "issue them/", "label them/", "labels them/", "body them/"]
-  forbidden.iter () |> .any (\p -> l.starts_with p)
+  forbidden.iter ().any (\p -> l.starts_with p)
 
 no_open_pull : &Sim -> bool
 no_open_pull sim =
   st = state_of sim
-  !(st.repos.iter () |> .any (\r -> r.pulls.iter () |> .any (\p -> p.state == PullState::Open)))
+  !(st.repos.iter ().any (\r -> r.pulls.iter ().any (\p -> p.state == PullState::Open)))
 
 -- AC1: when a pass planned nothing and no pull request is open, GitHub's
 -- turn and another pass (on a copy of the world) plan and do nothing.
-idempotent : &World -> Result<(), TestCaseError>
+idempotent : &World -> Result () TestCaseError
 idempotent w =
-  c = copied (&w.sim)
-  tick (&c)
-  before = log_of (&c) |> .len
-  again = (pass_now (&w.setup) (&c))?
-  after = log_of (&c) |> .len
-  (expect (again.0.actions.is_empty ()) ("AC1: a pass after a quiet pass planned #{again.0.actions:?}"))?
-  expect (after == before) ("AC1: a pass after a quiet pass made #{after - before} mutation(s)")
+  c = copied $ &w.sim
+  tick $ &c
+  before = (log_of $ &c).len ()
+  again  = (pass_now (&w.setup) $ &c)?
+  after  = (log_of $ &c).len ()
+  (expect (again.0.actions.is_empty ()) "AC1: a pass after a quiet pass planned {again.0.actions | ?}")?
+  expect (after == before) "AC1: a pass after a quiet pass made {after - before} mutation(s)"
 
 -- One pass, run to its end on a fresh executor.
-pass_now : &Setup -> &Sim -> Result<(Plan, Vec<Outcome>), TestCaseError>
+pass_now : &Setup -> &Sim -> Result (Plan, Vec Outcome) TestCaseError
 pass_now s sim =
-  eff = reconcile (reads_of (sim.clone ())) (writes_of (sim.clone ())) (s.clone ()) None
-  id_effect::testing::run_test eff |> .into_result |> .map (\p -> (p.plan, p.outcomes)) |> .map_err (\c -> TestCaseError::fail ("the pass failed: #{c:?}"))
+  eff = reconcile (reads_of $ sim.clone ()) (writes_of $ sim.clone ()) (s.clone ()) None
+  ((id_effect::testing::run_test eff).into_result ().map (\p -> (p.plan, p.outcomes))).map_err (\c -> TestCaseError::fail "the pass failed: {c | ?}")
 
 -- ------------------------------------------------------------ after the sequence
 
 -- CI forced green, then GitHub's turn and a pass until a pass plans nothing,
 -- within 3·depth + 4 rounds; then every dependee not held by a human or a
 -- maintainer is on its dependency's newest release, and AC1 holds.
-settles : &World -> Result<(), TestCaseError>
+settles : &World -> Result () TestCaseError
 settles w =
-  for r in members ()
+  mut it = (members ()).into_iter ()
+  loop
+    Some r = it.next () else break
     set_red (&w.sim) r 0
-  limit = 3 * DEPTH + 4
-  mut n = 0
+  limit     = 3 * DEPTH + 4
+  mut n     = 0
   mut quiet = false
-  mut last = Plan::default ()
-  while !quiet && n < limit
-    tick (&w.sim)
-    done = (pass_now (&w.setup) (&w.sim))?
-    (no_defect (&done.1))?
-    failed = failures (&done.1)
-    (expect (failed.is_empty ()) ("a pass while settling failed: #{failed:?}"))?
-    n := n + 1
+  mut last  = Plan::default ()
+  loop
+    | !(!quiet && n < limit) =
+      break
+    tick $ &w.sim
+    done = (pass_now (&w.setup) $ &w.sim)?
+    (no_defect $ &done.1)?
+    failed = failures $ &done.1
+    (expect (failed.is_empty ()) "a pass while settling failed: {failed | ?}")?
+    n += 1
     quiet := done.0.actions.is_empty ()
     last := done.0
-  (expect quiet ("not at rest after #{limit} rounds; the last plan: #{last:?}"))?
-  held = held_in (&last)
-  for e in edges ()
-    if !(held.iter () |> .any (\h -> h == e.0))
-      (on_newest (&w.sim) e.0 e.1 e.2)?
+  (expect quiet "not at rest after {limit} rounds; the last plan: {last | ?}")?
+  held = held_in $ &last
+  mut it = (edges ()).into_iter ()
+  loop
+    Some e = it.next () else break
+    | !(held.iter ().any (\h -> h == e.0)) = (on_newest (&w.sim) e.0 e.1 e.2)?
   (invariants_at_rest w)?
   Ok ()
 
-invariants_at_rest : &World -> Result<(), TestCaseError>
+invariants_at_rest : &World -> Result () TestCaseError
 invariants_at_rest w =
-  c = copied (&w.sim)
-  tick (&c)
-  before = log_of (&c) |> .len
-  again = (pass_now (&w.setup) (&c))?
-  after = log_of (&c) |> .len
-  (expect (again.0.actions.is_empty ()) ("AC1: a pass after rest planned #{again.0.actions:?}"))?
-  expect (after == before) ("AC1: a pass after rest made #{after - before} mutation(s)")
+  c = copied $ &w.sim
+  tick $ &c
+  before = (log_of $ &c).len ()
+  again  = (pass_now (&w.setup) $ &c)?
+  after  = (log_of $ &c).len ()
+  (expect (again.0.actions.is_empty ()) "AC1: a pass after rest planned {again.0.actions | ?}")?
+  expect (after == before) "AC1: a pass after rest made {after - before} mutation(s)"
 
-on_newest : &Sim -> &str -> &str -> &str -> Result<(), TestCaseError>
+on_newest : &Sim -> &str -> &str -> &str -> Result () TestCaseError
 on_newest sim dependee dep dependency =
   pinned = tag_of_dep sim dependee dep
   newest = newest_tag sim dependency
-  expect (pinned == newest) ("#{dependee} pins #{dep} at #{pinned:?}, the newest is #{newest:?}")
+  expect (pinned == newest) "{dependee} pins {dep} at {pinned | ?}, the newest is {newest | ?}"
 
 -- The repositories a human or a maintainer holds (a declined or handed pull
 -- request, one that is their turn), and those waiting behind them.
-held_in : &Plan -> Vec<String>
-held_in p = p.notes.iter () |> .filter_map (\n -> held_repo n) |> .map (\r -> shown (&r)) |> .collect
+held_in : &Plan -> Vec String
+held_in p = ((p.notes.iter ().filter_map (\n -> held_repo n)).map (\r -> shown $ &r)).collect ()
 
-held_repo : &Note -> Option<RepoId>
+held_repo : &Note -> Option RepoId
 held_repo n =
-  case n of
-    Note::Declined { repo, .. } -> Some (repo.clone ())
-    Note::Handed { repo, .. } -> Some (repo.clone ())
-    Note::TheirTurn { repo, .. } -> Some (repo.clone ())
-    Note::Waiting { repo, .. } -> Some (repo.clone ())
-    _ -> None
+  | n is Note::Declined { repo, .. }  = Some $ repo.clone ()
+  | n is Note::Handed { repo, .. }    = Some $ repo.clone ()
+  | n is Note::TheirTurn { repo, .. } = Some $ repo.clone ()
+  | n is Note::Waiting { repo, .. }   = Some $ repo.clone ()
+  | _                                 = None
 
 -- ------------------------------------------------------------ the runner
 
 -- One case: the commands under the model, then the settling property on the
 -- world they left behind.
-one_case : &Machine -> Vec<Cmd> -> Result<(), TestCaseError>
+one_case : &Machine -> Vec Cmd -> Result () TestCaseError
 one_case machine cmds =
   (check_commands machine (&cmds))?
-  slot = machine.last.lock () |> .unwrap_or_else PoisonError::into_inner
-  w = slot.clone () |> .expect "init_sut ran"
+  slot = machine.last.lock ().unwrap_or_else PoisonError::into_inner
+  w    = slot.clone ().expect "init_sut ran"
   drop slot
-  settles (&w) |> .map_err (\e -> TestCaseError::fail ("after the commands: #{e}"))
+  (settles $ &w).map_err (\e -> TestCaseError::fail "after the commands: {e}")
 
 -- `cases` sequences of at most 12 commands, from a fixed seed (replayable;
 -- proptest shrinks a failure to a minimal sequence and prints it).
-model_check : u64 -> u32 -> Result<(), String>
+model_check : u64 -> u32 -> Result () String
 model_check seed cases =
-  machine = Machine { last = Arc::new (Mutex::new None), name = "model-#{seed}" }
+  machine = Machine {
+    last = Arc::new $ Mutex::new None,
+    name = "model-{seed}",
+  }
   mut config = Config::with_cases cases
   config.failure_persistence := None
   config.rng_seed := RngSeed::Fixed seed
   mut runner = TestRunner::new config
-  strategy = id_effect::testing::property::commands (&machine) (0usize .. 13usize)
-  result = runner.run (&strategy) (\cmds -> one_case (&machine) cmds)
-  result |> .map_err (\e -> e.to_string ())
+  strategy   = id_effect::testing::property::commands (&machine) (0usize..13usize)
+  result     = runner.run (&strategy) (\cmds -> one_case (&machine) cmds)
+  result.map_err (\e -> e.to_string ())
 
 -- 200 sequences in four tests (they run in parallel).
 test "model: 50 random command sequences (seed 1) keep the invariants and settle"
@@ -405,8 +419,10 @@ test "model: 50 random command sequences (seed 4) keep the invariants and settle
 -- ------------------------------------------------------------ interleavings
 
 -- How many calls are inside a section now, and the most there ever were.
-data Gauge { now Arc<AtomicUsize>, peak Arc<AtomicUsize> }
-  deriving (Clone, Default)
+@derive Clone Default
+data Gauge
+  now  (Arc AtomicUsize)
+  peak (Arc AtomicUsize)
 
 entered : &Gauge -> ()
 entered g =
@@ -424,72 +440,77 @@ peak_of g = g.peak.load Ordering::SeqCst
 
 -- `eff` inside the gauge, with a yield on either side of it: the points where
 -- the seeded executor lets another ready fiber in.
-watched : given <A: Send + 'static, E: Send + 'static> Gauge -> Effect<A, E, HNil> -> Effect<A, E, HNil>
+watched : given <A: Send + 'static, E: Send + 'static> Gauge -> Effect A E HNil -> Effect A E HNil
 watched g eff =
   (g1, g2) = (g.clone (), g.clone ())
-  enter = sync (move \-> entered (&g1)) : Effect<(), E, HNil>
-  leave = sync (move \-> left (&g2)) : Effect<(), Never, HNil>
-  enter |> .flat_map (\_u -> yield_fiber ()) |> .flat_map (move \_u -> eff) |> .flat_map (\a -> yield_fiber () |> .map (move \_u -> a)) |> .ensuring leave
+  enter    = (sync $ move \-> entered $ &g1) : Effect () E HNil
+  leave    = (sync $ move \-> left $ &g2) : Effect () Never HNil
+  (((enter.flat_map (\_u -> yield_fiber ())).flat_map (move \_u -> eff)).flat_map (\a -> (yield_fiber ()).map (move \_u -> a))).ensuring leave
 
 -- The simulator's forge writes, gauged.
-data WatchedForge { inner Sim, gauge Gauge }
-  deriving (Clone)
+@derive Clone
+data WatchedForge
+  inner Sim
+  gauge Gauge
 
 instance ForgeWrite WatchedForge
-  ensure_label : &self -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
-  ensure_label self r name colour description = watched (self.gauge.clone ()) (self.inner.ensure_label r name colour description)
+  ensure_label : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  ensure_label it r name colour description = watched (it.gauge.clone ()) $ it.inner.ensure_label r name colour description
 
-  ensure_issue : &self -> RepoId -> Option<u64> -> String -> String -> Effect<Issue, EqError, HNil>
-  ensure_issue self r existing title body = watched (self.gauge.clone ()) (self.inner.ensure_issue r existing title body)
+  ensure_issue : &Self -> RepoId -> Option u64 -> String -> String -> Effect Issue EqError HNil
+  ensure_issue it r existing title body = watched (it.gauge.clone ()) $ it.inner.ensure_issue r existing title body
 
-  ensure_pull : &self -> RepoId -> PullDraft -> Effect<Opened, EqError, HNil>
-  ensure_pull self r d = watched (self.gauge.clone ()) (self.inner.ensure_pull r d)
+  ensure_pull : &Self -> RepoId -> PullDraft -> Effect Opened EqError HNil
+  ensure_pull it r d = watched (it.gauge.clone ()) $ it.inner.ensure_pull r d
 
-  add_labels : &self -> RepoId -> u64 -> Vec<String> -> Effect<(), EqError, HNil>
-  add_labels self r n labels = watched (self.gauge.clone ()) (self.inner.add_labels r n labels)
+  add_labels : &Self -> RepoId -> u64 -> Vec String -> Effect () EqError HNil
+  add_labels it r n labels = watched (it.gauge.clone ()) $ it.inner.add_labels r n labels
 
-  edit_body : &self -> RepoId -> u64 -> String -> Effect<(), EqError, HNil>
-  edit_body self r n body = watched (self.gauge.clone ()) (self.inner.edit_body r n body)
+  edit_body : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
+  edit_body it r n body = watched (it.gauge.clone ()) $ it.inner.edit_body r n body
 
-  arm_merge : &self -> RepoId -> String -> Effect<(), EqError, HNil>
-  arm_merge self r node = watched (self.gauge.clone ()) (self.inner.arm_merge r node)
+  arm_merge : &Self -> RepoId -> String -> Effect () EqError HNil
+  arm_merge it r node = watched (it.gauge.clone ()) $ it.inner.arm_merge r node
 
-  fork : &self -> RepoId -> Effect<RepoId, EqError, HNil>
-  fork self r = watched (self.gauge.clone ()) (self.inner.fork r)
+  fork : &Self -> RepoId -> Effect RepoId EqError HNil
+  fork it r = watched (it.gauge.clone ()) $ it.inner.fork r
 
-  release : &self -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
-  release self r tag commit notes = watched (self.gauge.clone ()) (self.inner.release r tag commit notes)
+  release : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  release it r tag commit notes = watched (it.gauge.clone ()) $ it.inner.release r tag commit notes
 
 -- The simulator's git, its network calls (checkout, push) gauged.
-data WatchedGit { inner Sim, gauge Gauge }
-  deriving (Clone)
+@derive Clone
+data WatchedGit
+  inner Sim
+  gauge Gauge
 
 instance Git WatchedGit
-  checkout : &self -> RepoId -> String -> String -> Effect<(), EqError, HNil>
-  checkout self r rev dir = watched (self.gauge.clone ()) (self.inner.checkout r rev dir)
+  checkout : &Self -> RepoId -> String -> String -> Effect () EqError HNil
+  checkout it r rev dir = watched (it.gauge.clone ()) $ it.inner.checkout r rev dir
 
-  changes : &self -> String -> Effect<Vec<Change>, EqError, HNil>
-  changes self dir = self.inner.changes dir
+  changes : &Self -> String -> Effect (Vec Change) EqError HNil
+  changes it dir = it.inner.changes dir
 
-  commit : &self -> String -> String -> Effect<Option<String>, EqError, HNil>
-  commit self dir message = self.inner.commit dir message
+  commit : &Self -> String -> String -> Effect (Option String) EqError HNil
+  commit it dir message = it.inner.commit dir message
 
-  push : &self -> String -> RepoId -> String -> Lease -> Effect<(), EqError, HNil>
-  push self dir remote branch lease = watched (self.gauge.clone ()) (self.inner.push dir remote branch lease)
+  push : &Self -> String -> RepoId -> String -> Lease -> Effect () EqError HNil
+  push it dir remote branch lease = watched (it.gauge.clone ()) $ it.inner.push dir remote branch lease
 
-  discard : &self -> String -> Effect<(), Never, HNil>
-  discard self dir = self.inner.discard dir
+  discard : &Self -> String -> Effect () Never HNil
+  discard it dir = it.inner.discard dir
 
 -- The test agent, gauged; a session takes a minute of virtual time.
-data WatchedAgent { gauge Gauge }
+data WatchedAgent
+  gauge Gauge
 
 instance Agent WatchedAgent
-  session : &self -> String -> String -> Duration -> Effect<(), EqError, HNil>
-  session self brief dir limit =
-    work = suspend (move \-> fixer_session brief dir limit)
-    watched (self.gauge.clone ()) (sleep (Duration::from_secs 60) |> .flat_map (move \_u -> work))
+  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session it brief dir limit =
+    work = suspend $ move \-> fixer_session brief dir limit
+    watched (it.gauge.clone ()) $ (sleep $ Duration::from_secs 60).flat_map (move \_u -> work)
 
-fixer_session : String -> String -> Duration -> Effect<(), EqError, HNil>
+fixer_session : String -> String -> Duration -> Effect () EqError HNil
 fixer_session brief dir limit =
   f = Fixer
   f.session brief dir limit
@@ -498,51 +519,79 @@ fixer_session brief dir limit =
 -- released; d1 and d2 red, every update armed as it is pushed, so d3 merges
 -- on GitHub's turn), lib2 is released: the next pass fixes d1 and d2,
 -- releases d3, updates d4 and forks for them/d5 — five jobs at once.
-busy_members : Vec<&'static str>
-busy_members = .to_vec (["o/lib", "o/lib2", "o/d1", "o/d2", "o/d3", "o/d4", "them/d5"])
+busy_members : Vec (&'static str)
+busy_members = ["o/lib", "o/lib2", "o/d1", "o/d2", "o/d3", "o/d4", "them/d5"].to_vec ()
 
 busy : &str -> (Sim, Setup)
 busy name =
   sim = new "me"
-  for l in .to_vec (["lib", "lib2"])
-    add_repo (&sim) ("o/#{l}" |> .as_str) Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml l (Vec::new ()))]))
-    add_release (&sim) ("o/#{l}" |> .as_str) "v1.0.0"
-  for d in .to_vec ([("o/d1", "o/lib"), ("o/d2", "o/lib"), ("o/d3", "o/lib"), ("o/d4", "o/lib2"), ("them/d5", "o/lib2")])
-    short = d.0.rsplit '/' |> .next |> .unwrap_or "d"
-    permission = if d.0.starts_with "them/"
-      Permission::Read
-    else
-      Permission::Admin
-    add_repo (&sim) d.0 permission (.to_vec ([(.to_string "Cargo.toml", cargo_toml short (.to_vec ([(d.1.to_string (), .to_string "v1.0.0")])))]))
+  mut it = ["lib", "lib2"].to_vec ().into_iter ()
+  loop
+    Some l = it.next () else break
+    add_repo (&sim) ("o/{l}".as_str ()) Permission::Admin ([("Cargo.toml".to_string (), cargo_toml l (Vec::new ()))].to_vec ())
+    add_release (&sim) ("o/{l}".as_str ()) "v1.0.0"
+  mut it = [("o/d1", "o/lib"), ("o/d2", "o/lib"), ("o/d3", "o/lib"), ("o/d4", "o/lib2"), ("them/d5", "o/lib2")].to_vec ().into_iter ()
+  loop
+    Some d = it.next () else break
+    short = (d.0.rsplit '/').next ().unwrap_or "d"
+    permission =
+      | d.0.starts_with "them/" = Permission::Read
+      | _                       = Permission::Admin
+    add_repo (&sim) d.0 permission ([("Cargo.toml".to_string (), cargo_toml short ([(d.1.to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
   -- released before, so equilibrium releases d3 once its update is merged
   add_release (&sim) "o/d3" "v1.0.0"
   s = setup (&busy_members ()) name
   add_release (&sim) "o/lib" "v1.1.0"
   set_red (&sim) "o/d1" 5
   set_red (&sim) "o/d2" 5
-  first = pass_now (&s) (&sim) |> .expect "the first pass"
+  first = (pass_now (&s) $ &sim).expect "the first pass"
   assert_eq! \-> first.0.actions.len () \-> 3
-  tick (&sim)
+  tick $ &sim
   add_release (&sim) "o/lib2" "v1.1.0"
   (sim, s)
 
 -- The gauges' peaks: forge writes, git network calls, agent sessions.
-data Peaks { forge usize, git usize, agent usize }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+data Peaks
+  forge usize
+  git   usize
+  agent usize
 
 -- The busy pass on `exec` with `writes` forge writes allowed at once: its
 -- outcomes (sorted) and the peaks. A deadlock panics in run_test_on.
-interleaved : &TestExecutor -> usize -> &str -> (Vec<String>, Peaks)
+interleaved : &TestExecutor -> usize -> &str -> (Vec String, Peaks)
 interleaved exec writes name =
-  (sim, s) = busy name
+  (sim, s)            = busy name
   (forge, git, agent) = (Gauge::default (), Gauge::default (), Gauge::default ())
-  bounds = Bounds { forge_write = Semaphore::new writes, agent = Semaphore::new 1, git = Semaphore::new 2 }
-  caps = WriteCaps { forge = ForgeWriter (Arc::new (WatchedForge { inner = sim.clone (), gauge = forge.clone () })), git = GitTool (Arc::new (WatchedGit { inner = sim.clone (), gauge = git.clone () })), runner = crate::proc::scripted (crate::proc::script (Vec::new ())), agent = AgentTool (Arc::new (WatchedAgent { gauge = agent.clone () })), bounds }
-  eff = reconcile (reads_of (sim.clone ())) caps s None
-  done = id_effect::testing::expect_exit_success (id_effect::testing::run_test_on exec eff)
-  mut shown_outcomes = done.outcomes.iter () |> .map (\o -> "#{o:?}") |> .collect : Vec<String>
+  bounds = Bounds {
+    forge_write = Semaphore::new writes,
+    agent = Semaphore::new 1,
+    git = Semaphore::new 2,
+  }
+  caps = WriteCaps {
+    forge = ForgeWriter $ Arc::new (WatchedForge {
+      inner = sim.clone (),
+      gauge = forge.clone (),
+    }),
+    git = GitTool $ Arc::new (WatchedGit {
+      inner = sim.clone (),
+      gauge = git.clone (),
+    }),
+    runner = crate::proc::scripted $ crate::proc::script $ Vec::new (),
+    agent = AgentTool $ Arc::new (WatchedAgent {
+      gauge = agent.clone (),
+    }),
+    bounds,
+  }
+  eff = reconcile (reads_of $ sim.clone ()) caps s None
+  done = id_effect::testing::expect_exit_success $ id_effect::testing::run_test_on exec eff
+  mut shown_outcomes = (done.outcomes.iter ().map (\o -> "{o | ?}")).collect () : Vec String
   shown_outcomes.sort ()
-  (shown_outcomes, Peaks { forge = peak_of (&forge), git = peak_of (&git), agent = peak_of (&agent) })
+  (shown_outcomes, Peaks {
+    forge = peak_of $ &forge,
+    git = peak_of $ &git,
+    agent = peak_of $ &agent,
+  })
 
 one_seed : &TestExecutor -> &[String] -> ()
 one_seed exec expected =
@@ -556,15 +605,17 @@ one_seed exec expected =
 test "interleavings: five concurrent dependee jobs never deadlock, never overlap forge writes, and end alike under 64 seeds"
   fifo = interleaved (&TestExecutor::new ()) 1 "interleave"
   assert_eq! \-> fifo.0.len () \-> 5
-  assert! \-> fifo.0.iter () |> .all (\o -> o.contains "Done")
-  assert! \-> fifo.0.iter () |> .any (\o -> o.contains "kind: \"release\"")
-  id_effect::testing::assert_interleavings (0 .. 64u64) (\exec -> one_seed exec (&fifo.0))
+  assert! \-> fifo.0.iter ().all (\o -> o.contains "Done")
+  assert! \-> fifo.0.iter ().any (\o -> o.contains "kind: \"release\"")
+  id_effect::testing::assert_interleavings (0..64u64) (\exec -> one_seed exec $ &fifo.0)
 
 -- The gauges see overlap where the bound allows it: the yields around each
 -- call are real interleaving points (else the test above proves nothing).
 test "interleavings: with two forge writes allowed, some seed overlaps them"
   mut most = 0
-  for seed in 0 .. 16u64
+  mut it = (0..16u64).into_iter ()
+  loop
+    Some seed = it.next () else break
     got = interleaved (&TestExecutor::seeded seed) 2 "interleave-loose"
-    most := most |> .max got.1.forge
+    most := most.max got.1.forge
   assert_eq! \-> most \-> 2

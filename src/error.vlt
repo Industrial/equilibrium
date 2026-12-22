@@ -86,4 +86,4 @@ test "each kind has its disposition"
   assert_eq! \-> disposition $ &EqError::RateLimited 9 ("x".to_string ()) \-> WaitFor 9
   assert_eq! \-> disposition $ &EqError::Repo ("x".to_string ()) \-> SkipDependee
   assert_eq! \-> disposition $ &EqError::Auth ("x".to_string ()) \-> AbortPass
-  assert_eq! \-> (again $ &EqError::RateLimited 9 ("x".to_string ())).to_string \-> "rate limited for 9s: x"
+  assert_eq! \-> (again $ &EqError::RateLimited 9 ("x".to_string ())).to_string () \-> "rate limited for 9s: x"

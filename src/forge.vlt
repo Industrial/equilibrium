@@ -530,7 +530,7 @@ test "a user token (no token file) keeps READ and never asks for the installatio
   })
   snap = ok_of $ rl.0.snapshot (crate::model::repo_id "industrial" "equilibrium") (Vec::new ())
   assert_eq! \-> snap.permission \-> Permission::Read
-  assert_eq! \-> (calls_of $ &s).len \-> 1
+  assert_eq! \-> (calls_of $ &s).len () \-> 1
 
 test "an app token whose installation list cannot be read fails the snapshot, named by the call"
   recorded = (std::fs::read_to_string "tests/fixtures/github/snapshot-equilibrium.txt").expect "fixture"
@@ -589,7 +589,7 @@ test "the log tail: the job's log, escape sequences gone, its last lines"
     stderr = String::new (),
   })].to_vec ()
   tail = ok_of $ (r_of $ &s).log_tail (here ()) 42
-  assert_eq! \-> tail.lines ().count \-> 200
+  assert_eq! \-> tail.lines ().count () \-> 200
   assert! \-> tail.starts_with "line 50\n" && tail.ends_with "line 249"
   assert! \-> ((lines_of $ &s).first ().map (\l -> l.contains "--allow-escape-sequences repos/o/r/actions/jobs/42/logs")).unwrap_or false
 
@@ -695,13 +695,13 @@ test "a fork is looked for until GitHub has made it, on the executor's clock"
   assert_eq! \-> lines[3] \-> "api --include repos/me/r"
   never = scripted $ [("/forks", answer 202 forked), ("repos/me/r", answer 404 "{{}}")].to_vec ()
   assert_eq! \-> err_of $ (w_of $ &never).fork (here ()) \-> "Transient"
-  assert_eq! \-> (lines_of $ &never).len \-> 11
+  assert_eq! \-> (lines_of $ &never).len () \-> 11
 
 test "a release is made only when its tag has none"
   s = scripted $ [("releases/tags/v1.2.0", answer 200 "{{\"id\":1}}")].to_vec ()
   w = writer $ live_over $ &s
   ok_of $ w.0.release (here ()) ("v1.2.0".to_string ()) ("abc".to_string ()) ("notes".to_string ())
-  assert_eq! \-> (lines_of $ &s).len \-> 1
+  assert_eq! \-> (lines_of $ &s).len () \-> 1
   fresh = scripted $ [("releases/tags/v1.2.0", answer 404 "{{\"message\":\"Not Found\"}}"), ("-X POST repos/o/r/releases", answer 201 "{{\"id\":2}}")].to_vec ()
   ok_of $ (w_of $ &fresh).release (here ()) ("v1.2.0".to_string ()) ("abc".to_string ()) ("notes".to_string ())
   lines = lines_of $ &fresh

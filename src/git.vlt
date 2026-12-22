@@ -8,230 +8,225 @@
 -- is not on the forge). On github.com, git asks gh for credentials; no token
 -- is ever in a URL or an argument.
 
+import std::sync::Arc
+
+import id_effect::{Effect, HNil, Never, effect, fail, succeed, sync}
+
 import crate::caps::{Change, Git, GitTool, Lease}
 import crate::error::EqError
 import crate::model::RepoId
 import crate::run::{Cmd, Ran, Runners, checked, tail_lines}
-import id_effect::{Effect, HNil, Never, effect, fail, succeed, sync}
-import std::sync::Arc
 
 -- `host` is `https://github.com`; tests point it at a `file://` directory of
 -- bare repositories (`<host>/<owner>/<name>.git`). `name` and `email` sign
 -- equilibrium's commits.
-export data Live
-  { export runner Runners
-  , export cache String
-  , export name String
-  , export email String
-  , export host String
-  }
-  deriving (Clone)
+@derive Clone
+pub data Live
+  pub runner Runners
+  pub cache  String
+  pub name   String
+  pub email  String
+  pub host   String
 
-export live : Live -> GitTool
-live l = GitTool (Arc::new l)
+pub live : Live -> GitTool
+live l = GitTool $ Arc::new l
 
 -- ------------------------------------------------------------ pure parts
 
-export mirror_of : &Live -> &RepoId -> String
-mirror_of l r = "#{l.cache}/mirrors/#{r.owner}/#{r.name}.git"
+pub mirror_of : &Live -> &RepoId -> String
+mirror_of l r = "{l.cache}/mirrors/{r.owner}/{r.name}.git"
 
-export url_of : &Live -> &RepoId -> String
-url_of l r = "#{l.host}/#{r.owner}/#{r.name}.git"
+pub url_of : &Live -> &RepoId -> String
+url_of l r = "{l.host}/{r.owner}/{r.name}.git"
 
 -- The arguments that come before a network command: gh as the only
 -- credential helper, on GitHub only.
-export auth_args : &str -> Vec<String>
+pub auth_args : &str -> Vec String
 auth_args host =
-  if host.starts_with "https://github.com"
-    .to_vec ([.to_string "-c", .to_string "credential.helper=", .to_string "-c", .to_string "credential.helper=!gh auth git-credential"])
-  else
-    Vec::new ()
+  | host.starts_with "https://github.com" = ["-c".to_string (), "credential.helper=".to_string (), "-c".to_string (), "credential.helper=!gh auth git-credential".to_string ()].to_vec ()
+  | _                                     = Vec::new ()
 
 -- The `--force-with-lease` (or `--force`) argument for a push to `branch`.
-export lease_arg : &str -> &Lease -> String
+pub lease_arg : &str -> &Lease -> String
 lease_arg branch lease =
-  case lease of
-    Lease::Absent -> "--force-with-lease=refs/heads/#{branch}:"
-    Lease::At sha -> "--force-with-lease=refs/heads/#{branch}:#{sha}"
-    Lease::Anything -> .to_string "--force"
+  | lease is Lease::Absent   = "--force-with-lease=refs/heads/{branch}:"
+  | lease is Lease::At sha   = "--force-with-lease=refs/heads/{branch}:{sha}"
+  | lease is Lease::Anything = "--force".to_string ()
 
 -- A git failure that means the mirror itself is broken.
-export corrupt : &str -> bool
+pub corrupt : &str -> bool
 corrupt text =
   t = text.to_lowercase ()
   t.contains "not a git repository" || t.contains "corrupt" || t.contains "bad object" || t.contains "unable to read"
 
 -- A failed push, classified: a lost lease is Conflict, the network is
 -- Transient, anything else is Repo.
-export push_error : &str -> i32 -> &str -> EqError
+pub push_error : &str -> i32 -> &str -> EqError
 push_error what code stderr =
-  why = "#{what} exited #{code}:\n#{tail_lines stderr 20}"
-  t = stderr.to_lowercase ()
-  if t.contains "stale info" || t.contains "[rejected]" || t.contains "fetch first" || t.contains "non-fast-forward"
-    EqError::Conflict why
-  else if network (&t)
-    EqError::Transient why
-  else
-    EqError::Repo why
+  why = "{what} exited {code}:\n{tail_lines stderr 20}"
+  t   = stderr.to_lowercase ()
+  | t.contains "stale info" || t.contains "[rejected]" || t.contains "fetch first" || t.contains "non-fast-forward" = EqError::Conflict why
+  | network $ &t                                                                                                    = EqError::Transient why
+  | _                                                                                                               = EqError::Repo why
 
 network : &str -> bool
-network t =
-  t.contains "could not resolve host" || t.contains "connection" || t.contains "timed out" || t.contains "early eof" || t.contains "hung up" || t.contains "temporary failure" || t.contains "error: 5"
+network t = t.contains "could not resolve host" || t.contains "connection" || t.contains "timed out" || t.contains "early eof" || t.contains "hung up" || t.contains "temporary failure" || t.contains "error: 5"
 
 -- `git diff --numstat` output as changes; `-\t-\t` is a binary file.
-export numstat : &str -> Vec<Change>
-numstat text =
-  text.lines () |> .filter_map (\line -> change_of line) |> .collect
+pub numstat : &str -> Vec Change
+numstat text = (text.lines ().filter_map (\line -> change_of line)).collect ()
 
-change_of : &str -> Option<Change>
+change_of : &str -> Option Change
 change_of line =
-  parts = line.splitn 3 '\t' |> .collect : Vec<&str>
-  if parts.len () != 3
-    None
-  else
-    binary = parts[0] == "-" && parts[1] == "-"
-    added = number (parts[0])
-    removed = number (parts[1])
-    Some (Change { path = parts[2].to_string (), added, removed, binary })
+  parts = (line.splitn 3 '\t').collect () : Vec (&str)
+  | parts.len () != 3 = None
+  | _                 =
+    binary  = parts[0] == "-" && parts[1] == "-"
+    added   = number parts[0]
+    removed = number parts[1]
+    Some (Change {
+      path = parts[2].to_string (),
+      added,
+      removed,
+      binary,
+    })
 
 number : &str -> u64
-number s =
-  s.parse () |> .unwrap_or 0
+number s = s.parse ().unwrap_or 0
 
 -- The mirror a work tree belongs to, from its `.git` file
 -- (`gitdir: <mirror>/worktrees/<name>`).
-export mirror_of_worktree : &str -> Option<String>
+pub mirror_of_worktree : &str -> Option String
 mirror_of_worktree dir =
-  text = (std::fs::read_to_string ("#{dir}/.git") |> .ok)?
+  text   = (std::fs::read_to_string "{dir}/.git").ok ()?
   gitdir = (text.trim ().strip_prefix "gitdir:")?
-  p = std::path::Path::new (gitdir.trim ())
-  mirror = (p.parent () |> .and_then (\w -> w.parent ()))?
-  Some (mirror.to_string_lossy () |> .to_string)
+  p      = std::path::Path::new $ gitdir.trim ()
+  mirror = (p.parent ().and_then (\w -> w.parent ()))?
+  Some $ mirror.to_string_lossy ().to_string ()
 
 -- ------------------------------------------------------------ commands
 
 const UNIT : () = ()
 
-git_cmd : Vec<String> -> Cmd
-git_cmd args = Cmd { program = .to_string "git", args, cwd = None, env = Vec::new (), timeout = None }
+git_cmd : Vec String -> Cmd
+git_cmd args = Cmd {
+  program = "git".to_string (),
+  args,
+  cwd = None,
+  env = Vec::new (),
+  timeout = None,
+}
 
-strings : &[&str] -> Vec<String>
-strings xs = xs.iter () |> .map (\s -> s.to_string ()) |> .collect
+strings : &[&str] -> Vec String
+strings xs = (xs.iter ().map (\s -> s.to_string ())).collect ()
 
 -- git with these arguments; a non-zero exit is Repo; stdout trimmed.
-ok_git : Runners -> Vec<String> -> Effect<String, EqError, HNil>
+ok_git : Runners -> Vec String -> Effect String EqError HNil
 ok_git r args =
   c = git_cmd args
-  r.0.run (c.clone ()) |> .flat_map (move \ran -> crate::error::lifted (checked (&c) ran |> .map (\x -> x.stdout.trim () |> .to_string)))
+  (r.0.run (c.clone ())).flat_map (move \ran -> crate::error::lifted $ (checked (&c) ran).map (\x -> x.stdout.trim ().to_string ()))
 
 -- `git --git-dir <mirror> args…`, the network ones authenticated.
-in_mirror : &Live -> &str -> bool -> &[&str] -> Vec<String>
+in_mirror : &Live -> &str -> bool -> &[&str] -> Vec String
 in_mirror l mirror net args =
-  mut all = if net
-    auth_args (&l.host)
-  else
-    Vec::new ()
-  all.extend (strings (&["--git-dir", mirror]))
+  mut all =
+    | net = auth_args $ &l.host
+    | _   = Vec::new ()
+  all.extend (strings $ &["--git-dir", mirror])
   all.extend (strings args)
   all
 
 -- `git -C <dir> args…`.
-in_tree : &str -> &[&str] -> Vec<String>
+in_tree : &str -> &[&str] -> Vec String
 in_tree dir args =
-  mut all = strings (&["-C", dir])
+  mut all = strings $ &["-C", dir]
   all.extend (strings args)
   all
 
-exists : String -> Effect<bool, EqError, HNil>
-exists path = sync (move \-> std::path::Path::new (&path) |> .exists)
+exists : String -> Effect bool EqError HNil
+exists path = sync $ move \-> (std::path::Path::new $ &path).exists ()
 
-removed : String -> Effect<(), EqError, HNil>
-removed path = sync (move \-> remove_quietly (&path))
+removed : String -> Effect () EqError HNil
+removed path = sync $ move \-> remove_quietly $ &path
 
 remove_quietly : &str -> ()
 remove_quietly path =
-  std::fs::remove_dir_all path |> .ok ()
+  (std::fs::remove_dir_all path).ok ()
   ()
 
-cloned : Live -> RepoId -> Effect<String, EqError, HNil>
+cloned : Live -> RepoId -> Effect String EqError HNil
 cloned l repo =
-  mut args = auth_args (&l.host)
-  args.extend (.to_vec ([.to_string "clone", .to_string "--mirror", .to_string "--quiet", url_of (&l) (&repo), mirror_of (&l) (&repo)]))
+  mut args = auth_args $ &l.host
+  args.extend (["clone".to_string (), "--mirror".to_string (), "--quiet".to_string (), url_of (&l) $ &repo, mirror_of (&l) $ &repo].to_vec ())
   ok_git (l.runner.clone ()) args
 
 -- The mirror deleted and cloned again.
-recloned : Live -> RepoId -> Effect<String, EqError, HNil>
+recloned : Live -> RepoId -> Effect String EqError HNil
 recloned l repo =
-  m = mirror_of (&l) (&repo)
-  removed m |> .flat_map (move \_ -> cloned l repo)
+  m = mirror_of (&l) $ &repo
+  (removed m).flat_map (move \_ -> cloned l repo)
 
-fetched : Live -> RepoId -> Effect<String, EqError, HNil>
+fetched : Live -> RepoId -> Effect String EqError HNil
 fetched l repo =
-  m = mirror_of (&l) (&repo)
-  args = in_mirror (&l) (&m) true (&["fetch", "--prune", "--quiet", "origin"])
-  ok_git (l.runner.clone ()) args |> .catch (move \e -> again_if_corrupt l repo e)
+  m    = mirror_of (&l) $ &repo
+  args = in_mirror (&l) (&m) true $ &["fetch", "--prune", "--quiet", "origin"]
+  (ok_git (l.runner.clone ()) args).catch (move \e -> again_if_corrupt l repo e)
 
-again_if_corrupt : Live -> RepoId -> EqError -> Effect<String, EqError, HNil>
+again_if_corrupt : Live -> RepoId -> EqError -> Effect String EqError HNil
 again_if_corrupt l repo e =
-  if corrupt (&e.to_string ())
-    recloned l repo
-  else
-    fail e
+  | corrupt $ &e.to_string () = recloned l repo
+  | _                         = fail e
 
 -- The mirror, fetched when it exists, cloned when it does not.
-mirrored : Live -> RepoId -> Effect<String, EqError, HNil>
-mirrored l repo =
-  exists (mirror_of (&l) (&repo)) |> .flat_map (move \there -> fetched_or_cloned l repo there)
+mirrored : Live -> RepoId -> Effect String EqError HNil
+mirrored l repo = (exists $ mirror_of (&l) $ &repo).flat_map (move \there -> fetched_or_cloned l repo there)
 
-fetched_or_cloned : Live -> RepoId -> bool -> Effect<String, EqError, HNil>
+fetched_or_cloned : Live -> RepoId -> bool -> Effect String EqError HNil
 fetched_or_cloned l repo there =
-  if there
-    fetched l repo
-  else
-    cloned l repo
+  | there = fetched l repo
+  | _     = cloned l repo
 
-worktree_added : Live -> RepoId -> String -> String -> Effect<String, EqError, HNil>
+worktree_added : Live -> RepoId -> String -> String -> Effect String EqError HNil
 worktree_added l repo rev dir =
-  m = mirror_of (&l) (&repo)
-  args = in_mirror (&l) (&m) false (&["worktree", "add", "--quiet", "--detach", dir.as_str (), rev.as_str ()])
+  m    = mirror_of (&l) $ &repo
+  args = in_mirror (&l) (&m) false $ &["worktree", "add", "--quiet", "--detach", dir.as_str (), rev.as_str ()]
   ok_git (l.runner.clone ()) args
 
 -- The work tree; a corrupt mirror is cloned again and the work tree tried once more.
-checked_out : Live -> RepoId -> String -> String -> Effect<(), EqError, HNil>
+checked_out : Live -> RepoId -> String -> String -> Effect () EqError HNil
 checked_out l repo rev dir =
   (l2, repo2, rev2, dir2) = (l.clone (), repo.clone (), rev.clone (), dir.clone ())
-  first = mirrored (l.clone ()) (repo.clone ()) |> .flat_map (move \_ -> worktree_added l repo rev dir)
-  first |> .catch (move \e -> worktree_again l2 repo2 rev2 dir2 e) |> .map (\_ -> ())
+  first = (mirrored (l.clone ()) $ repo.clone ()).flat_map (move \_ -> worktree_added l repo rev dir)
+  (first.catch (move \e -> worktree_again l2 repo2 rev2 dir2 e)).map (\_ -> ())
 
-worktree_again : Live -> RepoId -> String -> String -> EqError -> Effect<String, EqError, HNil>
+worktree_again : Live -> RepoId -> String -> String -> EqError -> Effect String EqError HNil
 worktree_again l repo rev dir e =
-  if corrupt (&e.to_string ())
+  | corrupt $ &e.to_string () =
     (l2, repo2) = (l.clone (), repo.clone ())
-    recloned l2 repo2 |> .flat_map (move \_ -> worktree_added l repo rev dir)
-  else
-    fail e
+    (recloned l2 repo2).flat_map (move \_ -> worktree_added l repo rev dir)
+  | _                         = fail e
 
-staged : Runners -> String -> Effect<String, EqError, HNil>
-staged r dir = ok_git r (in_tree (&dir) (&["add", "-A"]))
+staged : Runners -> String -> Effect String EqError HNil
+staged r dir = ok_git r $ in_tree (&dir) $ &["add", "-A"]
 
-changes_of : Runners -> String -> Effect<Vec<Change>, EqError, HNil>
+changes_of : Runners -> String -> Effect (Vec Change) EqError HNil
 changes_of r dir =
-  r2 = r.clone ()
-  args = in_tree (&dir) (&["diff", "--cached", "--numstat", "--no-renames", "HEAD"])
-  staged r dir |> .flat_map (move \_ -> ok_git r2 args) |> .map (\out -> numstat (&out))
+  r2   = r.clone ()
+  args = in_tree (&dir) $ &["diff", "--cached", "--numstat", "--no-renames", "HEAD"]
+  ((staged r dir).flat_map (move \_ -> ok_git r2 args)).map (\out -> numstat $ &out)
 
 -- `git commit` as equilibrium: no hooks, no signing, whatever the user's
 -- global configuration says.
-commit_args : &Live -> &str -> &str -> Vec<String>
+commit_args : &Live -> &str -> &str -> Vec String
 commit_args l dir message =
-  mut all = .to_vec ([.to_string "-c", "user.name=#{l.name}", .to_string "-c", "user.email=#{l.email}", .to_string "-c", .to_string "commit.gpgsign=false"])
-  all.extend (in_tree dir (&["commit", "--quiet", "--no-verify", "-m", message]))
+  mut all = ["-c".to_string (), "user.name={l.name}", "-c".to_string (), "user.email={l.email}", "-c".to_string (), "commit.gpgsign=false".to_string ()].to_vec ()
+  all.extend (in_tree dir $ &["commit", "--quiet", "--no-verify", "-m", message])
   all
 
-committed : Live -> String -> String -> Effect<Option<String>, EqError, HNil>
+committed : Live -> String -> String -> Effect (Option String) EqError HNil
 committed l dir message =
-  r = l.runner.clone ()
-  quiet = git_cmd (in_tree (&dir) (&["diff", "--cached", "--quiet", "HEAD"]))
+  r     = l.runner.clone ()
+  quiet = git_cmd $ in_tree (&dir) $ &["diff", "--cached", "--quiet", "HEAD"]
   effect!
     let _ = ~staged(r.clone(), dir.clone());
     let ran = ~r.0.run(quiet.clone());
@@ -245,161 +240,176 @@ committed l dir message =
       ~crate::error::lifted(checked(&quiet, ran).map(|_| None))
     }
 
-pushed : Live -> String -> RepoId -> String -> Lease -> Effect<(), EqError, HNil>
+pushed : Live -> String -> RepoId -> String -> Lease -> Effect () EqError HNil
 pushed l dir remote branch lease =
-  mut args = auth_args (&l.host)
-  target = "HEAD:refs/heads/#{branch}"
-  lease_flag = lease_arg (&branch) (&lease)
-  args.extend (in_tree (&dir) (&["push", "--quiet", "--no-verify", "--porcelain", url_of (&l) (&remote) |> .as_str, target.as_str (), lease_flag.as_str ()]))
-  c = git_cmd args
-  what = crate::run::shown (&c)
-  l.runner.0.run c |> .flat_map (move \ran -> push_result what ran)
+  mut args   = auth_args $ &l.host
+  target     = "HEAD:refs/heads/{branch}"
+  lease_flag = lease_arg (&branch) $ &lease
+  args.extend (in_tree (&dir) $ &["push", "--quiet", "--no-verify", "--porcelain", (url_of (&l) $ &remote).as_str (), target.as_str (), lease_flag.as_str ()])
+  c    = git_cmd args
+  what = crate::run::shown $ &c
+  (l.runner.0.run c).flat_map (move \ran -> push_result what ran)
 
-push_result : String -> Ran -> Effect<(), EqError, HNil>
+push_result : String -> Ran -> Effect () EqError HNil
 push_result what ran =
-  if ran.code == 0
-    succeed UNIT
-  else
+  | ran.code == 0 = succeed UNIT
+  | _             =
     -- --porcelain puts the per-ref verdict ("[rejected] … (stale info)") on stdout.
-    fail (push_error (&what) ran.code ("#{ran.stdout}\n#{ran.stderr}" |> .as_str))
+    fail $ push_error (&what) ran.code $ "{ran.stdout}\n{ran.stderr}".as_str ()
 
 -- An effect whose outcome does not matter: a finalizer's step.
-quietly : given <A: Send + 'static> Effect<A, EqError, HNil> -> Effect<(), Never, HNil>
-quietly eff = eff |> .map (\_ -> ()) |> .catch (\_ -> succeed UNIT)
+quietly : given <A: Send + 'static> Effect A EqError HNil -> Effect () Never HNil
+quietly eff = (eff.map (\_ -> ())).catch (\_ -> succeed UNIT)
 
-discarded : Runners -> String -> Effect<(), Never, HNil>
+discarded : Runners -> String -> Effect () Never HNil
 discarded r dir =
-  case mirror_of_worktree (&dir) of
-    None -> quietly (removed dir)
-    Some m ->
-      (r2, m2, dir2) = (r.clone (), m.clone (), dir.clone ())
-      remove = quietly (ok_git r (strings (&["--git-dir", m.as_str (), "worktree", "remove", "--force", dir.as_str ()])))
-      remove |> .flat_map (move \_ -> quietly (removed dir2)) |> .flat_map (move \_ -> quietly (ok_git r2 (strings (&["--git-dir", m2.as_str (), "worktree", "prune"]))))
+  | mirror_of_worktree (&dir) is None   = quietly $ removed dir
+  | mirror_of_worktree (&dir) is Some m =
+    (r2, m2, dir2) = (r.clone (), m.clone (), dir.clone ())
+    remove         = quietly $ ok_git r $ strings $ &["--git-dir", m.as_str (), "worktree", "remove", "--force", dir.as_str ()]
+    (remove.flat_map (move \_ -> quietly $ removed dir2)).flat_map (move \_ -> quietly $ ok_git r2 $ strings $ &["--git-dir", m2.as_str (), "worktree", "prune"])
 
 instance Git Live
-  checkout : &self -> RepoId -> String -> String -> Effect<(), EqError, HNil>
-  checkout self repo rev dir = checked_out (self.clone ()) repo rev dir
+  checkout : &Self -> RepoId -> String -> String -> Effect () EqError HNil
+  checkout it repo rev dir = checked_out (it.clone ()) repo rev dir
 
-  changes : &self -> String -> Effect<Vec<Change>, EqError, HNil>
-  changes self dir = changes_of (self.runner.clone ()) dir
+  changes : &Self -> String -> Effect (Vec Change) EqError HNil
+  changes it dir = changes_of (it.runner.clone ()) dir
 
-  commit : &self -> String -> String -> Effect<Option<String>, EqError, HNil>
-  commit self dir message = committed (self.clone ()) dir message
+  commit : &Self -> String -> String -> Effect (Option String) EqError HNil
+  commit it dir message = committed (it.clone ()) dir message
 
-  push : &self -> String -> RepoId -> String -> Lease -> Effect<(), EqError, HNil>
-  push self dir remote branch lease = pushed (self.clone ()) dir remote branch lease
+  push : &Self -> String -> RepoId -> String -> Lease -> Effect () EqError HNil
+  push it dir remote branch lease = pushed (it.clone ()) dir remote branch lease
 
-  discard : &self -> String -> Effect<(), Never, HNil>
-  discard self dir = discarded (self.runner.clone ()) dir
+  discard : &Self -> String -> Effect () Never HNil
+  discard it dir = discarded (it.runner.clone ()) dir
 
 -- ------------------------------------------------------------ tests
 
 test "numstat lines are changes; -\t- is binary"
   cs = numstat "3\t1\tsrc/a.rs\n-\t-\tlogo.png\n0\t5\tgone.txt\n"
   assert_eq! \-> cs.len () \-> 3
-  assert_eq! \-> cs[0] \-> Change { path = .to_string "src/a.rs", added = 3, removed = 1, binary = false }
+  assert_eq! \-> cs[0] \-> Change {
+    path = "src/a.rs".to_string (),
+    added = 3,
+    removed = 1,
+    binary = false,
+  }
   assert! \-> cs[1].binary && cs[1].path == "logo.png"
   assert_eq! \-> cs[2].removed \-> 5
 
 test "leases, auth and push failures as arguments and dispositions"
-  assert_eq! \-> lease_arg "b" (&Lease::Absent) \-> "--force-with-lease=refs/heads/b:"
-  assert_eq! \-> lease_arg "b" (&Lease::At (.to_string "abc")) \-> "--force-with-lease=refs/heads/b:abc"
-  assert_eq! \-> lease_arg "b" (&Lease::Anything) \-> "--force"
-  assert_eq! \-> auth_args "https://github.com" |> .len \-> 4
-  assert! \-> auth_args "file:///tmp/x" |> .is_empty
+  assert_eq! \-> lease_arg "b" $ &Lease::Absent \-> "--force-with-lease=refs/heads/b:"
+  assert_eq! \-> lease_arg "b" $ &Lease::At ("abc".to_string ()) \-> "--force-with-lease=refs/heads/b:abc"
+  assert_eq! \-> lease_arg "b" $ &Lease::Anything \-> "--force"
+  assert_eq! \-> (auth_args "https://github.com").len () \-> 4
+  assert! \-> (auth_args "file:///tmp/x").is_empty ()
   pe1 = push_error "git push" 1 " ! [rejected] HEAD -> b (stale info)"
-  assert! \-> matches! (pe1, EqError::Conflict (_))
+  assert! \-> matches!(pe1, EqError::Conflict (_))
   pe2 = push_error "git push" 128 "fatal: unable to access: Could not resolve host: github.com"
-  assert! \-> matches! (pe2, EqError::Transient (_))
+  assert! \-> matches!(pe2, EqError::Transient (_))
   pe3 = push_error "git push" 128 "remote: Permission denied"
-  assert! \-> matches! (pe3, EqError::Repo (_))
+  assert! \-> matches!(pe3, EqError::Repo (_))
   assert! \-> corrupt "fatal: not a git repository: '/c/m.git'"
 
-#[cfg(test)]
+@cfg test
 sh_in : &str -> &str -> ()
 sh_in dir script =
-  status = std::process::Command::new "sh" |> .arg "-c" |> .arg script |> .current_dir dir |> .env "GIT_AUTHOR_NAME" "t" |> .env "GIT_AUTHOR_EMAIL" "t@t" |> .env "GIT_COMMITTER_NAME" "t" |> .env "GIT_COMMITTER_EMAIL" "t@t" |> .status |> .expect script
+  status = ((((((((std::process::Command::new "sh").arg "-c").arg script).current_dir dir).env "GIT_AUTHOR_NAME" "t").env "GIT_AUTHOR_EMAIL" "t@t").env "GIT_COMMITTER_NAME" "t").env "GIT_COMMITTER_EMAIL" "t@t").status ().expect script
   assert! \-> status.success ()
   ()
 
-#[cfg(test)]
-ok : given <A: Send + 'static> Effect<A, EqError, HNil> -> A
-ok eff = id_effect::testing::expect_exit_success (id_effect::Runtime::global () |> .block_on eff)
+@cfg test
+ok : given <A: Send + 'static> Effect A EqError HNil -> A
+ok eff = id_effect::testing::expect_exit_success $ (id_effect::Runtime::global ()).block_on eff
 
-#[cfg(test)]
-err : given <A: Send + std::fmt::Debug + 'static> Effect<A, EqError, HNil> -> EqError
-err eff = id_effect::testing::expect_exit_failure (id_effect::Runtime::global () |> .block_on eff)
+@cfg test
+err : given <A: Send + std::fmt::Debug + 'static> Effect A EqError HNil -> EqError
+err eff = id_effect::testing::expect_exit_failure $ (id_effect::Runtime::global ()).block_on eff
 
-#[cfg(test)]
+@cfg test
 sha_of : &str -> &str -> String
 sha_of git_dir rev =
-  out = std::process::Command::new "git" |> .arg "--git-dir" |> .arg git_dir |> .arg "rev-parse" |> .arg rev |> .output |> .expect "rev-parse"
-  String::from_utf8_lossy (&out.stdout) |> .trim |> .to_string
+  out = (((((std::process::Command::new "git").arg "--git-dir").arg git_dir).arg "rev-parse").arg rev).output ().expect "rev-parse"
+  (String::from_utf8_lossy $ &out.stdout).trim ().to_string ()
 
 -- A host directory with a bare `o/r.git` holding one commit on main.
-#[cfg(test)]
+@cfg test
 world : &str -> (String, Live, RepoId)
 world name =
-  root = std::env::temp_dir () |> .join ("equilibrium-git-#{name}-#{std::process::id ()}") |> .to_string_lossy |> .to_string
-  remove_quietly (&root)
-  std::fs::create_dir_all ("#{root}/host/o") |> .expect "dirs"
+  root = ((std::env::temp_dir ()).join "equilibrium-git-{name}-{std::process::id ()}").to_string_lossy ().to_string ()
+  remove_quietly $ &root
+  (std::fs::create_dir_all "{root}/host/o").expect "dirs"
   sh_in (&root) "git init -q --bare -b main host/o/r.git && git init -q -b main seed && cd seed && echo one > a.txt && git add . && git -c commit.gpgsign=false commit --no-verify -qm base && git push --no-verify -q ../host/o/r.git main"
-  l = Live { runner = crate::proc::live (crate::proc::default_env ()), cache = "#{root}/cache", name = .to_string "equilibrium", email = .to_string "eq@example.invalid", host = "file://#{root}/host" }
+  l = Live {
+    runner = crate::proc::live $ crate::proc::default_env (),
+    cache = "{root}/cache",
+    name = "equilibrium".to_string (),
+    email = "eq@example.invalid".to_string (),
+    host = "file://{root}/host",
+  }
   (root, l, crate::model::repo_id "o" "r")
 
 test "checkout, changes, commit and push under each lease, then discard"
   (root, l, repo) = world "flow"
-  g = live (l.clone ())
-  dir = "#{root}/work"
-  ok (g.0.checkout (repo.clone ()) (.to_string "main") (dir.clone ()))
-  assert! \-> std::path::Path::new ("#{root}/cache/mirrors/o/r.git" |> .as_str) |> .exists
-  assert_eq! \-> std::fs::read_to_string ("#{dir}/a.txt") |> .expect "checked out" \-> "one\n"
-  assert_eq! \-> ok (g.0.commit (dir.clone ()) (.to_string "nothing")) \-> None
-  std::fs::write ("#{dir}/a.txt") "two\nthree\n" |> .expect "edit"
-  std::fs::write ("#{dir}/b.txt") "new\n" |> .expect "new file"
-  cs = ok (g.0.changes (dir.clone ()))
+  g = live $ l.clone ()
+  dir = "{root}/work"
+  ok $ g.0.checkout (repo.clone ()) ("main".to_string ()) (dir.clone ())
+  assert! \-> (std::path::Path::new $ "{root}/cache/mirrors/o/r.git".as_str ()).exists ()
+  assert_eq! \-> (std::fs::read_to_string "{dir}/a.txt").expect "checked out" \-> "one\n"
+  assert_eq! \-> ok $ g.0.commit (dir.clone ()) ("nothing".to_string ()) \-> None
+  (std::fs::write "{dir}/a.txt" "two\nthree\n").expect "edit"
+  (std::fs::write "{dir}/b.txt" "new\n").expect "new file"
+  cs = ok $ g.0.changes (dir.clone ())
   assert_eq! \-> cs.len () \-> 2
-  assert! \-> cs.iter () |> .any (\c -> c.path == "b.txt" && c.added == 1)
-  sha = ok (g.0.commit (dir.clone ()) (.to_string "chore: two")) |> .expect "a commit"
+  assert! \-> cs.iter ().any (\c -> c.path == "b.txt" && c.added == 1)
+  sha = (ok $ g.0.commit (dir.clone ()) ("chore: two".to_string ())).expect "a commit"
   assert_eq! \-> sha.len () \-> 40
-  ok (g.0.push (dir.clone ()) (repo.clone ()) (.to_string "eq/update") Lease::Absent)
-  bare = "#{root}/host/o/r.git"
+  ok $ g.0.push (dir.clone ()) (repo.clone ()) ("eq/update".to_string ()) Lease::Absent
+  bare = "{root}/host/o/r.git"
   assert_eq! \-> sha_of (&bare) "eq/update" \-> sha
   -- The same commit again is up to date: no update, so no lease to lose.
-  ok (g.0.push (dir.clone ()) (repo.clone ()) (.to_string "eq/update") Lease::Absent)
-  std::fs::write ("#{dir}/c.txt") "c\n" |> .expect "another"
-  sha2 = ok (g.0.commit (dir.clone ()) (.to_string "chore: c")) |> .expect "a commit"
-  e = err (g.0.push (dir.clone ()) (repo.clone ()) (.to_string "eq/update") Lease::Absent)
-  assert! \-> matches! (e, EqError::Conflict (_))
-  stale = err (g.0.push (dir.clone ()) (repo.clone ()) (.to_string "eq/update") (Lease::At (sha_of (&bare) "main")))
-  assert! \-> matches! (stale, EqError::Conflict (_))
-  ok (g.0.push (dir.clone ()) (repo.clone ()) (.to_string "eq/update") (Lease::At (sha.clone ())))
+  ok $ g.0.push (dir.clone ()) (repo.clone ()) ("eq/update".to_string ()) Lease::Absent
+  (std::fs::write "{dir}/c.txt" "c\n").expect "another"
+  sha2 = (ok $ g.0.commit (dir.clone ()) ("chore: c".to_string ())).expect "a commit"
+  e    = err $ g.0.push (dir.clone ()) (repo.clone ()) ("eq/update".to_string ()) Lease::Absent
+  assert! \-> matches!(e, EqError::Conflict (_))
+  stale = err $ g.0.push (dir.clone ()) (repo.clone ()) ("eq/update".to_string ()) (Lease::At $ sha_of (&bare) "main")
+  assert! \-> matches!(stale, EqError::Conflict (_))
+  ok $ g.0.push (dir.clone ()) (repo.clone ()) ("eq/update".to_string ()) (Lease::At $ sha.clone ())
   assert_eq! \-> sha_of (&bare) "eq/update" \-> sha2
-  ok (g.0.push (dir.clone ()) (repo.clone ()) (.to_string "main") Lease::Anything)
+  ok $ g.0.push (dir.clone ()) (repo.clone ()) ("main".to_string ()) Lease::Anything
   assert_eq! \-> sha_of (&bare) "main" \-> sha2
-  id_effect::testing::expect_exit_success (id_effect::Runtime::global () |> .block_on (g.0.discard (dir.clone ())))
-  assert! \-> !(std::path::Path::new (&dir) |> .exists)
+  id_effect::testing::expect_exit_success $ (id_effect::Runtime::global ()).block_on (g.0.discard (dir.clone ()))
+  assert! \-> !((std::path::Path::new $ &dir).exists ())
   -- The mirror is fetched again for a second work tree, and sees the push.
-  dir2 = "#{root}/work2"
-  ok (g.0.checkout (repo.clone ()) (.to_string "eq/update") (dir2.clone ()))
-  assert_eq! \-> std::fs::read_to_string ("#{dir2}/c.txt") |> .expect "fetched" \-> "c\n"
-  id_effect::testing::expect_exit_success (id_effect::Runtime::global () |> .block_on (g.0.discard (dir2.clone ())))
-  remove_quietly (&root)
+  dir2 = "{root}/work2"
+  ok $ g.0.checkout (repo.clone ()) ("eq/update".to_string ()) (dir2.clone ())
+  assert_eq! \-> (std::fs::read_to_string "{dir2}/c.txt").expect "fetched" \-> "c\n"
+  id_effect::testing::expect_exit_success $ (id_effect::Runtime::global ()).block_on (g.0.discard (dir2.clone ()))
+  remove_quietly $ &root
 
 test "a corrupt mirror is cloned again"
   (root, l, repo) = world "corrupt"
-  g = live (l.clone ())
-  std::fs::create_dir_all ("#{root}/cache/mirrors/o/r.git") |> .expect "dirs"
-  std::fs::write ("#{root}/cache/mirrors/o/r.git/HEAD") "garbage" |> .expect "junk"
-  dir = "#{root}/work"
-  ok (g.0.checkout (repo.clone ()) (.to_string "main") (dir.clone ()))
-  assert_eq! \-> std::fs::read_to_string ("#{dir}/a.txt") |> .expect "checked out" \-> "one\n"
-  id_effect::testing::expect_exit_success (id_effect::Runtime::global () |> .block_on (g.0.discard (dir.clone ())))
-  remove_quietly (&root)
+  g = live $ l.clone ()
+  (std::fs::create_dir_all "{root}/cache/mirrors/o/r.git").expect "dirs"
+  (std::fs::write "{root}/cache/mirrors/o/r.git/HEAD" "garbage").expect "junk"
+  dir = "{root}/work"
+  ok $ g.0.checkout (repo.clone ()) ("main".to_string ()) (dir.clone ())
+  assert_eq! \-> (std::fs::read_to_string "{dir}/a.txt").expect "checked out" \-> "one\n"
+  id_effect::testing::expect_exit_success $ (id_effect::Runtime::global ()).block_on (g.0.discard (dir.clone ()))
+  remove_quietly $ &root
 
 test "discarding a directory that is no work tree removes it and never fails"
-  dir = std::env::temp_dir () |> .join ("equilibrium-git-plain-#{std::process::id ()}") |> .to_string_lossy |> .to_string
-  std::fs::create_dir_all (&dir) |> .expect "dir"
-  g = live (Live { runner = crate::proc::live (crate::proc::default_env ()), cache = .to_string "/nonexistent", name = .to_string "e", email = .to_string "e@e", host = .to_string "file:///nonexistent" })
-  id_effect::testing::expect_exit_success (id_effect::Runtime::global () |> .block_on (g.0.discard (dir.clone ())))
-  assert! \-> !(std::path::Path::new (&dir) |> .exists)
+  dir = ((std::env::temp_dir ()).join "equilibrium-git-plain-{std::process::id ()}").to_string_lossy ().to_string ()
+  (std::fs::create_dir_all $ &dir).expect "dir"
+  g = live (Live {
+    runner = crate::proc::live $ crate::proc::default_env (),
+    cache = "/nonexistent".to_string (),
+    name = "e".to_string (),
+    email = "e@e".to_string (),
+    host = "file:///nonexistent".to_string (),
+  })
+  id_effect::testing::expect_exit_success $ (id_effect::Runtime::global ()).block_on (g.0.discard (dir.clone ()))
+  assert! \-> !((std::path::Path::new $ &dir).exists ())
