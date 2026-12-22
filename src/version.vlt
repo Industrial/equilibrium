@@ -2,156 +2,148 @@
 -- conventional commits, release notes, and the lowest version a dependency
 -- requirement names. Pure.
 
-import crate::model::Commit
 import semver::{Op, Version, VersionReq}
+
+import crate::model::Commit
 
 -- How far a release moves, by the commits in it. Ordered: the release level
 -- of several commits is their maximum.
-export data Level
+@derive Debug Clone Copy PartialEq Eq PartialOrd Ord
+pub data Level
   = Patch
   | Minor
   | Major
-  deriving (Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)
 
 -- A release tag's version: `v1.2.3` or `1.2.3`. Pre-releases and anything
 -- that is not semver are None.
-export parse_tag : &str -> Option<Version>
+pub parse_tag : &str -> Option Version
 parse_tag tag =
-  t = tag.trim ()
-  bare = t.strip_prefix 'v' |> .unwrap_or t
-  v = (Version::parse bare |> .ok ())?
-  if v.pre.is_empty ()
-    Some v
-  else
-    None
+  t    = tag.trim ()
+  bare = (t.strip_prefix 'v').unwrap_or t
+  v    = (Version::parse bare).ok ()?
+  | v.pre.is_empty () = Some v
+  | _                 = None
 
 -- The newest release among `tags`, by semver (not string) order, with the
 -- tag that names it. Two tags of one version (`v1.0.0`, `1.0.0`): the
 -- greater tag string, so the answer does not depend on the order given.
-export newest : &[String] -> Option<(String, Version)>
-newest tags =
-  tags.iter () |> .filter_map (\t -> tagged t) |> .max_by (\a b -> a.1.cmp (&b.1) |> .then (a.0.cmp (&b.0)))
+pub newest : &[String] -> Option (String, Version)
+newest tags = (tags.iter ().filter_map (\t -> tagged t)).max_by (\a b -> (a.1.cmp (&b.1)).then (a.0.cmp (&b.0)))
 
-tagged : &str -> Option<(String, Version)>
-tagged t = parse_tag t |> .map (\v -> (t.to_string (), v))
+tagged : &str -> Option (String, Version)
+tagged t = (parse_tag t).map (\v -> (t.to_string (), v))
 
 -- The tag a release of `v` gets.
-export tag_of : &Version -> String
-tag_of v = "v#{v}"
+pub tag_of : &Version -> String
+tag_of v = "v{v}"
 
 -- A conventional-commit headline's type (lowercase) and whether it carries
 -- `!`: `feat(x)!: y` → ("feat", true). None when the headline is not one.
-export kind_of : &str -> Option<(String, bool)>
+pub kind_of : &str -> Option (String, bool)
 kind_of headline =
   (head, _) = (headline.split_once ':')?
-  bang = head.ends_with '!'
-  typed = head.trim_end_matches '!'
-  ty = typed.split '(' |> .next () |> .unwrap_or ""
-  rest = &typed[ty.len () .. typed.len ()]
-  scoped = rest.is_empty () || (rest.starts_with '(' && rest.ends_with ')')
-  word = ty.chars () |> .all (\c -> c.is_ascii_alphanumeric ())
-  if !(ty.is_empty ()) && scoped && word
-    Some ((ty.to_lowercase (), bang))
-  else
-    None
+  bang      = head.ends_with '!'
+  typed     = head.trim_end_matches '!'
+  ty        = (typed.split '(').next ().unwrap_or ""
+  rest      = &typed[ty.len ()..typed.len ()]
+  scoped    = rest.is_empty () || rest.starts_with '(' && rest.ends_with ')'
+  word      = ty.chars ().all (\c -> c.is_ascii_alphanumeric ())
+  | !(ty.is_empty ()) && scoped && word = Some (ty.to_lowercase (), bang)
+  | _                                   = None
 
 -- What one commit asks of the next release: `type!:` or a BREAKING CHANGE
 -- footer → Major, `feat` → Minor, anything else → Patch.
-export level_of : &Commit -> Level
+pub level_of : &Commit -> Level
 level_of c =
-  if c.body.contains "BREAKING CHANGE" || c.body.contains "BREAKING-CHANGE"
+  | c.body.contains "BREAKING CHANGE" || c.body.contains "BREAKING-CHANGE" =
     return Major
-  case kind_of (&c.headline) of
-    None -> Patch
-    Some k ->
-      if k.1
-        Major
-      else if k.0 == "feat"
-        Minor
-      else
-        Patch
+
+  | kind_of (&c.headline) is None   = Patch
+  | kind_of (&c.headline) is Some k =
+    | k.1           = Major
+    | k.0 == "feat" = Minor
+    | _             = Patch
 
 -- The level of a release of `commits`; None when there is nothing to release.
-export release_level : &[Commit] -> Option<Level>
-release_level commits = commits.iter () |> .map level_of |> .max ()
+pub release_level : &[Commit] -> Option Level
+release_level commits = (commits.iter ().map level_of).max ()
 
 -- The version after `current` at `level`. The first release is 0.1.0. Below
 -- 1.0.0 the minor is the breaking position, so Major and Minor both move it.
-export next_version : Option<&Version> -> Level -> Version
+pub next_version : Option (&Version) -> Level -> Version
 next_version current level =
-  case current of
-    None -> Version::new 0 1 0
-    Some v -> bumped v level
+  | current is None   = Version::new 0 1 0
+  | current is Some v = bumped v level
 
 bumped : &Version -> Level -> Version
 bumped v level =
-  if v.major == 0
-    case level of
-      Patch -> Version::new 0 v.minor (v.patch + 1)
-      _ -> Version::new 0 (v.minor + 1) 0
-  else
-    case level of
-      Patch -> Version::new v.major v.minor (v.patch + 1)
-      Minor -> Version::new v.major (v.minor + 1) 0
-      Major -> Version::new (v.major + 1) 0 0
+  | v.major == 0 =
+    | level is Patch = Version::new 0 v.minor (v.patch + 1)
+    | _              = Version::new 0 (v.minor + 1) 0
+  | _            =
+    | level is Patch = Version::new v.major v.minor (v.patch + 1)
+    | level is Minor = Version::new v.major (v.minor + 1) 0
+    | level is Major = Version::new (v.major + 1) 0 0
 
 -- The first seven characters of a commit id.
-export short : &str -> String
-short oid = oid.chars () |> .take 7 |> .collect
+pub short : &str -> String
+short oid = (oid.chars ().take 7).collect ()
 
 -- Markdown release notes: a section per level, newest commit first as given,
 -- one `- headline (shortsha)` line per commit; empty sections left out.
-export notes_of : &[Commit] -> String
+pub notes_of : &[Commit] -> String
 notes_of commits =
   sections = [(Major, "Breaking"), (Minor, "Features"), (Patch, "Fixes and other changes")]
-  parts = sections.iter () |> .filter_map (\s -> section_of commits s.0 s.1) |> .collect : Vec<String>
+  parts    = (sections.iter ().filter_map (\s -> section_of commits s.0 s.1)).collect () : Vec String
   parts.join "\n"
 
-section_of : &[Commit] -> Level -> &str -> Option<String>
+section_of : &[Commit] -> Level -> &str -> Option String
 section_of commits level title =
-  lines = commits.iter () |> .filter (\c -> level_of c == level) |> .map note_line |> .collect : Vec<String>
-  if lines.is_empty ()
-    None
-  else
-    Some "### #{title}\n\n#{lines.join "\n"}\n"
+  lines = ((commits.iter ().filter (\c -> level_of c == level)).map note_line).collect () : Vec String
+  | lines.is_empty () = None
+  | _                 = Some "### {title}\n\n{lines.join "\n"}\n"
 
 note_line : &Commit -> String
-note_line c = "- #{c.headline.trim ()} (#{short (&c.oid)})"
+note_line c = "- {c.headline.trim ()} ({short (&c.oid)})"
 
 -- The lowest version a dependency requirement names: `1.2` and `^1.2` →
 -- 1.2.0, `>=1.2,<2` → 1.2.0, `1` → 1.0.0. Upper bounds name nothing; `*`,
 -- pre-releases and anything unparsable are None. An npm range whose parts
 -- are separated by spaces is read by its first part.
-export base_version : &str -> Option<Version>
+pub base_version : &str -> Option Version
 base_version req =
   t = req.trim ()
-  parsed = case VersionReq::parse t of
-    Ok r -> Some r
-    Err _ -> t.split_whitespace () |> .next () |> .and_then (\w -> VersionReq::parse w |> .ok ())
-  r = (parsed)?
-  r.comparators.iter () |> .filter (\c -> lower_bound c) |> .map (\c -> Version::new c.major (c.minor.unwrap_or 0) (c.patch.unwrap_or 0)) |> .min ()
+  parsed =
+    | VersionReq::parse t is Ok r  = Some r
+    | VersionReq::parse t is Err _ = t.split_whitespace ().next ().and_then (\w -> (VersionReq::parse w).ok ())
+  r = parsed?
+  ((r.comparators.iter ().filter (\c -> lower_bound c)).map (\c -> Version::new c.major (c.minor.unwrap_or 0) (c.patch.unwrap_or 0))).min ()
 
 lower_bound : &semver::Comparator -> bool
 lower_bound c =
-  if !(c.pre.is_empty ())
+  | !(c.pre.is_empty ()) =
     return false
-  case c.op of
-    Op::Less -> false
-    Op::LessEq -> false
-    _ -> true
 
-#[cfg(test)]
+  | c.op is Op::Less   = false
+  | c.op is Op::LessEq = false
+  | _                  = true
+
+@cfg test
 commit : &str -> &str -> &str -> Commit
-commit oid headline body = Commit { oid = oid.to_string (), headline = headline.to_string (), body = body.to_string () }
+commit oid headline body = Commit {
+  oid = oid.to_string (),
+  headline = headline.to_string (),
+  body = body.to_string (),
+}
 
-#[cfg(test)]
-strings : &[&str] -> Vec<String>
-strings xs = xs.iter () |> .map (\x -> x.to_string ()) |> .collect
+@cfg test
+strings : &[&str] -> Vec String
+strings xs = (xs.iter ().map (\x -> x.to_string ())).collect ()
 
 test "tags with and without v, and nothing else"
-  assert_eq! \-> parse_tag "v1.2.3" \-> Some (Version::new 1 2 3)
-  assert_eq! \-> parse_tag "1.2.3" \-> Some (Version::new 1 2 3)
-  assert_eq! \-> parse_tag " v0.0.1 " \-> Some (Version::new 0 0 1)
+  assert_eq! \-> parse_tag "v1.2.3" \-> Some $ Version::new 1 2 3
+  assert_eq! \-> parse_tag "1.2.3" \-> Some $ Version::new 1 2 3
+  assert_eq! \-> parse_tag " v0.0.1 " \-> Some $ Version::new 0 0 1
   assert_eq! \-> parse_tag "v2.0.0-rc.1" \-> None
   assert_eq! \-> parse_tag "nightly" \-> None
   assert_eq! \-> parse_tag "v1.2" \-> None
@@ -159,84 +151,84 @@ test "tags with and without v, and nothing else"
   assert_eq! \-> parse_tag "" \-> None
 
 test "the newest tag is semver order, skips pre-releases, and keeps its tag"
-  tags = strings (&["v1.9.0", "v1.10.0", "v2.0.0-rc.1", "nightly", "1.2.3"])
-  assert_eq! \-> newest (&tags) \-> Some ((.to_string "v1.10.0", Version::new 1 10 0))
-  assert_eq! \-> newest (&strings (&["x", "v1.0.0-alpha"])) \-> None
-  assert_eq! \-> newest (&Vec::new ()) \-> None
+  tags = strings $ &["v1.9.0", "v1.10.0", "v2.0.0-rc.1", "nightly", "1.2.3"]
+  assert_eq! \-> newest $ &tags \-> Some ("v1.10.0".to_string (), Version::new 1 10 0)
+  assert_eq! \-> newest $ &strings (&["x", "v1.0.0-alpha"]) \-> None
+  assert_eq! \-> newest $ &Vec::new () \-> None
 
 test "two tags of one version give the same answer in either order"
-  a = newest (&strings (&["v1.0.0", "1.0.0"]))
-  b = newest (&strings (&["1.0.0", "v1.0.0"]))
+  a = newest $ &strings (&["v1.0.0", "1.0.0"])
+  b = newest $ &strings (&["1.0.0", "v1.0.0"])
   assert_eq! \-> a \-> b
-  assert_eq! \-> a \-> Some ((.to_string "v1.0.0", Version::new 1 0 0))
+  assert_eq! \-> a \-> Some ("v1.0.0".to_string (), Version::new 1 0 0)
 
 test "a tag names its version with v"
-  assert_eq! \-> tag_of (&Version::new 1 2 3) \-> "v1.2.3"
-  assert_eq! \-> parse_tag (&tag_of (&Version::new 0 4 0)) \-> Some (Version::new 0 4 0)
+  assert_eq! \-> tag_of $ &Version::new 1 2 3 \-> "v1.2.3"
+  assert_eq! \-> parse_tag $ &tag_of (&Version::new 0 4 0) \-> Some $ Version::new 0 4 0
 
 test "conventional headlines and what they ask"
-  assert_eq! \-> kind_of "feat: x" \-> Some ((.to_string "feat", false))
-  assert_eq! \-> kind_of "fix(graph)!: y" \-> Some ((.to_string "fix", true))
-  assert_eq! \-> kind_of "Feat(ui): z" \-> Some ((.to_string "feat", false))
+  assert_eq! \-> kind_of "feat: x" \-> Some ("feat".to_string (), false)
+  assert_eq! \-> kind_of "fix(graph)!: y" \-> Some ("fix".to_string (), true)
+  assert_eq! \-> kind_of "Feat(ui): z" \-> Some ("feat".to_string (), false)
   assert_eq! \-> kind_of "Merge pull request #1 from a/b: c" \-> None
   assert_eq! \-> kind_of "feat(x: y" \-> None
   assert_eq! \-> kind_of "no colon" \-> None
   assert_eq! \-> kind_of ": empty" \-> None
 
 test "a commit's level"
-  assert_eq! \-> level_of (&commit "a" "feat: new" "") \-> Minor
-  assert_eq! \-> level_of (&commit "a" "feat(x): new" "") \-> Minor
-  assert_eq! \-> level_of (&commit "a" "fix: bug" "") \-> Patch
-  assert_eq! \-> level_of (&commit "a" "chore(flake): bump" "") \-> Patch
-  assert_eq! \-> level_of (&commit "a" "random words" "") \-> Patch
-  assert_eq! \-> level_of (&commit "a" "refactor!: drop x" "") \-> Major
-  assert_eq! \-> level_of (&commit "a" "feat(api)!: drop x" "") \-> Major
-  assert_eq! \-> level_of (&commit "a" "fix: y" "body\n\nBREAKING CHANGE: gone") \-> Major
-  assert_eq! \-> level_of (&commit "a" "fix: y" "BREAKING-CHANGE: gone") \-> Major
-  assert_eq! \-> level_of (&commit "a" "docs: mention BREAKING CHANGE" "") \-> Patch
+  assert_eq! \-> level_of $ &commit "a" "feat: new" "" \-> Minor
+  assert_eq! \-> level_of $ &commit "a" "feat(x): new" "" \-> Minor
+  assert_eq! \-> level_of $ &commit "a" "fix: bug" "" \-> Patch
+  assert_eq! \-> level_of $ &commit "a" "chore(flake): bump" "" \-> Patch
+  assert_eq! \-> level_of $ &commit "a" "random words" "" \-> Patch
+  assert_eq! \-> level_of $ &commit "a" "refactor!: drop x" "" \-> Major
+  assert_eq! \-> level_of $ &commit "a" "feat(api)!: drop x" "" \-> Major
+  assert_eq! \-> level_of $ &commit "a" "fix: y" "body\n\nBREAKING CHANGE: gone" \-> Major
+  assert_eq! \-> level_of $ &commit "a" "fix: y" "BREAKING-CHANGE: gone" \-> Major
+  assert_eq! \-> level_of $ &commit "a" "docs: mention BREAKING CHANGE" "" \-> Patch
 
 test "a release's level is the largest of its commits"
-  assert_eq! \-> release_level (&Vec::new ()) \-> None
-  fix = commit "a" "fix: a" ""
-  feat = commit "b" "feat: b" ""
+  assert_eq! \-> release_level $ &Vec::new () \-> None
+  fix   = commit "a" "fix: a" ""
+  feat  = commit "b" "feat: b" ""
   major = commit "c" "feat!: c" ""
-  assert_eq! \-> release_level (std::slice::from_ref (&fix)) \-> Some Patch
-  assert_eq! \-> release_level (&[fix.clone (), feat.clone ()]) \-> Some Minor
-  assert_eq! \-> release_level (&[major, fix, feat]) \-> Some Major
+  assert_eq! \-> release_level $ std::slice::from_ref $ &fix \-> Some Patch
+  assert_eq! \-> release_level $ &[fix.clone (), feat.clone ()] \-> Some Minor
+  assert_eq! \-> release_level $ &[major, fix, feat] \-> Some Major
   assert! \-> Patch < Minor && Minor < Major
 
 test "next versions, below and above 1.0.0"
   assert_eq! \-> next_version None Patch \-> Version::new 0 1 0
   assert_eq! \-> next_version None Major \-> Version::new 0 1 0
   v0 = Version::new 0 3 4
-  assert_eq! \-> next_version (Some (&v0)) Patch \-> Version::new 0 3 5
-  assert_eq! \-> next_version (Some (&v0)) Minor \-> Version::new 0 4 0
-  assert_eq! \-> next_version (Some (&v0)) Major \-> Version::new 0 4 0
+  assert_eq! \-> next_version (Some $ &v0) Patch \-> Version::new 0 3 5
+  assert_eq! \-> next_version (Some $ &v0) Minor \-> Version::new 0 4 0
+  assert_eq! \-> next_version (Some $ &v0) Major \-> Version::new 0 4 0
   v1 = Version::new 1 2 3
-  assert_eq! \-> next_version (Some (&v1)) Patch \-> Version::new 1 2 4
-  assert_eq! \-> next_version (Some (&v1)) Minor \-> Version::new 1 3 0
-  assert_eq! \-> next_version (Some (&v1)) Major \-> Version::new 2 0 0
+  assert_eq! \-> next_version (Some $ &v1) Patch \-> Version::new 1 2 4
+  assert_eq! \-> next_version (Some $ &v1) Minor \-> Version::new 1 3 0
+  assert_eq! \-> next_version (Some $ &v1) Major \-> Version::new 2 0 0
 
 test "release notes by section, empty ones left out"
   commits = [commit "aaaaaaaaaa" "feat: one" "", commit "bbbbbbbbbb" "fix: two" "", commit "cccccccccc" "feat!: three" "", commit "dddddddddd" "chore: four" ""]
-  notes = notes_of (&commits)
+  notes   = notes_of $ &commits
   assert_eq! \-> notes \-> "### Breaking\n\n- feat!: three (ccccccc)\n\n### Features\n\n- feat: one (aaaaaaa)\n\n### Fixes and other changes\n\n- fix: two (bbbbbbb)\n- chore: four (ddddddd)\n"
-  assert_eq! \-> notes_of (&[commit "abc" "fix: short id" ""]) \-> "### Fixes and other changes\n\n- fix: short id (abc)\n"
-  assert_eq! \-> notes_of (&Vec::new ()) \-> ""
+  assert_eq! \-> notes_of $ &[commit "abc" "fix: short id" ""] \-> "### Fixes and other changes\n\n- fix: short id (abc)\n"
+  assert_eq! \-> notes_of $ &Vec::new () \-> ""
 
 test "the lowest version a requirement names"
-  assert_eq! \-> base_version "1.2" \-> Some (Version::new 1 2 0)
-  assert_eq! \-> base_version "1" \-> Some (Version::new 1 0 0)
-  assert_eq! \-> base_version "1.2.3" \-> Some (Version::new 1 2 3)
-  assert_eq! \-> base_version "^1.2.3" \-> Some (Version::new 1 2 3)
-  assert_eq! \-> base_version "~1.2" \-> Some (Version::new 1 2 0)
-  assert_eq! \-> base_version "=1.2.3" \-> Some (Version::new 1 2 3)
-  assert_eq! \-> base_version ">=1.2.0" \-> Some (Version::new 1 2 0)
-  assert_eq! \-> base_version ">=1.2,<2" \-> Some (Version::new 1 2 0)
-  assert_eq! \-> base_version "<2, >=1.4" \-> Some (Version::new 1 4 0)
-  assert_eq! \-> base_version " ^0.13.0 " \-> Some (Version::new 0 13 0)
-  assert_eq! \-> base_version ">=1.2.0 <2.0.0" \-> Some (Version::new 1 2 0)
-  assert_eq! \-> base_version "1.*" \-> Some (Version::new 1 0 0)
+  assert_eq! \-> base_version "1.2" \-> Some $ Version::new 1 2 0
+  assert_eq! \-> base_version "1" \-> Some $ Version::new 1 0 0
+  assert_eq! \-> base_version "1.2.3" \-> Some $ Version::new 1 2 3
+  assert_eq! \-> base_version "^1.2.3" \-> Some $ Version::new 1 2 3
+  assert_eq! \-> base_version "~1.2" \-> Some $ Version::new 1 2 0
+  assert_eq! \-> base_version "=1.2.3" \-> Some $ Version::new 1 2 3
+  assert_eq! \-> base_version ">=1.2.0" \-> Some $ Version::new 1 2 0
+  assert_eq! \-> base_version ">=1.2,<2" \-> Some $ Version::new 1 2 0
+  assert_eq! \-> base_version "<2, >=1.4" \-> Some $ Version::new 1 4 0
+  assert_eq! \-> base_version " ^0.13.0 " \-> Some $ Version::new 0 13 0
+  assert_eq! \-> base_version ">=1.2.0 <2.0.0" \-> Some $ Version::new 1 2 0
+  assert_eq! \-> base_version "1.*" \-> Some $ Version::new 1 0 0
 
 test "requirements that name no version"
   assert_eq! \-> base_version "*" \-> None

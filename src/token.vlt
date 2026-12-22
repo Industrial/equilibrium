@@ -7,78 +7,103 @@
 -- agent's environment never gets either (agent.vlt).
 
 import std::sync::Arc
+
 import id_effect::{Effect, HNil}
+
 import crate::error::EqError
 import crate::run::{Cmd, Ran, Runner, Runners}
 
 -- No Debug: it may hold the token.
-export data Source { export fixed Option<String>, export file Option<String> }
-  deriving (Clone, Default)
+@derive Clone Default
+pub data Source
+  pub fixed (Option String)
+  pub file  (Option String)
 
 -- The token now: the file's first line when a file is set (None when it is
 -- missing or empty: the caller then runs with gh's own login), else the value.
-export current : &Source -> Option<String>
+pub current : &Source -> Option String
 current s =
-  case &s.file of
-    Some path -> from_file path
-    None -> s.fixed.clone () |> .filter (\t -> !t.is_empty ())
+  | &s.file is Some path = from_file path
+  | &s.file is None      = s.fixed.clone ().filter (\t -> !t.is_empty ())
 
-from_file : &str -> Option<String>
+from_file : &str -> Option String
 from_file path =
-  text = (std::fs::read_to_string path |> .ok ())?
-  line = text.lines () |> .next () |> .unwrap_or "" |> .trim () |> .to_string
-  if line.is_empty ()
-    None
-  else
-    Some line
+  text = (std::fs::read_to_string path).ok ()?
+  line = (text.lines ().next ().unwrap_or "").trim ().to_string ()
+  | line.is_empty () = None
+  | _                = Some line
 
 -- `GH_TOKEN` for a command's environment, when there is a token.
-export env_of : &Source -> Vec<(String, String)>
+pub env_of : &Source -> Vec (String, String)
 env_of s =
-  case current s of
-    Some t -> .to_vec ([(.to_string "GH_TOKEN", t)])
-    None -> Vec::new ()
+  | current s is Some t = [("GH_TOKEN".to_string (), t)].to_vec ()
+  | current s is None   = Vec::new ()
 
 -- A runner that gives `GH_TOKEN` to git's authenticated network commands (the
 -- ones that use gh as their credential helper), and to nothing else.
-export data Authed { export inner Runners, export source Source }
+pub data Authed
+  pub inner  Runners
+  pub source Source
 
 uses_gh : &Cmd -> bool
-uses_gh c = c.program == "git" && (c.args.iter () |> .any (\a -> a.as_str () == "credential.helper=!gh auth git-credential"))
+uses_gh c = c.program == "git" && c.args.iter ().any (\a -> a.as_str () == "credential.helper=!gh auth git-credential")
 
 instance Runner Authed
-  run : &self -> Cmd -> Effect<Ran, EqError, HNil>
-  run self c =
+  run : &Self -> Cmd -> Effect Ran EqError HNil
+  run it c =
     mut cmd = c
-    if uses_gh (&cmd)
-      cmd.env.extend (env_of (&self.source))
-    self.inner.0.run cmd
+    | uses_gh $ &cmd = cmd.env.extend (env_of $ &it.source)
+    it.inner.0.run cmd
 
-export authed : Runners -> Source -> Runners
-authed inner source = Runners (Arc::new (Authed { inner, source }))
+pub authed : Runners -> Source -> Runners
+authed inner source = Runners $ Arc::new (Authed {
+  inner,
+  source,
+})
 
 test "a file wins over a value and is read at every use; empty is none"
-  path = std::env::temp_dir () |> .join ("equilibrium-token-#{std::process::id ()}") |> .to_string_lossy |> .to_string
-  std::fs::write (&path) "ghs_one\n" |> .expect "write"
-  s = Source { fixed = Some (.to_string "fixed"), file = Some (path.clone ()) }
-  assert_eq! \-> current (&s) \-> Some (.to_string "ghs_one")
-  std::fs::write (&path) "ghs_two\n" |> .expect "write"
-  assert_eq! \-> current (&s) \-> Some (.to_string "ghs_two")
-  std::fs::write (&path) "\n" |> .expect "write"
-  assert_eq! \-> current (&s) \-> None
-  std::fs::remove_file (&path) |> .ok ()
-  assert_eq! \-> current (&s) \-> None
-  fixed = Source { fixed = Some (.to_string "fixed"), file = None }
-  assert_eq! \-> current (&fixed) \-> Some (.to_string "fixed")
-  assert! \-> current (&Source::default ()) |> .is_none
+  path = ((std::env::temp_dir ()).join "equilibrium-token-{std::process::id ()}").to_string_lossy ().to_string ()
+  (std::fs::write (&path) "ghs_one\n").expect "write"
+  s = Source {
+    fixed = Some $ "fixed".to_string (),
+    file = Some $ path.clone (),
+  }
+  assert_eq! \-> current $ &s \-> Some $ "ghs_one".to_string ()
+  (std::fs::write (&path) "ghs_two\n").expect "write"
+  assert_eq! \-> current $ &s \-> Some $ "ghs_two".to_string ()
+  (std::fs::write (&path) "\n").expect "write"
+  assert_eq! \-> current $ &s \-> None
+  (std::fs::remove_file $ &path).ok ()
+  assert_eq! \-> current $ &s \-> None
+  fixed = Source {
+    fixed = Some $ "fixed".to_string (),
+    file = None,
+  }
+  assert_eq! \-> current $ &fixed \-> Some $ "fixed".to_string ()
+  assert! \-> (current $ &Source::default ()).is_none ()
 
 test "only git's gh-authenticated commands get the token"
-  seen = crate::proc::script (Vec::new ())
-  r = authed (crate::proc::scripted (seen.clone ())) (Source { fixed = Some (.to_string "tok"), file = None })
-  net = Cmd { program = .to_string "git", args = .to_vec ([.to_string "-c", .to_string "credential.helper=!gh auth git-credential", .to_string "fetch"]), cwd = None, env = Vec::new (), timeout = None }
-  local = Cmd { program = .to_string "git", args = .to_vec ([.to_string "status"]), cwd = None, env = Vec::new (), timeout = None }
-  id_effect::testing::expect_exit_success (id_effect::testing::run_test (r.0.run net))
-  id_effect::testing::expect_exit_success (id_effect::testing::run_test (r.0.run local))
-  got = crate::proc::received (&seen)
-  assert_eq! \-> got[0].env \-> .to_vec ([(.to_string "GH_TOKEN", .to_string "tok")])
+  seen = crate::proc::script $ Vec::new ()
+  r = authed (crate::proc::scripted $ seen.clone ()) (Source {
+    fixed = Some $ "tok".to_string (),
+    file = None,
+  })
+  net = Cmd {
+    program = "git".to_string (),
+    args = ["-c".to_string (), "credential.helper=!gh auth git-credential".to_string (), "fetch".to_string ()].to_vec (),
+    cwd = None,
+    env = Vec::new (),
+    timeout = None,
+  }
+  local = Cmd {
+    program = "git".to_string (),
+    args = ["status".to_string ()].to_vec (),
+    cwd = None,
+    env = Vec::new (),
+    timeout = None,
+  }
+  id_effect::testing::expect_exit_success $ id_effect::testing::run_test $ r.0.run net
+  id_effect::testing::expect_exit_success $ id_effect::testing::run_test $ r.0.run local
+  got = crate::proc::received $ &seen
+  assert_eq! \-> got[0].env \-> [("GH_TOKEN".to_string (), "tok".to_string ())].to_vec ()
   assert! \-> got[1].env.is_empty ()

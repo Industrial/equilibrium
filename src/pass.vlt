@@ -6,6 +6,10 @@
 -- The tests here are the acceptance suite (plan.md AC1–AC7), run on the
 -- simulator in virtual time.
 
+import std::time::Duration
+
+import id_effect::{Effect, HNil, Never, Schedule, effect}
+
 import crate::caps::{ReadCaps, WriteCaps}
 import crate::config::Config
 import crate::error::EqError
@@ -15,36 +19,64 @@ import crate::model::{Plan, RepoId, World, action_repo}
 import crate::observe::observe
 import crate::planner::{Analysis, Member, Settings, analyse, plan}
 import crate::publish::Tokens
-import id_effect::{Effect, HNil, Never, Schedule, effect}
-import std::time::Duration
 
 -- Everything a pass needs besides its capabilities, from the configuration.
-export data Setup
-  { export members Vec<Member>
-  , export settings Settings
-  , export exec Exec
-  , export observe usize
-  , export max_wait Duration
-  }
-  deriving (Debug, Clone)
+@derive Debug Clone
+pub data Setup
+  pub members  (Vec Member)
+  pub settings Settings
+  pub exec     Exec
+  pub observe  usize
+  pub max_wait Duration
 
-export members_of : &Config -> Vec<Member>
-members_of c = c.repos.iter () |> .map (\r -> Member { repo = r.repo.clone (), release = r.release, manifests = r.manifests.clone (), publish = r.publish, ignore = r.ignore.clone () }) |> .collect
+pub members_of : &Config -> Vec Member
+members_of c = (c.repos.iter ().map (\r -> Member {
+  repo = r.repo.clone (),
+  release = r.release,
+  manifests = r.manifests.clone (),
+  publish = r.publish,
+  ignore = r.ignore.clone (),
+})).collect ()
 
 -- The setup of a configuration; `viewer` is filled in by the first observe.
-export setup_of : &Config -> String -> Setup
+pub setup_of : &Config -> String -> Setup
 setup_of c work =
-  exec = Exec { work, label = c.label.clone (), viewer = String::new (), jobs = c.jobs, max_attempts = c.agent.max_attempts, agent_timeout = c.agent.timeout, guard_limits = crate::fix::Limits { files = c.agent.max_files, lines = c.agent.max_lines }, max_wait = c.max_wait, pause = Duration::from_secs 1, relock = Duration::from_secs 600, breaker = crate::policy::github_breaker (), tokens = Tokens::default (), metrics = crate::metrics::fresh () }
-  Setup { members = members_of c, settings = Settings { max_attempts = c.agent.max_attempts }, exec, observe = c.observe, max_wait = c.max_wait }
+  exec = Exec {
+    work,
+    label = c.label.clone (),
+    viewer = String::new (),
+    jobs = c.jobs,
+    max_attempts = c.agent.max_attempts,
+    agent_timeout = c.agent.timeout,
+    guard_limits = crate::fix::Limits {
+      files = c.agent.max_files,
+      lines = c.agent.max_lines,
+    },
+    max_wait = c.max_wait,
+    pause = Duration::from_secs 1,
+    relock = Duration::from_secs 600,
+    breaker = crate::policy::github_breaker (),
+    tokens = Tokens::default (),
+    metrics = crate::metrics::fresh (),
+  }
+  Setup {
+    members = members_of c,
+    settings = Settings {
+      max_attempts = c.agent.max_attempts,
+    },
+    exec,
+    observe = c.observe,
+    max_wait = c.max_wait,
+  }
 
-export world_of : ReadCaps -> Setup -> Effect<World, EqError, HNil>
-world_of caps s = observe caps (s.members.clone ()) s.observe s.max_wait (s.exec.breaker.clone ()) |> .with_span "observe"
+pub world_of : ReadCaps -> Setup -> Effect World EqError HNil
+world_of caps s = (observe caps (s.members.clone ()) s.observe s.max_wait (s.exec.breaker.clone ())).with_span "observe"
 
 -- `status`: the world and what the planner makes of it.
-export status : ReadCaps -> Setup -> Effect<(World, Analysis), EqError, HNil>
+pub status : ReadCaps -> Setup -> Effect (World, Analysis) EqError HNil
 status caps s =
   members = s.members.clone ()
-  world_of caps s |> .map (move \w -> analysed (&members) w)
+  (world_of caps s).map (move \w -> analysed (&members) w)
 
 analysed : &[Member] -> World -> (World, Analysis)
 analysed members w =
@@ -52,11 +84,11 @@ analysed members w =
   (w, a)
 
 -- `plan` (and `reconcile --dry-run`): the world and its plan, nothing done.
-export planned : ReadCaps -> Setup -> Effect<(World, Plan), EqError, HNil>
+pub planned : ReadCaps -> Setup -> Effect (World, Plan) EqError HNil
 planned caps s =
-  members = s.members.clone ()
+  members  = s.members.clone ()
   settings = s.settings.clone ()
-  world_of caps s |> .map (move \w -> plan_pair (&members) (&settings) w)
+  (world_of caps s).map (move \w -> plan_pair (&members) (&settings) w)
 
 plan_pair : &[Member] -> &Settings -> World -> (World, Plan)
 plan_pair members settings w =
@@ -64,271 +96,324 @@ plan_pair members settings w =
   (w, p)
 
 -- The plan restricted to one repository (`--only`).
-export only_for : Plan -> Option<RepoId> -> Plan
+pub only_for : Plan -> Option RepoId -> Plan
 only_for p only =
-  case only of
-    None -> p
-    Some r -> Plan { actions = p.actions |> .into_iter |> .filter (\a -> action_repo a == r) |> .collect, notes = p.notes }
+  | only is None   = p
+  | only is Some r = Plan {
+    actions = (p.actions.into_iter ().filter (\a -> action_repo a == r)).collect (),
+    notes = p.notes,
+  }
 
 -- One pass done: its plan, what became of each action, and its counters.
-export data Passed { export plan Plan, export outcomes Vec<Outcome>, export metrics PassMetrics }
-  deriving (Debug, Clone)
+@derive Debug Clone
+pub data Passed
+  pub plan     Plan
+  pub outcomes (Vec Outcome)
+  pub metrics  PassMetrics
 
 -- `reconcile`: one pass, counted (metrics.vlt) in counters of its own.
-export reconcile : ReadCaps -> WriteCaps -> Setup -> Option<RepoId> -> Effect<Passed, EqError, HNil>
+pub reconcile : ReadCaps -> WriteCaps -> Setup -> Option RepoId -> Effect Passed EqError HNil
 reconcile reads writes s only =
-  m = fresh ()
-  caps = counted (&m) reads writes
+  m      = fresh ()
+  caps   = counted (&m) reads writes
   mut s2 = s
   s2.exec.metrics := m.clone ()
-  pass = reconciled caps.0 caps.1 s2 only |> .with_span "pass"
-  timed (&m) pass |> .map (move \done -> Passed { plan = done.0, outcomes = done.1, metrics = read (&m) })
+  pass = (reconciled caps.0 caps.1 s2 only).with_span "pass"
+  (timed (&m) pass).map (move \done -> Passed {
+    plan = done.0,
+    outcomes = done.1,
+    metrics = read $ &m,
+  })
 
-reconciled : ReadCaps -> WriteCaps -> Setup -> Option<RepoId> -> Effect<(Plan, Vec<Outcome>), EqError, HNil>
-reconciled reads writes s only =
-  effect!
-    let (w, p) = ~planned(reads.clone(), s.clone());
-    let p = only_for(p, only);
-    let mut ex = s.exec.clone();
-    ex.viewer = w.viewer.clone();
-    let outcomes = ~execute(writes, reads.forge.clone(), reads.registry.clone(), ex, p.actions.clone()).widen::<EqError>();
-    (p, outcomes)
+reconciled : ReadCaps -> WriteCaps -> Setup -> Option RepoId -> Effect (Plan, Vec Outcome) EqError HNil
+reconciled reads writes s only = effect!
+  let (w, p) = ~planned(reads.clone(), s.clone());
+  let p = only_for(p, only);
+  let mut ex = s.exec.clone();
+  ex.viewer = w.viewer.clone();
+  let outcomes = ~execute(writes, reads.forge.clone(), reads.registry.clone(), ex, p.actions.clone()).widen::<EqError>();
+  (p, outcomes)
 
-export bugs_in : &[Outcome] -> Vec<Outcome>
-bugs_in os = os.iter () |> .filter (\o -> is_bug (&o.status)) |> .cloned () |> .collect
+pub bugs_in : &[Outcome] -> Vec Outcome
+bugs_in os = (os.iter ().filter (\o -> is_bug $ &o.status)).cloned ().collect ()
 
 is_bug : &Status -> bool
 is_bug s =
-  case s of
-    Status::Bug _ -> true
-    _ -> false
+  | s is Status::Bug _ = true
+  | _                  = false
 
 -- `watch`: a pass every `interval`, forever. A pass that fails is reported
 -- (through `report`) and the next one runs on time: the failure was the
 -- pass's, not the watcher's.
-export watch : ReadCaps -> WriteCaps -> Setup -> Duration -> (impl Fn (Result<Passed, EqError>) -> Effect<(), Never, HNil> + Send + Sync + 'static) -> Effect<u64, Never, HNil>
+pub watch : ReadCaps -> WriteCaps -> Setup -> Duration -> (impl Fn(Result Passed EqError) -> Effect () Never HNil + Send + Sync + 'static) -> Effect u64 Never HNil
 watch reads writes s interval report =
   shared = std::sync::Arc::new report
-  Effect::repeat (move \-> one_pass (reads.clone ()) (writes.clone ()) (s.clone ()) (shared.clone ())) (Schedule::spaced interval)
+  Effect::repeat (move \-> one_pass (reads.clone ()) (writes.clone ()) (s.clone ()) $ shared.clone ()) (Schedule::spaced interval)
 
-one_pass : ReadCaps -> WriteCaps -> Setup -> std::sync::Arc<impl Fn (Result<Passed, EqError>) -> Effect<(), Never, HNil> + Send + Sync + 'static> -> Effect<(), Never, HNil>
+one_pass : ReadCaps -> WriteCaps -> Setup -> std::sync::Arc (impl Fn(Result Passed EqError) -> Effect () Never HNil + Send + Sync + 'static) -> Effect () Never HNil
 one_pass reads writes s report =
   r2 = report.clone ()
-  reconcile reads writes s None |> .flat_map (move \done -> report (Ok done) |> .widen) |> .catch (move \e -> r2 (Err e))
+  ((reconcile reads writes s None).flat_map (move \done -> (report $ Ok done).widen ())).catch (move \e -> r2 $ Err e)
 
 -- ------------------------------------------------------------ the acceptance suite
 
-#[cfg(test)]
+@cfg test
 import crate::model::{Action, Note, Permission, repo_id}
-#[cfg(test)]
+@cfg test
 import crate::sim::{Sim, add_commit, add_release, add_repo, cargo_toml, head_file, log_of, new, scratch, set_red, tick}
 
 -- An agent that always leaves a small fix behind.
-#[cfg(test)]
-export data Fixer = Fixer
+@cfg test
+pub data Fixer = Fixer
 
-#[cfg(test)]
+@cfg test
 instance crate::caps::Agent Fixer
-  session : &self -> String -> String -> Duration -> Effect<(), EqError, HNil>
-  session self _brief dir _limit =
-    path = "#{dir}/FIXED"
-    before = std::fs::read_to_string (&path) |> .unwrap_or_default
-    std::fs::write (&path) ("#{before}fixed\n") |> .ok ()
+  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session it _brief dir _limit =
+    path   = "{dir}/FIXED"
+    before = (std::fs::read_to_string $ &path).unwrap_or_default ()
+    (std::fs::write (&path) "{before}fixed\n").ok ()
     id_effect::succeed (())
 
 -- An agent that makes one step of progress, then runs out of time.
-#[cfg(test)]
-export data CutOff = CutOff
+@cfg test
+pub data CutOff = CutOff
 
-#[cfg(test)]
+@cfg test
 instance crate::caps::Agent CutOff
-  session : &self -> String -> String -> Duration -> Effect<(), EqError, HNil>
-  session self _brief dir limit =
-    path = "#{dir}/PROGRESS"
-    before = std::fs::read_to_string (&path) |> .unwrap_or_default
-    std::fs::write (&path) ("#{before}step\n") |> .ok ()
-    id_effect::fail (crate::agent::as_agent (EqError::Transient (.to_string "deadline")) limit)
+  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session it _brief dir limit =
+    path   = "{dir}/PROGRESS"
+    before = (std::fs::read_to_string $ &path).unwrap_or_default ()
+    (std::fs::write (&path) "{before}step\n").ok ()
+    id_effect::fail $ crate::agent::as_agent (EqError::Transient $ "deadline".to_string ()) limit
 
 -- An agent that runs out of time having changed nothing.
-#[cfg(test)]
-export data Stalled = Stalled
+@cfg test
+pub data Stalled = Stalled
 
-#[cfg(test)]
+@cfg test
 instance crate::caps::Agent Stalled
-  session : &self -> String -> String -> Duration -> Effect<(), EqError, HNil>
-  session self _brief _dir limit = id_effect::fail (crate::agent::as_agent (EqError::Transient (.to_string "deadline")) limit)
+  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session it _brief _dir limit = id_effect::fail $ crate::agent::as_agent (EqError::Transient $ "deadline".to_string ()) limit
 
-#[cfg(test)]
+@cfg test
 with_agent : Sim -> crate::caps::AgentTool -> WriteCaps
 with_agent sim agent =
   base = writes_of sim
-  WriteCaps { agent, ...base }
+  WriteCaps {
+    agent,
+    ...base
+  }
 
-#[cfg(test)]
-export reads_of : Sim -> ReadCaps
-reads_of sim = ReadCaps { forge = crate::sim::reader (sim.clone ()), registry = crate::sim::registry sim, out = crate::out::recording (crate::out::Recording::default ()) }
+@cfg test
+pub reads_of : Sim -> ReadCaps
+reads_of sim = ReadCaps {
+  forge = crate::sim::reader $ sim.clone (),
+  registry = crate::sim::registry sim,
+  out = crate::out::recording $ crate::out::Recording::default (),
+}
 
-#[cfg(test)]
-export writes_of : Sim -> WriteCaps
-writes_of sim = writes_with sim (crate::proc::scripted (crate::proc::script (Vec::new ())))
+@cfg test
+pub writes_of : Sim -> WriteCaps
+writes_of sim = writes_with sim $ crate::proc::scripted $ crate::proc::script $ Vec::new ()
 
-#[cfg(test)]
-export writes_with : Sim -> crate::run::Runners -> WriteCaps
-writes_with sim runner = WriteCaps { forge = crate::sim::writer (sim.clone ()), git = crate::sim::git sim, runner, agent = crate::caps::AgentTool (std::sync::Arc::new Fixer), bounds = crate::caps::bounds 2 2 }
+@cfg test
+pub writes_with : Sim -> crate::run::Runners -> WriteCaps
+writes_with sim runner = WriteCaps {
+  forge = crate::sim::writer $ sim.clone (),
+  git = crate::sim::git sim,
+  runner,
+  agent = crate::caps::AgentTool $ std::sync::Arc::new Fixer,
+  bounds = crate::caps::bounds 2 2,
+}
 
-#[cfg(test)]
-export setup : &[&str] -> &str -> Setup
+@cfg test
+pub setup : &[&str] -> &str -> Setup
 setup repos name =
-  members = repos.iter () |> .map (\r -> Member { repo = crate::model::parse_repo_id r |> .expect "a repository", release = true, manifests = Vec::new (), publish = false, ignore = Vec::new () }) |> .collect : Vec<Member>
-  exec = Exec { work = scratch name, label = .to_string "equilibrium", viewer = String::new (), jobs = 4, max_attempts = 2, agent_timeout = Duration::from_secs 600, guard_limits = crate::fix::default_limits (), max_wait = Duration::from_secs 900, pause = Duration::from_secs 1, relock = Duration::from_secs 600, breaker = crate::policy::github_breaker (), tokens = Tokens::default (), metrics = crate::metrics::fresh () }
-  Setup { members, settings = Settings { max_attempts = 2 }, exec, observe = 4, max_wait = Duration::from_secs 900 }
+  members = (repos.iter ().map (\r -> Member {
+    repo = (crate::model::parse_repo_id r).expect "a repository",
+    release = true,
+    manifests = Vec::new (),
+    publish = false,
+    ignore = Vec::new (),
+  })).collect () : Vec Member
+  exec = Exec {
+    work = scratch name,
+    label = "equilibrium".to_string (),
+    viewer = String::new (),
+    jobs = 4,
+    max_attempts = 2,
+    agent_timeout = Duration::from_secs 600,
+    guard_limits = crate::fix::default_limits (),
+    max_wait = Duration::from_secs 900,
+    pause = Duration::from_secs 1,
+    relock = Duration::from_secs 600,
+    breaker = crate::policy::github_breaker (),
+    tokens = Tokens::default (),
+    metrics = crate::metrics::fresh (),
+  }
+  Setup {
+    members,
+    settings = Settings {
+      max_attempts = 2,
+    },
+    exec,
+    observe = 4,
+    max_wait = Duration::from_secs 900,
+  }
 
-#[cfg(test)]
-export ok : given <A: Send + 'static> Effect<A, EqError, HNil> -> A
-ok eff = id_effect::testing::expect_exit_success (id_effect::testing::run_test eff)
+@cfg test
+pub ok : given <A: Send + 'static> Effect A EqError HNil -> A
+ok eff = id_effect::testing::expect_exit_success $ id_effect::testing::run_test eff
 
 -- One reconcile pass, then GitHub's turn (CI, merges): the plan it made.
-#[cfg(test)]
+@cfg test
 pass_and_tick : &Sim -> &Setup -> Plan
 pass_and_tick sim s =
-  done = passed_with sim s (crate::proc::scripted (crate::proc::script (Vec::new ())))
+  done = passed_with sim s $ crate::proc::scripted $ crate::proc::script $ Vec::new ()
   done.plan
 
 -- One pass with this runner, then GitHub's turn: all of it.
-#[cfg(test)]
+@cfg test
 passed_with : &Sim -> &Setup -> crate::run::Runners -> Passed
 passed_with sim s runner =
-  done = ok (reconcile (reads_of (sim.clone ())) (writes_with (sim.clone ()) runner) (s.clone ()) None)
-  assert! \-> bugs_in (&done.outcomes) |> .is_empty
+  done = ok $ reconcile (reads_of $ sim.clone ()) (writes_with (sim.clone ()) runner) (s.clone ()) None
+  assert! \-> (bugs_in $ &done.outcomes).is_empty ()
   tick sim
   done
 
 -- Passes until a pass plans nothing: how many it took (the quiet one
 -- included), at most `limit`.
-#[cfg(test)]
+@cfg test
 converge : &Sim -> &Setup -> usize -> usize
 converge sim s limit =
-  mut n = 0
+  mut n     = 0
   mut quiet = false
-  while !quiet && n < limit
+  loop
+    | !(!quiet && n < limit) =
+      break
     p = pass_and_tick sim s
-    n := n + 1
+    n += 1
     quiet := p.actions.is_empty ()
   n
 
-#[cfg(test)]
-export tag_of_dep : &Sim -> &str -> &str -> Option<String>
+@cfg test
+pub tag_of_dep : &Sim -> &str -> &str -> Option String
 tag_of_dep sim repo dep =
-  text = (head_file sim repo "Cargo.toml")?
-  line = (text.lines () |> .find (\l -> l.starts_with dep))?
+  text  = (head_file sim repo "Cargo.toml")?
+  line  = (text.lines ().find (\l -> l.starts_with dep))?
   start = (line.find "tag = \"")? + 7
-  rest = &line[start .. line.len ()]
-  end = (rest.find '"')?
-  Some (rest[0 .. end].to_string ())
+  rest  = &line[start..line.len ()]
+  end   = (rest.find '"')?
+  Some $ rest[0..end].to_string ()
 
 -- lib ← mid ← app, every repository ours, CI green.
-#[cfg(test)]
+@cfg test
 chain : Sim
 chain =
   sim = new "me"
-  add_repo (&sim) "o/lib" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "lib" (Vec::new ()))]))
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
   add_release (&sim) "o/lib" "v1.0.0"
-  add_repo (&sim) "o/mid" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "mid" (.to_vec ([(.to_string "o/lib", .to_string "v1.0.0")])))]))
+  add_repo (&sim) "o/mid" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "mid" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
   add_release (&sim) "o/mid" "v1.0.0"
-  add_repo (&sim) "o/app" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "app" (.to_vec ([(.to_string "o/mid", .to_string "v1.0.0")])))]))
+  add_repo (&sim) "o/app" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "app" ([("o/mid".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
   add_release (&sim) "o/app" "v1.0.0"
   sim
 
-#[cfg(test)]
-chain_members : Vec<&'static str>
-chain_members = .to_vec (["o/lib", "o/mid", "o/app"])
+@cfg test
+chain_members : Vec (&'static str)
+chain_members = ["o/lib", "o/mid", "o/app"].to_vec ()
 
 test "AC1: a pass right after equilibrium changes nothing"
   sim = chain ()
-  s = setup (&chain_members ()) "ac1"
-  p = pass_and_tick (&sim) (&s)
+  s   = setup (&chain_members ()) "ac1"
+  p   = pass_and_tick (&sim) $ &s
   assert! \-> p.actions.is_empty ()
-  assert! \-> log_of (&sim) |> .is_empty
+  assert! \-> (log_of $ &sim).is_empty ()
 
 test "AC3: a release cascades down the chain and the network comes to rest"
   sim = chain ()
-  s = setup (&chain_members ()) "ac3"
-  add_commit (&sim) "o/lib" "feat: new things" (.to_vec ([(.to_string "src/lib.rs", .to_string "pub fn x() {}\n")]))
+  s   = setup (&chain_members ()) "ac3"
+  add_commit (&sim) "o/lib" "feat: new things" ([("src/lib.rs".to_string (), "pub fn x() {{}}\n".to_string ())].to_vec ())
   add_release (&sim) "o/lib" "v1.1.0"
   n = converge (&sim) (&s) 20
   -- depth 2: per hop open and arm, release (2 passes), then one quiet pass.
   assert! \-> n <= 2 * 2 + 1
-  assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some (.to_string "v1.1.0")
-  assert_eq! \-> tag_of_dep (&sim) "o/app" "mid" \-> Some (.to_string "v1.0.1")
+  assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some $ "v1.1.0".to_string ()
+  assert_eq! \-> tag_of_dep (&sim) "o/app" "mid" \-> Some $ "v1.0.1".to_string ()
   -- and a pass after that does nothing (AC1 again, after real work)
-  last = pass_and_tick (&sim) (&s)
+  last = pass_and_tick (&sim) $ &s
   assert! \-> last.actions.is_empty ()
 
 test "a diamond moves the shared dependee once"
   sim = new "me"
-  add_repo (&sim) "o/base" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "base" (Vec::new ()))]))
+  add_repo (&sim) "o/base" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "base" (Vec::new ()))].to_vec ())
   add_release (&sim) "o/base" "v1.0.0"
-  add_repo (&sim) "o/left" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "left" (.to_vec ([(.to_string "o/base", .to_string "v1.0.0")])))]))
+  add_repo (&sim) "o/left" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "left" ([("o/base".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
   add_release (&sim) "o/left" "v1.0.0"
-  add_repo (&sim) "o/top" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "top" (.to_vec ([(.to_string "o/base", .to_string "v1.0.0"), (.to_string "o/left", .to_string "v1.0.0")])))]))
-  names = .to_vec (["o/base", "o/left", "o/top"])
-  s = setup (&names) "diamond"
+  add_repo (&sim) "o/top" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "top" ([("o/base".to_string (), "v1.0.0".to_string ()), ("o/left".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
+  names = ["o/base", "o/left", "o/top"].to_vec ()
+  s     = setup (&names) "diamond"
   add_release (&sim) "o/base" "v2.0.0"
   converge (&sim) (&s) 20
-  pulls_to_top = log_of (&sim) |> .iter |> .filter (\l -> l.starts_with "pull o/top") |> .count
+  pulls_to_top = ((log_of $ &sim).iter ().filter (\l -> l.starts_with "pull o/top")).count ()
   assert_eq! \-> pulls_to_top \-> 1
-  assert_eq! \-> tag_of_dep (&sim) "o/top" "base" \-> Some (.to_string "v2.0.0")
-  assert_eq! \-> tag_of_dep (&sim) "o/top" "left" \-> Some (.to_string "v1.0.1")
+  assert_eq! \-> tag_of_dep (&sim) "o/top" "base" \-> Some $ "v2.0.0".to_string ()
+  assert_eq! \-> tag_of_dep (&sim) "o/top" "left" \-> Some $ "v1.0.1".to_string ()
 
 test "AC4: a repository we cannot push to gets a fork pull request and nothing else"
   sim = new "me"
-  add_repo (&sim) "o/lib" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "lib" (Vec::new ()))]))
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
   add_release (&sim) "o/lib" "v1.0.0"
-  add_repo (&sim) "them/app" Permission::Read (.to_vec ([(.to_string "Cargo.toml", cargo_toml "app" (.to_vec ([(.to_string "o/lib", .to_string "v1.0.0")])))]))
-  names = .to_vec (["o/lib", "them/app"])
-  s = setup (&names) "ac4"
+  add_repo (&sim) "them/app" Permission::Read ([("Cargo.toml".to_string (), cargo_toml "app" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
+  names = ["o/lib", "them/app"].to_vec ()
+  s     = setup (&names) "ac4"
   add_release (&sim) "o/lib" "v1.1.0"
-  for _i in 0 .. 4
-    p = pass_and_tick (&sim) (&s)
-    assert! \-> p.actions.iter () |> .all (\a -> is_fork_update a)
-  log = log_of (&sim)
-  assert! \-> log.iter () |> .any (\l -> l.starts_with "fork them/app me/app")
-  assert! \-> log.iter () |> .any (\l -> l.starts_with "push me/app equilibrium/update")
-  assert! \-> log.iter () |> .any (\l -> l.starts_with "pull them/app")
-  assert! \-> !(log.iter () |> .any (\l -> l.starts_with "arm " || l.starts_with "release " || l.starts_with "issue them" || l.starts_with "label them"))
+  mut it = (0..4).into_iter ()
+  loop
+    Some _i = it.next () else break
+    p = pass_and_tick (&sim) $ &s
+    assert! \-> p.actions.iter ().all (\a -> is_fork_update a)
+  log = log_of $ &sim
+  assert! \-> log.iter ().any (\l -> l.starts_with "fork them/app me/app")
+  assert! \-> log.iter ().any (\l -> l.starts_with "push me/app equilibrium/update")
+  assert! \-> log.iter ().any (\l -> l.starts_with "pull them/app")
+  assert! \-> !(log.iter ().any (\l -> l.starts_with "arm " || l.starts_with "release " || l.starts_with "issue them" || l.starts_with "label them"))
 
-#[cfg(test)]
+@cfg test
 is_fork_update : &Action -> bool
 is_fork_update a =
-  case a of
-    Action::Update { fork, .. } -> *fork
-    _ -> false
+  | a is Action::Update { fork, .. } = *fork
+  | _                                = false
 
 test "AC5: red CI gets bounded agent attempts, then a human, once"
   sim = chain ()
   set_red (&sim) "o/mid" 9
   s = setup (&chain_members ()) "ac5"
   add_release (&sim) "o/lib" "v1.1.0"
-  for _i in 0 .. 8
-    pass_and_tick (&sim) (&s)
-  log = log_of (&sim)
-  pushes = log.iter () |> .filter (\l -> l.starts_with "push o/mid") |> .count
+  mut it = (0..8).into_iter ()
+  loop
+    Some _i = it.next () else break
+    pass_and_tick (&sim) $ &s
+  log    = log_of $ &sim
+  pushes = (log.iter ().filter (\l -> l.starts_with "push o/mid")).count ()
   -- the update, then max_attempts (2) fixes
   assert_eq! \-> pushes \-> 3
-  handed = log.iter () |> .filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human") |> .count
+  handed = (log.iter ().filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human")).count ()
   assert_eq! \-> handed \-> 1
   -- armed in the pass that pushed the update, while its checks were pending;
   -- auto-merge never merges it while CI is red
-  assert! \-> log.iter () |> .any (\l -> l.starts_with "arm o/mid")
-  assert! \-> !(log.iter () |> .any (\l -> l.starts_with "merge o/mid"))
-  assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some (.to_string "v1.0.0")
+  assert! \-> log.iter ().any (\l -> l.starts_with "arm o/mid")
+  assert! \-> !(log.iter ().any (\l -> l.starts_with "merge o/mid"))
+  assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some $ "v1.0.0".to_string ()
 
 -- One reconcile pass with this agent, then GitHub's turn.
-#[cfg(test)]
+@cfg test
 pass_with_agent : &Sim -> &Setup -> crate::caps::AgentTool -> ()
 pass_with_agent sim s agent =
-  done = ok (reconcile (reads_of (sim.clone ())) (with_agent (sim.clone ()) agent) (s.clone ()) None)
-  assert! \-> bugs_in (&done.outcomes) |> .is_empty
+  done = ok $ reconcile (reads_of $ sim.clone ()) (with_agent (sim.clone ()) agent) (s.clone ()) None
+  assert! \-> (bugs_in $ &done.outcomes).is_empty ()
   tick sim
   ()
 
@@ -337,30 +422,34 @@ test "AC5: a session cut off by its limit keeps its work, and the next attempt c
   set_red (&sim) "o/mid" 9
   s = setup (&chain_members ()) "cut-off"
   add_release (&sim) "o/lib" "v1.1.0"
-  for _i in 0 .. 8
-    pass_with_agent (&sim) (&s) (crate::caps::AgentTool (std::sync::Arc::new CutOff))
-  log = log_of (&sim)
+  mut it = (0..8).into_iter ()
+  loop
+    Some _i = it.next () else break
+    pass_with_agent (&sim) (&s) $ crate::caps::AgentTool $ std::sync::Arc::new CutOff
+  log = log_of $ &sim
   -- the update, then each attempt's unfinished work
-  assert_eq! \-> log.iter () |> .filter (\l -> l.starts_with "push o/mid") |> .count \-> 3
+  assert_eq! \-> (log.iter ().filter (\l -> l.starts_with "push o/mid")).count () \-> 3
   -- the second attempt's work tree held the first one's step
-  assert_eq! \-> crate::sim::branch_file (&sim) "o/mid" "PROGRESS" \-> Some (.to_string "step\nstep\n")
+  assert_eq! \-> crate::sim::branch_file (&sim) "o/mid" "PROGRESS" \-> Some $ "step\nstep\n".to_string ()
   -- still bounded: the attempts spent, a human once, nothing merged red
-  assert_eq! \-> log.iter () |> .filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human") |> .count \-> 1
-  assert! \-> !(log.iter () |> .any (\l -> l.starts_with "merge o/mid"))
+  assert_eq! \-> (log.iter ().filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human")).count () \-> 1
+  assert! \-> !(log.iter ().any (\l -> l.starts_with "merge o/mid"))
 
 test "AC5: a session cut off having changed nothing pushes nothing, and its attempt is spent"
   sim = chain ()
   set_red (&sim) "o/mid" 9
   s = setup (&chain_members ()) "stalled"
   add_release (&sim) "o/lib" "v1.1.0"
-  for _i in 0 .. 8
-    pass_with_agent (&sim) (&s) (crate::caps::AgentTool (std::sync::Arc::new Stalled))
-  log = log_of (&sim)
-  assert_eq! \-> log.iter () |> .filter (\l -> l.starts_with "push o/mid") |> .count \-> 1
-  assert_eq! \-> log.iter () |> .filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human") |> .count \-> 1
+  mut it = (0..8).into_iter ()
+  loop
+    Some _i = it.next () else break
+    pass_with_agent (&sim) (&s) $ crate::caps::AgentTool $ std::sync::Arc::new Stalled
+  log = log_of $ &sim
+  assert_eq! \-> (log.iter ().filter (\l -> l.starts_with "push o/mid")).count () \-> 1
+  assert_eq! \-> (log.iter ().filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human")).count () \-> 1
 
 test "the commit message says whether an attempt's work is finished"
-  assert! \-> crate::executor::fix_message 1 None |> .starts_with "fix: make CI pass"
+  assert! \-> (crate::executor::fix_message 1 None).starts_with "fix: make CI pass"
   m = crate::executor::fix_message 2 (Some "timed out after 600s")
   assert! \-> m.contains "unfinished"
   assert! \-> m.contains "attempt 2 (timed out after 600s)"
@@ -371,8 +460,8 @@ test "AC5: a fix that turns CI green is merged and the cascade goes on"
   s = setup (&chain_members ()) "ac5-fixed"
   add_release (&sim) "o/lib" "v1.1.0"
   converge (&sim) (&s) 20
-  assert_eq! \-> head_file (&sim) "o/mid" "FIXED" \-> Some (.to_string "fixed\n")
-  assert_eq! \-> tag_of_dep (&sim) "o/app" "mid" \-> Some (.to_string "v1.0.1")
+  assert_eq! \-> head_file (&sim) "o/mid" "FIXED" \-> Some $ "fixed\n".to_string ()
+  assert_eq! \-> tag_of_dep (&sim) "o/app" "mid" \-> Some $ "v1.0.1".to_string ()
 
 -- Industrial/nixos-dotfiles#897: green, never merged. Arming on the pass
 -- after CI went green is too late on a repository with required checks:
@@ -383,254 +472,266 @@ test "arm on push: armed only once green, a pull request is refused as clean and
   late = chain ()
   add_release (&late) "o/lib" "v1.1.0"
   crate::sim::fault (&late) "arm_merge" 1000
-  ok (reconcile (reads_of (late.clone ())) (writes_of (late.clone ())) (setup (&chain_members ()) "arm-late-a") None)
-  tick (&late)
-  crate::sim::clear_faults (&late)
+  ok $ reconcile (reads_of $ late.clone ()) (writes_of $ late.clone ()) (setup (&chain_members ()) "arm-late-a") None
+  tick $ &late
+  crate::sim::clear_faults $ &late
   s = setup (&chain_members ()) "arm-late-b"
-  for _i in 0 .. 3
-    p = pass_and_tick (&late) (&s)
-    assert! \-> p.actions.iter () |> .all (\a -> is_arm_of_mid a)
+  mut it = (0..3).into_iter ()
+  loop
+    Some _i = it.next () else break
+    p = pass_and_tick (&late) $ &s
+    assert! \-> p.actions.iter ().all (\a -> is_arm_of_mid a)
     assert_eq! \-> p.actions.len () \-> 1
-  log = log_of (&late)
-  refused = log.iter () |> .filter (\l -> l.starts_with "refuse arm o/mid") |> .count
+  log     = log_of $ &late
+  refused = (log.iter ().filter (\l -> l.starts_with "refuse arm o/mid")).count ()
   assert_eq! \-> refused \-> 3
-  assert! \-> !(log.iter () |> .any (\l -> l.starts_with "merge o/mid"))
-  assert_eq! \-> tag_of_dep (&late) "o/mid" "lib" \-> Some (.to_string "v1.0.0")
+  assert! \-> !(log.iter ().any (\l -> l.starts_with "merge o/mid"))
+  assert_eq! \-> tag_of_dep (&late) "o/mid" "lib" \-> Some $ "v1.0.0".to_string ()
   -- the same release, armed in the pass that pushes: merged on GitHub's turn
   sim = chain ()
   add_release (&sim) "o/lib" "v1.1.0"
-  pass_and_tick (&sim) (&setup (&chain_members ()) "arm-on-push")
-  log2 = log_of (&sim)
-  armed_at = log2.iter () |> .position (\l -> l.starts_with "arm o/mid")
-  merged_at = log2.iter () |> .position (\l -> l.starts_with "merge o/mid")
+  pass_and_tick (&sim) $ &setup (&chain_members ()) "arm-on-push"
+  log2      = log_of $ &sim
+  armed_at  = log2.iter ().position (\l -> l.starts_with "arm o/mid")
+  merged_at = log2.iter ().position (\l -> l.starts_with "merge o/mid")
   assert! \-> armed_at.is_some () && merged_at.is_some () && armed_at < merged_at
-  assert! \-> !(log2.iter () |> .any (\l -> l.starts_with "refuse arm"))
-  assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some (.to_string "v1.1.0")
+  assert! \-> !(log2.iter ().any (\l -> l.starts_with "refuse arm"))
+  assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some $ "v1.1.0".to_string ()
 
-#[cfg(test)]
+@cfg test
 is_arm_of_mid : &Action -> bool
 is_arm_of_mid a =
-  case a of
-    Action::ArmMerge { repo, .. } -> *repo == repo_id "o" "mid"
-    _ -> false
+  | a is Action::ArmMerge { repo, .. } = *repo == repo_id "o" "mid"
+  | _                                  = false
 
 -- ------------------------------------------------------------ AC3 as a property
 
 -- A small deterministic generator (an LCG): seeds replay exactly.
-#[cfg(test)]
+@cfg test
 next_rand : u64 -> u64
-next_rand s = s |> .wrapping_mul 6364136223846793005u64 |> .wrapping_add 1442695040888963407u64
+next_rand s = (s.wrapping_mul 6364136223846793005u64).wrapping_add 1442695040888963407u64
 
 -- A random acyclic network of `n` repositories: repository i may depend on
 -- any j < i (so there is no cycle), each edge present with probability 1/2.
 -- Returns the edges (dependee, dependency).
-#[cfg(test)]
-random_edges : u64 -> usize -> Vec<(usize, usize)>
+@cfg test
+random_edges : u64 -> usize -> Vec (usize, usize)
 random_edges seed n =
-  mut s = next_rand (seed + 1)
+  mut s   = next_rand $ seed + 1
   mut out = Vec::new ()
-  for i in 1 .. n
-    for j in 0 .. i
+  mut it = (1..n).into_iter ()
+  loop
+    Some i = it.next () else break
+    mut it1 = (0..i).into_iter ()
+    loop
+      Some j = it1.next () else break
       s := next_rand s
-      if (s >> 33) |> .is_multiple_of 2
-        out.push ((i, j))
+      | (s >> 33).is_multiple_of 2 = out.push (i, j)
   out
 
-#[cfg(test)]
+@cfg test
 node_name : usize -> String
-node_name i = "o/r#{i}"
+node_name i = "o/r{i}"
 
-#[cfg(test)]
-random_world : u64 -> usize -> (Sim, Vec<(usize, usize)>)
+@cfg test
+random_world : u64 -> usize -> (Sim, Vec (usize, usize))
 random_world seed n =
   edges = random_edges seed n
-  sim = new "me"
-  for i in 0 .. n
-    deps = edges.iter () |> .filter (\e -> e.0 == i) |> .map (\e -> (node_name e.1, .to_string "v1.0.0")) |> .collect : Vec<(String, String)>
-    add_repo (&sim) (&node_name i) Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml ("r#{i}" |> .as_str) deps)]))
+  sim   = new "me"
+  mut it = (0..n).into_iter ()
+  loop
+    Some i = it.next () else break
+    deps = ((edges.iter ().filter (\e -> e.0 == i)).map (\e -> (node_name e.1, "v1.0.0".to_string ()))).collect () : Vec (String, String)
+    add_repo (&sim) (&node_name i) Permission::Admin ([("Cargo.toml".to_string (), cargo_toml ("r{i}".as_str ()) deps)].to_vec ())
     add_release (&sim) (&node_name i) "v1.0.0"
   (sim, edges)
 
 -- The longest path in the network (its depth).
-#[cfg(test)]
+@cfg test
 depth_of : &[(usize, usize)] -> usize -> usize
 depth_of edges n =
-  mut d = .to_vec ([0usize]) |> .repeat n
-  for i in 0 .. n
-    for e in edges.iter () |> .filter (\e -> e.0 == i)
-      d[i] := d[i] |> .max (d[e.1] + 1)
-  d.iter () |> .copied () |> .max () |> .unwrap_or 0
+  mut d = [0usize].to_vec ().repeat n
+  mut it = (0..n).into_iter ()
+  loop
+    Some i = it.next () else break
+    mut it1 = (edges.iter ().filter (\e -> e.0 == i)).into_iter ()
+    loop
+      Some e = it1.next () else break
+      d[i] := d[i].max (d[e.1] + 1)
+  d.iter ().copied ().max ().unwrap_or 0
 
 test "AC3 holds on any acyclic network: 30 random ones, each settles within 2·depth + 1 passes"
-  for seed in 0 .. 30u64
-    n = 2 + (usize::try_from (seed % 5) |> .unwrap_or 0)
+  mut it = (0..30u64).into_iter ()
+  loop
+    Some seed = it.next () else break
+    n            = 2 + (usize::try_from $ seed % 5).unwrap_or 0
     (sim, edges) = random_world seed n
-    names = (0 .. n) |> .map node_name |> .collect : Vec<String>
-    refs = names.iter () |> .map (\x -> x.as_str ()) |> .collect : Vec<&str>
-    s = setup (&refs) ("prop-#{seed}" |> .as_str)
+    names        = ((0..n).map node_name).collect () : Vec String
+    refs         = (names.iter ().map (\x -> x.as_str ())).collect () : Vec (&str)
+    s            = setup (&refs) $ "prop-{seed}".as_str ()
     add_release (&sim) (&node_name 0) "v1.1.0"
-    depth = depth_of (&edges) n
-    passes = converge (&sim) (&s) (3 * depth + 4)
+    depth  = depth_of (&edges) n
+    passes = converge (&sim) (&s) $ 3 * depth + 4
     assert! \-> passes <= 2 * depth + 1
     -- everything that depends on another repository is on its newest release
-    for e in edges.iter ()
-      newest = newest_tag (&sim) (&node_name e.1)
-      dep = "r#{e.1}"
-      assert_eq! \-> tag_of_dep (&sim) (&node_name e.0) (&dep) \-> newest
+    mut it1 = edges.iter ().into_iter ()
+    loop
+      Some e = it1.next () else break
+      newest = newest_tag (&sim) $ &node_name e.1
+      dep    = "r{e.1}"
+      assert_eq! \-> tag_of_dep (&sim) (&node_name e.0) $ &dep \-> newest
     -- and the network is at rest (AC1)
-    last = pass_and_tick (&sim) (&s)
+    last = pass_and_tick (&sim) $ &s
     assert! \-> last.actions.is_empty ()
 
-#[cfg(test)]
-export newest_tag : &Sim -> &str -> Option<String>
+@cfg test
+pub newest_tag : &Sim -> &str -> Option String
 newest_tag sim name =
   st = crate::sim::state_of sim
-  r = (st.repos.iter () |> .find (\r -> crate::model::shown (&r.repo) == name))?
-  r.releases.iter () |> .max_by (\a b -> a.version.cmp (&b.version)) |> .map (\x -> x.tag.clone ())
+  r  = (st.repos.iter ().find (\r -> crate::model::shown (&r.repo) == name))?
+  (r.releases.iter ().max_by (\a b -> a.version.cmp (&b.version))).map (\x -> x.tag.clone ())
 
 test "an ignored dependency is left where it is, and says so"
-  sim = chain ()
-  names = chain_members ()
-  base = setup (&names) "ignored"
-  members = base.members.iter () |> .map (\m -> with_ignore m) |> .collect : Vec<Member>
-  s = Setup { members, ...base }
+  sim     = chain ()
+  names   = chain_members ()
+  base    = setup (&names) "ignored"
+  members = (base.members.iter ().map (\m -> with_ignore m)).collect () : Vec Member
+  s = Setup {
+    members,
+    ...base
+  }
   add_release (&sim) "o/lib" "v1.1.0"
-  p = pass_and_tick (&sim) (&s)
+  p = pass_and_tick (&sim) $ &s
   assert! \-> p.actions.is_empty ()
-  assert! \-> p.notes.iter () |> .any (\n -> is_ignored n)
-  assert! \-> log_of (&sim) |> .is_empty
+  assert! \-> p.notes.iter ().any (\n -> is_ignored n)
+  assert! \-> (log_of $ &sim).is_empty ()
 
-#[cfg(test)]
+@cfg test
 with_ignore : &Member -> Member
 with_ignore m =
-  if m.repo == crate::model::repo_id "o" "mid"
-    Member { ignore = .to_vec ([.to_string "lib"]), ...m.clone () }
-  else
-    m.clone ()
+  | m.repo == crate::model::repo_id "o" "mid" = Member {
+    ignore = ["lib".to_string ()].to_vec (),
+    ...m.clone ()
+  }
+  | _                                         = m.clone ()
 
-#[cfg(test)]
+@cfg test
 is_ignored : &Note -> bool
 is_ignored n =
-  case n of
-    Note::Ignored { dep, .. } -> dep == "lib"
-    _ -> false
+  | n is Note::Ignored { dep, .. } = dep == "lib"
+  | _                              = false
 
 test "AC6: plan and a dry run mutate nothing"
   sim = chain ()
-  s = setup (&chain_members ()) "ac6"
+  s   = setup (&chain_members ()) "ac6"
   add_release (&sim) "o/lib" "v1.1.0"
-  r = ok (planned (reads_of (sim.clone ())) s)
+  r = ok $ planned (reads_of $ sim.clone ()) s
   assert_eq! \-> r.1.actions.len () \-> 1
-  assert! \-> log_of (&sim) |> .is_empty
+  assert! \-> (log_of $ &sim).is_empty ()
 
 test "AC7: a cycle is reported with its path and the rest still reconciles"
   sim = new "me"
-  add_repo (&sim) "o/a" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "a" (.to_vec ([(.to_string "o/b", .to_string "v1.0.0")])))]))
+  add_repo (&sim) "o/a" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "a" ([("o/b".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
   add_release (&sim) "o/a" "v1.0.0"
-  add_repo (&sim) "o/b" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "b" (.to_vec ([(.to_string "o/a", .to_string "v1.0.0")])))]))
+  add_repo (&sim) "o/b" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "b" ([("o/a".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
   add_release (&sim) "o/b" "v1.0.0"
-  add_repo (&sim) "o/lib" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "lib" (Vec::new ()))]))
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
   add_release (&sim) "o/lib" "v1.0.0"
-  add_repo (&sim) "o/app" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "app" (.to_vec ([(.to_string "o/lib", .to_string "v1.0.0")])))]))
+  add_repo (&sim) "o/app" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "app" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
   add_release (&sim) "o/a" "v1.1.0"
   add_release (&sim) "o/lib" "v1.1.0"
-  names = .to_vec (["o/a", "o/b", "o/lib", "o/app"])
-  s = setup (&names) "ac7"
-  p = pass_and_tick (&sim) (&s)
-  assert! \-> p.notes.iter () |> .any (\n -> is_cycle n)
-  assert! \-> p.actions.iter () |> .all (\a -> action_repo a == repo_id "o" "app")
+  names = ["o/a", "o/b", "o/lib", "o/app"].to_vec ()
+  s     = setup (&names) "ac7"
+  p     = pass_and_tick (&sim) $ &s
+  assert! \-> p.notes.iter ().any (\n -> is_cycle n)
+  assert! \-> p.actions.iter ().all (\a -> action_repo a == repo_id "o" "app")
   converge (&sim) (&s) 10
-  assert_eq! \-> tag_of_dep (&sim) "o/app" "lib" \-> Some (.to_string "v1.1.0")
-  assert_eq! \-> tag_of_dep (&sim) "o/b" "a" \-> Some (.to_string "v1.0.0")
+  assert_eq! \-> tag_of_dep (&sim) "o/app" "lib" \-> Some $ "v1.1.0".to_string ()
+  assert_eq! \-> tag_of_dep (&sim) "o/b" "a" \-> Some $ "v1.0.0".to_string ()
 
-#[cfg(test)]
+@cfg test
 is_cycle : &Note -> bool
 is_cycle n =
-  case n of
-    Note::Cycle { path } -> path.len () == 2
-    _ -> false
+  | n is Note::Cycle { path } = path.len () == 2
+  | _                         = false
 
 test "AC2: the state is all on GitHub — a pass with a fresh work root picks up where the last left off"
   sim = chain ()
-  s1 = setup (&chain_members ()) "ac2-a"
+  s1  = setup (&chain_members ()) "ac2-a"
   add_release (&sim) "o/lib" "v1.1.0"
-  pass_and_tick (&sim) (&s1)
+  pass_and_tick (&sim) $ &s1
   s2 = setup (&chain_members ()) "ac2-b"
   -- the first pass opened mid's pull request and armed it, and GitHub merged
   -- it: a pass that knows nothing of the first releases mid
-  p = pass_and_tick (&sim) (&s2)
-  assert! \-> p.actions.iter () |> .all (\a -> is_release_of_mid a)
+  p = pass_and_tick (&sim) $ &s2
+  assert! \-> p.actions.iter ().all (\a -> is_release_of_mid a)
   assert_eq! \-> p.actions.len () \-> 1
 
-#[cfg(test)]
+@cfg test
 is_release_of_mid : &Action -> bool
 is_release_of_mid a =
-  case a of
-    Action::Publish { repo, .. } -> *repo == repo_id "o" "mid"
-    _ -> false
+  | a is Action::Publish { repo, .. } = *repo == repo_id "o" "mid"
+  | _                                 = false
 
 test "transient GitHub failures and a rate limit are absorbed by the pass"
   sim = chain ()
-  s = setup (&chain_members ()) "faults"
+  s   = setup (&chain_members ()) "faults"
   add_release (&sim) "o/lib" "v1.1.0"
   crate::sim::fault (&sim) "snapshot" 2
   crate::sim::fault (&sim) "ensure_pull" 1
   crate::sim::limit (&sim) "push" 120
   n = converge (&sim) (&s) 20
   assert! \-> n <= 7
-  assert_eq! \-> tag_of_dep (&sim) "o/app" "mid" \-> Some (.to_string "v1.0.1")
+  assert_eq! \-> tag_of_dep (&sim) "o/app" "mid" \-> Some $ "v1.0.1".to_string ()
 
 test "a closed pull request on the same target is declined, not reopened"
   sim = chain ()
-  s = setup (&chain_members ()) "declined"
+  s   = setup (&chain_members ()) "declined"
   add_release (&sim) "o/lib" "v1.1.0"
   -- the pass opens the pull request and arms it; a maintainer closes it
   -- before its checks are done
-  ok (reconcile (reads_of (sim.clone ())) (writes_of (sim.clone ())) (s.clone ()) None)
+  ok $ reconcile (reads_of $ sim.clone ()) (writes_of $ sim.clone ()) (s.clone ()) None
   crate::sim::close_pull (&sim) "o/mid"
-  tick (&sim)
-  p = pass_and_tick (&sim) (&s)
+  tick $ &sim
+  p = pass_and_tick (&sim) $ &s
   assert! \-> p.actions.is_empty ()
-  assert! \-> p.notes.iter () |> .any (\n -> is_declined n)
+  assert! \-> p.notes.iter ().any (\n -> is_declined n)
 
-#[cfg(test)]
+@cfg test
 is_declined : &Note -> bool
 is_declined n =
-  case n of
-    Note::Declined { .. } -> true
-    _ -> false
+  | n is Note::Declined { .. } = true
+  | _                          = false
 
 -- ------------------------------------------------------------ publishing and metrics
 
 -- lib ← mid, both ours. mid released v1.0.0 as crate `mid` 1.0.0 (on
 -- crates.io), then its manifest moved to 1.0.1 for the next release.
-#[cfg(test)]
+@cfg test
 pair : Sim
 pair =
   sim = new "me"
-  add_repo (&sim) "o/lib" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "lib" (Vec::new ()))]))
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
   add_release (&sim) "o/lib" "v1.0.0"
-  manifest = cargo_toml "mid" (.to_vec ([(.to_string "o/lib", .to_string "v1.0.0")]))
-  add_repo (&sim) "o/mid" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", manifest.replace "0.1.0" "1.0.0")]))
+  manifest = cargo_toml "mid" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ())
+  add_repo (&sim) "o/mid" Permission::Admin ([("Cargo.toml".to_string (), manifest.replace "0.1.0" "1.0.0")].to_vec ())
   add_release (&sim) "o/mid" "v1.0.0"
   crate::sim::publish (&sim) "crates.io" "mid" "1.0.0"
-  add_commit (&sim) "o/mid" "chore: 1.0.1 next" (.to_vec ([(.to_string "Cargo.toml", manifest.replace "0.1.0" "1.0.1")]))
+  add_commit (&sim) "o/mid" "chore: 1.0.1 next" ([("Cargo.toml".to_string (), manifest.replace "0.1.0" "1.0.1")].to_vec ())
   add_release (&sim) "o/lib" "v1.1.0"
   sim
 
-#[cfg(test)]
-cargo_token : &str -> Option<String>
+@cfg test
+cargo_token : &str -> Option String
 cargo_token v =
-  if v == "CARGO_REGISTRY_TOKEN"
-    Some (.to_string "crates-secret")
-  else
-    None
+  | v == "CARGO_REGISTRY_TOKEN" = Some $ "crates-secret".to_string ()
+  | _                           = None
 
 -- mid publishes; `tokens` as the edge would read them.
-#[cfg(test)]
+@cfg test
 publishing_setup : &str -> Tokens -> Setup
 publishing_setup name tokens =
-  names = .to_vec (["o/lib", "o/mid"])
+  names = ["o/lib", "o/mid"].to_vec ()
   mut s = setup (&names) name
   s.members[1].publish := true
   s.exec.tokens := tokens
@@ -638,137 +739,141 @@ publishing_setup name tokens =
 
 -- Two passes (update and arm, release) with one scripted runner: every
 -- outcome, as text.
-#[cfg(test)]
-to_release : &Sim -> &Setup -> &crate::proc::Scripted -> Vec<String>
+@cfg test
+to_release : &Sim -> &Setup -> &crate::proc::Scripted -> Vec String
 to_release sim s sc =
   mut out = Vec::new ()
-  for _i in 0 .. 2
-    done = passed_with sim s (crate::proc::scripted (sc.clone ()))
-    out.extend (done.outcomes.iter () |> .map crate::report::outcome_text)
+  mut it = (0..2).into_iter ()
+  loop
+    Some _i = it.next () else break
+    done = passed_with sim s $ crate::proc::scripted $ sc.clone ()
+    out.extend (done.outcomes.iter ().map crate::report::outcome_text)
   out
 
-#[cfg(test)]
-cargo_runs : &crate::proc::Scripted -> Vec<crate::run::Cmd>
-cargo_runs sc = crate::proc::received sc |> .into_iter |> .filter (\c -> c.program == "cargo") |> .collect
+@cfg test
+cargo_runs : &crate::proc::Scripted -> Vec crate::run::Cmd
+cargo_runs sc = ((crate::proc::received sc).into_iter ().filter (\c -> c.program == "cargo")).collect ()
 
-#[cfg(test)]
+@cfg test
 releases_of : &Sim -> &str -> usize
-releases_of sim line = log_of sim |> .iter |> .filter (\l -> l.as_str () == line) |> .count
+releases_of sim line = ((log_of sim).iter ().filter (\l -> l.as_str () == line)).count ()
 
 test "publish: after the release, cargo publish in a work tree of the release, the token in that command alone"
-  sim = pair ()
-  s = publishing_setup "publish" (crate::publish::tokens_from cargo_token)
-  sc = crate::proc::script (Vec::new ())
-  outcomes = to_release (&sim) (&s) (&sc)
-  runs = cargo_runs (&sc)
+  sim      = pair ()
+  s        = publishing_setup "publish" $ crate::publish::tokens_from cargo_token
+  sc       = crate::proc::script $ Vec::new ()
+  outcomes = to_release (&sim) (&s) $ &sc
+  runs     = cargo_runs $ &sc
   assert_eq! \-> runs.len () \-> 1
-  assert_eq! \-> crate::run::shown (&runs[0]) \-> "cargo publish"
+  assert_eq! \-> crate::run::shown $ &runs[0] \-> "cargo publish"
   dir = crate::executor::work_dir (&s.exec.work) (&repo_id "o" "mid") "publish-mid"
   assert_eq! \-> runs[0].cwd \-> Some dir
-  assert_eq! \-> runs[0].env \-> .to_vec ([(.to_string "CARGO_REGISTRY_TOKEN", .to_string "crates-secret")])
-  assert_eq! \-> runs[0].timeout \-> Some (Duration::from_secs 900)
-  everything = crate::proc::received (&sc)
-  holding = everything.iter () |> .filter (\c -> c.env.iter () |> .any (\e -> e.1.contains "crates-secret")) |> .count
+  assert_eq! \-> runs[0].env \-> [("CARGO_REGISTRY_TOKEN".to_string (), "crates-secret".to_string ())].to_vec ()
+  assert_eq! \-> runs[0].timeout \-> Some $ Duration::from_secs 900
+  everything = crate::proc::received $ &sc
+  holding    = (everything.iter ().filter (\c -> c.env.iter ().any (\e -> e.1.contains "crates-secret"))).count ()
   assert_eq! \-> holding \-> 1
   assert_eq! \-> releases_of (&sim) "release o/mid v1.0.1" \-> 1
   wanted_text = "o/mid: release and publish: released v1.0.1; published crates.io mid 1.0.1"
-  assert! \-> outcomes.iter () |> .any (\t -> t == wanted_text)
+  assert! \-> outcomes.iter ().any (\t -> t == wanted_text)
   -- the registry has it now: the network is at rest (AC1)
   crate::sim::publish (&sim) "crates.io" "mid" "1.0.1"
-  last = pass_and_tick (&sim) (&s)
+  last = pass_and_tick (&sim) $ &s
   assert! \-> last.actions.is_empty ()
-  assert_eq! \-> cargo_runs (&sc) |> .len \-> 1
+  assert_eq! \-> (cargo_runs $ &sc).len () \-> 1
 
 test "publish: a version the registry already has is success, and nothing runs"
   sim = pair ()
   crate::sim::publish (&sim) "crates.io" "mid" "1.0.1"
-  s = publishing_setup "published" (crate::publish::tokens_from cargo_token)
-  sc = crate::proc::script (Vec::new ())
-  outcomes = to_release (&sim) (&s) (&sc)
-  assert! \-> cargo_runs (&sc) |> .is_empty
+  s        = publishing_setup "published" $ crate::publish::tokens_from cargo_token
+  sc       = crate::proc::script $ Vec::new ()
+  outcomes = to_release (&sim) (&s) $ &sc
+  assert! \-> (cargo_runs $ &sc).is_empty ()
   wanted_text = "o/mid: release and publish: released v1.0.1; crates.io mid 1.0.1 already published"
-  assert! \-> outcomes.iter () |> .any (\t -> t == wanted_text)
+  assert! \-> outcomes.iter ().any (\t -> t == wanted_text)
   assert_eq! \-> releases_of (&sim) "release o/mid v1.0.1" \-> 1
 
 test "publish: a release the registry does not have yet is published again, and 'already exists' is success"
   sim = pair ()
-  s = publishing_setup "republish" (crate::publish::tokens_from cargo_token)
-  to_release (&sim) (&s) (&crate::proc::script (Vec::new ()))
+  s   = publishing_setup "republish" $ crate::publish::tokens_from cargo_token
+  to_release (&sim) (&s) $ &crate::proc::script (Vec::new ())
   -- the registry never showed 0.1.0 (say the upload was lost): the next pass
   -- publishes the same release again, and the registry answers that it has it
-  r = ok (planned (reads_of (sim.clone ())) (s.clone ()))
+  r = ok $ planned (reads_of $ sim.clone ()) $ s.clone ()
   assert_eq! \-> r.1.actions.len () \-> 1
-  plan_line = crate::report::action_text (&r.1.actions[0])
+  plan_line = crate::report::action_text $ &r.1.actions[0]
   assert_eq! \-> plan_line \-> "o/mid: release v1.0.1, then publish crates.io mid 1.0.1"
-  sc = crate::proc::script (.to_vec ([(.to_string "cargo publish", crate::proc::ran 101 "" "error: crate mid@1.0.1 already exists on crates.io index")]))
-  done = passed_with (&sim) (&s) (crate::proc::scripted (sc.clone ()))
-  texts = done.outcomes.iter () |> .map crate::report::outcome_text |> .collect : Vec<String>
-  assert_eq! \-> texts \-> .to_vec ([.to_string "o/mid: release and publish: released v1.0.1; crates.io mid 1.0.1 already published"])
+  sc    = crate::proc::script $ [("cargo publish".to_string (), crate::proc::ran 101 "" "error: crate mid@1.0.1 already exists on crates.io index")].to_vec ()
+  done  = passed_with (&sim) (&s) $ crate::proc::scripted $ sc.clone ()
+  texts = (done.outcomes.iter ().map crate::report::outcome_text).collect () : Vec String
+  assert_eq! \-> texts \-> ["o/mid: release and publish: released v1.0.1; crates.io mid 1.0.1 already published".to_string ()].to_vec ()
   assert_eq! \-> releases_of (&sim) "release o/mid v1.0.1" \-> 1
 
 test "publish: a missing token fails the action before anything is released"
-  sim = pair ()
-  s = publishing_setup "no-token" (Tokens::default ())
-  sc = crate::proc::script (Vec::new ())
-  outcomes = to_release (&sim) (&s) (&sc)
-  assert! \-> outcomes.iter () |> .any (\t -> t.contains "o/mid: release and publish failed: config: cannot publish: crates.io mid needs CARGO_REGISTRY_TOKEN")
-  assert! \-> cargo_runs (&sc) |> .is_empty
+  sim      = pair ()
+  s        = publishing_setup "no-token" $ Tokens::default ()
+  sc       = crate::proc::script $ Vec::new ()
+  outcomes = to_release (&sim) (&s) $ &sc
+  assert! \-> outcomes.iter ().any (\t -> t.contains "o/mid: release and publish failed: config: cannot publish: crates.io mid needs CARGO_REGISTRY_TOKEN")
+  assert! \-> (cargo_runs $ &sc).is_empty ()
   assert_eq! \-> releases_of (&sim) "release o/mid v1.0.1" \-> 0
   -- still pending: the next pass tries again
-  r = ok (planned (reads_of (sim.clone ())) (s.clone ()))
-  assert! \-> r.1.actions.iter () |> .any (\a -> crate::executor::kind_of a == "release and publish")
+  r = ok $ planned (reads_of $ sim.clone ()) $ s.clone ()
+  assert! \-> r.1.actions.iter ().any (\a -> crate::executor::kind_of a == "release and publish")
 
 test "publish: the plan lists packages only for a publishing member with a release pending"
-  sim = pair ()
+  sim   = pair ()
   plain = setup (&["o/lib", "o/mid"]) "plan-plain"
   -- the update, armed as it is pushed, merges once CI passes
-  pass_and_tick (&sim) (&plain)
-  r = ok (planned (reads_of (sim.clone ())) (plain.clone ()))
+  pass_and_tick (&sim) $ &plain
+  r = ok $ planned (reads_of $ sim.clone ()) $ plain.clone ()
   assert_eq! \-> r.1.actions.len () \-> 1
-  assert_eq! \-> crate::report::action_text (&r.1.actions[0]) \-> "o/mid: release v1.0.1"
-  publishing = publishing_setup "plan-publishing" (Tokens::default ())
-  p = ok (planned (reads_of (sim.clone ())) publishing)
-  assert_eq! \-> crate::report::action_text (&p.1.actions[0]) \-> "o/mid: release v1.0.1, then publish crates.io mid 1.0.1"
+  assert_eq! \-> crate::report::action_text $ &r.1.actions[0] \-> "o/mid: release v1.0.1"
+  publishing = publishing_setup "plan-publishing" $ Tokens::default ()
+  p          = ok $ planned (reads_of $ sim.clone ()) publishing
+  assert_eq! \-> crate::report::action_text $ &p.1.actions[0] \-> "o/mid: release v1.0.1, then publish crates.io mid 1.0.1"
 
 test "publish: a repository we cannot push to never publishes (AC4)"
   sim = new "me"
-  add_repo (&sim) "o/lib" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "lib" (Vec::new ()))]))
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
   add_release (&sim) "o/lib" "v1.0.0"
-  add_repo (&sim) "them/app" Permission::Read (.to_vec ([(.to_string "Cargo.toml", cargo_toml "app" (.to_vec ([(.to_string "o/lib", .to_string "v1.0.0")])))]))
+  add_repo (&sim) "them/app" Permission::Read ([("Cargo.toml".to_string (), cargo_toml "app" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()))].to_vec ())
   add_release (&sim) "them/app" "v1.0.0"
-  names = .to_vec (["o/lib", "them/app"])
+  names = ["o/lib", "them/app"].to_vec ()
   mut s = setup (&names) "ac4-publish"
   s.members[1].publish := true
   s.exec.tokens := crate::publish::tokens_from cargo_token
   crate::sim::set_maintainers_merge (&sim) true
   add_release (&sim) "o/lib" "v1.1.0"
-  sc = crate::proc::script (Vec::new ())
-  for _i in 0 .. 5
-    done = passed_with (&sim) (&s) (crate::proc::scripted (sc.clone ()))
-    assert! \-> done.plan.actions.iter () |> .all (\a -> is_fork_update a)
-  assert! \-> cargo_runs (&sc) |> .is_empty
+  sc = crate::proc::script $ Vec::new ()
+  mut it = (0..5).into_iter ()
+  loop
+    Some _i = it.next () else break
+    done = passed_with (&sim) (&s) $ crate::proc::scripted $ sc.clone ()
+    assert! \-> done.plan.actions.iter ().all (\a -> is_fork_update a)
+  assert! \-> (cargo_runs $ &sc).is_empty ()
 
 test "metrics: a pass counts its actions by kind, its GitHub calls and its time"
   sim = chain ()
-  s = setup (&chain_members ()) "metrics"
+  s   = setup (&chain_members ()) "metrics"
   add_release (&sim) "o/lib" "v1.1.0"
-  done = passed_with (&sim) (&s) (crate::proc::scripted (crate::proc::script (Vec::new ())))
-  m = done.metrics
-  assert_eq! \-> m.actions \-> .to_vec ([(.to_string "update", 1u64)])
+  done = passed_with (&sim) (&s) $ crate::proc::scripted $ crate::proc::script $ Vec::new ()
+  m    = done.metrics
+  assert_eq! \-> m.actions \-> [("update".to_string (), 1u64)].to_vec ()
   assert_eq! \-> m.failed \-> 0
   -- viewer + three snapshots; label, issue, pull request, labels, arm
   assert_eq! \-> m.gh_calls \-> 9
   assert_eq! \-> (m.rate_limited, m.agent_attempts) \-> (0, 0)
   -- a second's pause after each of the five mutations, on the virtual clock
   assert! \-> m.seconds >= 5.0
-  line = crate::report::summary_text (&m)
+  line = crate::report::summary_text $ &m
   assert! \-> line.starts_with "pass: 1 action(s) (update 1), 0 failed, 9 GitHub call(s), 0 rate-limited, 0 agent attempt(s), "
   json = crate::report::pass_json (&done.plan) (&done.outcomes) (&m)
   assert! \-> json.contains "\"gh_calls\": 9" && json.contains "\"outcomes\""
   -- at rest: reads only
   quiet = setup (&chain_members ()) "metrics-quiet"
   calm = chain ()
-  rest = passed_with (&calm) (&quiet) (crate::proc::scripted (crate::proc::script (Vec::new ())))
+  rest = passed_with (&calm) (&quiet) $ crate::proc::scripted $ crate::proc::script $ Vec::new ()
   assert! \-> rest.metrics.actions.is_empty ()
   assert_eq! \-> rest.metrics.gh_calls \-> 4
 
@@ -779,10 +884,12 @@ test "metrics: agent attempts and rate-limit waits are counted"
   add_release (&sim) "o/lib" "v1.1.0"
   crate::sim::limit (&sim) "ensure_pull" 60
   mut attempts = 0u64
-  mut limited = 0u64
-  for _i in 0 .. 8
-    done = passed_with (&sim) (&s) (crate::proc::scripted (crate::proc::script (Vec::new ())))
-    attempts := attempts + done.metrics.agent_attempts
-    limited := limited + done.metrics.rate_limited
+  mut limited  = 0u64
+  mut it = (0..8).into_iter ()
+  loop
+    Some _i = it.next () else break
+    done = passed_with (&sim) (&s) $ crate::proc::scripted $ crate::proc::script $ Vec::new ()
+    attempts += done.metrics.agent_attempts
+    limited += done.metrics.rate_limited
   assert_eq! \-> attempts \-> 2
   assert_eq! \-> limited \-> 1

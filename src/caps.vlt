@@ -12,13 +12,15 @@
 -- wrap reads in `Effect::retry … (transient ())`, error.vlt) and no method
 -- applies a concurrency bound (callers hold `Bounds`).
 
+import std::sync::Arc
+import std::time::Duration
+
+import id_effect::{Effect, HNil, Never, Semaphore}
+import semver::Version
+
 import crate::error::EqError
 import crate::model::{Issue, RepoId, Snapshot}
 import crate::run::Runners
-import id_effect::{Effect, HNil, Never, Semaphore}
-import semver::Version
-import std::sync::Arc
-import std::time::Duration
 
 -- ------------------------------------------------------------ reads
 
@@ -31,66 +33,73 @@ import std::time::Duration
 --   contents  at the default branch's head: the subdirectories of each of
 --             `dirs` and the texts of `files` (absent ones left out), in one
 --             query (workspace discovery, #6).
-export class ForgeRead
-  viewer : &self -> Effect<String, EqError, HNil>
-  snapshot : &self -> RepoId -> Vec<String> -> Effect<Snapshot, EqError, HNil>
-  log_tail : &self -> RepoId -> u64 -> Effect<String, EqError, HNil>
-  contents : &self -> RepoId -> Vec<String> -> Vec<String> -> Effect<Contents, EqError, HNil>
+pub class ForgeRead
+  viewer : &Self -> Effect String EqError HNil
+  snapshot : &Self -> RepoId -> Vec String -> Effect Snapshot EqError HNil
+  log_tail : &Self -> RepoId -> u64 -> Effect String EqError HNil
+  contents : &Self -> RepoId -> Vec String -> Vec String -> Effect Contents EqError HNil
 
 -- What `contents` found: each listed directory's subdirectories, and the
 -- files that exist.
-export data Contents { export dirs Vec<(String, Vec<String>)>, export files Vec<(String, String)> }
-  deriving (Debug, Clone, PartialEq, Eq, Default)
+@derive Debug Clone PartialEq Eq Default
+pub data Contents
+  pub dirs  (Vec (String, Vec String))
+  pub files (Vec (String, String))
 
-export newtype ForgeReader = ForgeReader (export Arc<dyn ForgeRead + Send + Sync>)
+pub newtype ForgeReader = ForgeReader (pub Arc (dyn ForgeRead + Send + Sync))
 
 instance Clone ForgeReader
-  clone : &self -> Self
-  clone self = ForgeReader (Arc::clone (&self.0))
+  clone : &Self -> Self
+  clone it = ForgeReader $ Arc::clone $ &it.0
 
 -- A package registry: the newest published (non-prerelease, non-yanked)
 -- version of `package` on `registry` (`crates.io`, `npm`, `pypi`), None when
 -- the package is not there.
-export class Registry
-  newest : &self -> String -> String -> Effect<Option<Version>, EqError, HNil>
+pub class Registry
+  newest : &Self -> String -> String -> Effect (Option Version) EqError HNil
 
-export newtype RegistryTool = RegistryTool (export Arc<dyn Registry + Send + Sync>)
+pub newtype RegistryTool = RegistryTool (pub Arc (dyn Registry + Send + Sync))
 
 instance Clone RegistryTool
-  clone : &self -> Self
-  clone self = RegistryTool (Arc::clone (&self.0))
+  clone : &Self -> Self
+  clone it = RegistryTool $ Arc::clone $ &it.0
 
 -- Human output: a line to stdout (`say`) or stderr (`warn`). Effect code
 -- never prints; it says.
-export class Out
-  say : &self -> String -> Effect<(), Never, HNil>
-  warn : &self -> String -> Effect<(), Never, HNil>
+pub class Out
+  say : &Self -> String -> Effect () Never HNil
+  warn : &Self -> String -> Effect () Never HNil
 
-export newtype OutTool = OutTool (export Arc<dyn Out + Send + Sync>)
+pub newtype OutTool = OutTool (pub Arc (dyn Out + Send + Sync))
 
 instance Clone OutTool
-  clone : &self -> Self
-  clone self = OutTool (Arc::clone (&self.0))
+  clone : &Self -> Self
+  clone it = OutTool $ Arc::clone $ &it.0
 
-export data ReadCaps { export forge ForgeReader, export registry RegistryTool, export out OutTool }
-  deriving (Clone)
+@derive Clone
+pub data ReadCaps
+  pub forge    ForgeReader
+  pub registry RegistryTool
+  pub out      OutTool
 
 -- ------------------------------------------------------------ writes
 
 -- A pull request to open, or to refresh when `existing` is set (title, body).
 -- `head` is `branch` in the same repository or `owner:branch` from a fork.
-export data PullDraft
-  { export base String
-  , export head String
-  , export title String
-  , export body String
-  , export existing Option<u64>
-  }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data PullDraft
+  pub base     String
+  pub head     String
+  pub title    String
+  pub body     String
+  pub existing (Option u64)
 
 -- A pull request that exists now.
-export data Opened { export number u64, export node String, export url String }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Opened
+  pub number u64
+  pub node   String
+  pub url    String
 
 -- GitHub, mutating. Every method is an *ensure*: it makes its artefact only
 -- when it is missing, and "already there" is success, so each is safe to
@@ -106,33 +115,37 @@ export data Opened { export number u64, export node String, export url String }
 --                 armed, and is left alone, never merged (GH-314);
 --   fork          the viewer's fork of the repository exists: its id;
 --   release       tag + GitHub release at `commit` (tag, commit, notes).
-export class ForgeWrite
-  ensure_label : &self -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
-  ensure_issue : &self -> RepoId -> Option<u64> -> String -> String -> Effect<Issue, EqError, HNil>
-  ensure_pull : &self -> RepoId -> PullDraft -> Effect<Opened, EqError, HNil>
-  add_labels : &self -> RepoId -> u64 -> Vec<String> -> Effect<(), EqError, HNil>
-  edit_body : &self -> RepoId -> u64 -> String -> Effect<(), EqError, HNil>
-  arm_merge : &self -> RepoId -> String -> Effect<(), EqError, HNil>
-  fork : &self -> RepoId -> Effect<RepoId, EqError, HNil>
-  release : &self -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
+pub class ForgeWrite
+  ensure_label : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  ensure_issue : &Self -> RepoId -> Option u64 -> String -> String -> Effect Issue EqError HNil
+  ensure_pull : &Self -> RepoId -> PullDraft -> Effect Opened EqError HNil
+  add_labels : &Self -> RepoId -> u64 -> Vec String -> Effect () EqError HNil
+  edit_body : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
+  arm_merge : &Self -> RepoId -> String -> Effect () EqError HNil
+  fork : &Self -> RepoId -> Effect RepoId EqError HNil
+  release : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
 
-export newtype ForgeWriter = ForgeWriter (export Arc<dyn ForgeWrite + Send + Sync>)
+pub newtype ForgeWriter = ForgeWriter (pub Arc (dyn ForgeWrite + Send + Sync))
 
 instance Clone ForgeWriter
-  clone : &self -> Self
-  clone self = ForgeWriter (Arc::clone (&self.0))
+  clone : &Self -> Self
+  clone it = ForgeWriter $ Arc::clone $ &it.0
 
 -- What a push may overwrite: nothing (the branch must not exist), exactly the
 -- commit observed, or anything (the viewer's own fork).
-export data Lease
+@derive Debug Clone PartialEq Eq
+pub data Lease
   = Absent
   | At String
   | Anything
-  deriving (Debug, Clone, PartialEq, Eq)
 
 -- One changed path in a work tree, against its HEAD.
-export data Change { export path String, export added u64, export removed u64, export binary bool }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Change
+  pub path    String
+  pub added   u64
+  pub removed u64
+  pub binary  bool
 
 -- git, through equilibrium's cache of bare mirrors (one per repository) and
 -- throwaway work trees on them. Deleting the cache loses nothing (AC2).
@@ -144,45 +157,51 @@ export data Change { export path String, export added u64, export removed u64, e
 --   push      HEAD of the work tree to `branch` of `remote` under the lease;
 --             a lost lease is `Conflict`;
 --   discard   the work tree is gone (never fails: a finalizer).
-export class Git
-  checkout : &self -> RepoId -> String -> String -> Effect<(), EqError, HNil>
-  changes : &self -> String -> Effect<Vec<Change>, EqError, HNil>
-  commit : &self -> String -> String -> Effect<Option<String>, EqError, HNil>
-  push : &self -> String -> RepoId -> String -> Lease -> Effect<(), EqError, HNil>
-  discard : &self -> String -> Effect<(), Never, HNil>
+pub class Git
+  checkout : &Self -> RepoId -> String -> String -> Effect () EqError HNil
+  changes : &Self -> String -> Effect (Vec Change) EqError HNil
+  commit : &Self -> String -> String -> Effect (Option String) EqError HNil
+  push : &Self -> String -> RepoId -> String -> Lease -> Effect () EqError HNil
+  discard : &Self -> String -> Effect () Never HNil
 
-export newtype GitTool = GitTool (export Arc<dyn Git + Send + Sync>)
+pub newtype GitTool = GitTool (pub Arc (dyn Git + Send + Sync))
 
 instance Clone GitTool
-  clone : &self -> Self
-  clone self = GitTool (Arc::clone (&self.0))
+  clone : &Self -> Self
+  clone it = GitTool $ Arc::clone $ &it.0
 
 -- The LLM CLI: one session with `brief` in the work tree `dir`, bounded by
 -- `limit` (the process group is killed when it runs out). It may edit files
 -- and nothing else: it gets no GitHub token, and equilibrium commits and
 -- pushes what it leaves behind after the diff guard.
-export class Agent
-  session : &self -> String -> String -> Duration -> Effect<(), EqError, HNil>
+pub class Agent
+  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
 
-export newtype AgentTool = AgentTool (export Arc<dyn Agent + Send + Sync>)
+pub newtype AgentTool = AgentTool (pub Arc (dyn Agent + Send + Sync))
 
 instance Clone AgentTool
-  clone : &self -> Self
-  clone self = AgentTool (Arc::clone (&self.0))
+  clone : &Self -> Self
+  clone it = AgentTool $ Arc::clone $ &it.0
 
 -- The bounds of one process (plan-architecture.md §7): GitHub mutations one
 -- at a time, LLM sessions `agent` at a time, git network work `git` at a time.
-export data Bounds { export forge_write Semaphore, export agent Semaphore, export git Semaphore }
-  deriving (Clone)
+@derive Clone
+pub data Bounds
+  pub forge_write Semaphore
+  pub agent       Semaphore
+  pub git         Semaphore
 
-export bounds : usize -> usize -> Bounds
-bounds agents gits = Bounds { forge_write = Semaphore::new 1, agent = Semaphore::new agents, git = Semaphore::new gits }
+pub bounds : usize -> usize -> Bounds
+bounds agents gits = Bounds {
+  forge_write = Semaphore::new 1,
+  agent = Semaphore::new agents,
+  git = Semaphore::new gits,
+}
 
-export data WriteCaps
-  { export forge ForgeWriter
-  , export git GitTool
-  , export runner Runners
-  , export agent AgentTool
-  , export bounds Bounds
-  }
-  deriving (Clone)
+@derive Clone
+pub data WriteCaps
+  pub forge  ForgeWriter
+  pub git    GitTool
+  pub runner Runners
+  pub agent  AgentTool
+  pub bounds Bounds

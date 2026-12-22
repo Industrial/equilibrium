@@ -14,154 +14,154 @@
 import crate::model::Ecosystem
 
 -- One member pattern, with the manifest file its members have.
-export data Pattern { export ecosystem Ecosystem, export pattern String, export manifest String }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Pattern
+  pub ecosystem Ecosystem
+  pub pattern   String
+  pub manifest  String
 
 rust """
   /// The strings of the array at `path` in a TOML text (empty when absent).
-  fn toml_strings(text: &str, path: &[&str]) -> Vec<String> {
-      let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else { return Vec::new() };
+  fn toml_strings(text: &str, path: &[&str]) -> Vec<String> {{
+      let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {{ return Vec::new() }};
       let mut item: &toml_edit::Item = doc.as_item();
-      for key in path {
-          match item.get(key) {
+      for key in path {{
+          match item.get(key) {{
               Some(next) => item = next,
               None => return Vec::new(),
-          }
-      }
+          }}
+      }}
       item.as_array()
           .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
           .unwrap_or_default()
-  }
+  }}
 
   /// package.json's "workspaces": an array, or an object with "packages".
-  fn json_workspaces(text: &str) -> Vec<String> {
-      let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
-      let list = match &v["workspaces"] {
+  fn json_workspaces(text: &str) -> Vec<String> {{
+      let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {{ return Vec::new() }};
+      let list = match &v["workspaces"] {{
           serde_json::Value::Array(a) => a.clone(),
           serde_json::Value::Object(o) => o.get("packages").and_then(|p| p.as_array()).cloned().unwrap_or_default(),
           _ => Vec::new(),
-      };
+      }};
       list.iter().filter_map(|s| s.as_str().map(String::from)).collect()
-  }
+  }}
 """
 
-root_file : &[(String, String)] -> &str -> Option<String>
-root_file files name = files.iter () |> .find (\f -> f.0 == name) |> .map (\f -> f.1.clone ())
+root_file : &[(String, String)] -> &str -> Option String
+root_file files name = (files.iter ().find (\f -> f.0 == name)).map (\f -> f.1.clone ())
 
-patterns_in : Ecosystem -> &str -> Vec<String> -> Vec<Pattern>
-patterns_in eco manifest found = found |> .into_iter |> .map (\p -> Pattern { ecosystem = eco, pattern = clean (&p), manifest = manifest.to_string () }) |> .filter (\p -> !p.pattern.is_empty ()) |> .collect
+patterns_in : Ecosystem -> &str -> Vec String -> Vec Pattern
+patterns_in eco manifest found = ((found.into_iter ().map (\p -> Pattern {
+  ecosystem = eco,
+  pattern = clean $ &p,
+  manifest = manifest.to_string (),
+})).filter (\p -> !p.pattern.is_empty ())).collect ()
 
 -- `./a/b/` → `a/b`.
 clean : &str -> String
-clean p = p.trim () |> .trim_start_matches "./" |> .trim_end_matches '/' |> .to_string
+clean p = ((p.trim ().trim_start_matches "./").trim_end_matches '/').to_string ()
 
 -- Every member pattern the root manifests declare.
-export patterns : &[(String, String)] -> Vec<Pattern>
+pub patterns : &[(String, String)] -> Vec Pattern
 patterns files =
   mut out = Vec::new ()
-  if root_file files "Cargo.toml" is Some text
-    out.extend (patterns_in Ecosystem::Cargo "Cargo.toml" (toml_strings (&text) (&["workspace", "members"])))
-  if root_file files "package.json" is Some text
-    out.extend (patterns_in Ecosystem::Npm "package.json" (json_workspaces (&text)))
-  if root_file files "pyproject.toml" is Some text
-    out.extend (patterns_in Ecosystem::Uv "pyproject.toml" (toml_strings (&text) (&["tool", "uv", "workspace", "members"])))
+  | root_file files "Cargo.toml" is Some text = out.extend (patterns_in Ecosystem::Cargo "Cargo.toml" $ toml_strings (&text) (&["workspace", "members"]))
+
+  | root_file files "package.json" is Some text = out.extend (patterns_in Ecosystem::Npm "package.json" $ json_workspaces $ &text)
+
+  | root_file files "pyproject.toml" is Some text = out.extend (patterns_in Ecosystem::Uv "pyproject.toml" $ toml_strings (&text) (&["tool", "uv", "workspace", "members"]))
   out
 
 -- Every excluded member directory the root manifests declare.
-export excluded : &[(String, String)] -> Vec<String>
+pub excluded : &[(String, String)] -> Vec String
 excluded files =
   mut out = Vec::new ()
-  if root_file files "Cargo.toml" is Some text
-    out.extend (toml_strings (&text) (&["workspace", "exclude"]))
-  if root_file files "pyproject.toml" is Some text
-    out.extend (toml_strings (&text) (&["tool", "uv", "workspace", "exclude"]))
-  out |> .into_iter |> .map (\p -> clean (&p)) |> .collect
+  | root_file files "Cargo.toml" is Some text = out.extend (toml_strings (&text) (&["workspace", "exclude"]))
+
+  | root_file files "pyproject.toml" is Some text = out.extend (toml_strings (&text) (&["tool", "uv", "workspace", "exclude"]))
+  (out.into_iter ().map (\p -> clean $ &p)).collect ()
 
 -- The directory a `dir/*` pattern lists, None for a plain directory.
-export glob_parent : &str -> Option<String>
+pub glob_parent : &str -> Option String
 glob_parent p =
-  if p == "*"
-    Some (String::new ())
-  else
-    p.strip_suffix "/*" |> .filter (\d -> followable d) |> .map (\d -> d.to_string ())
+  | p == "*" = Some $ String::new ()
+  | _        = ((p.strip_suffix "/*").filter (\d -> followable d)).map (\d -> d.to_string ())
 
 -- Only plain path components: no other globbing.
 followable : &str -> bool
 followable p = !p.contains '*' && !p.contains '?' && !p.contains '[' && !p.contains '{'
 
 -- The directories to list before the members are known.
-export listings_wanted : &[Pattern] -> Vec<String>
+pub listings_wanted : &[Pattern] -> Vec String
 listings_wanted ps =
-  mut out = ps.iter () |> .filter_map (\p -> glob_parent (&p.pattern)) |> .collect : Vec<String>
+  mut out = (ps.iter ().filter_map (\p -> glob_parent $ &p.pattern)).collect () : Vec String
   out.sort ()
   out.dedup ()
   out
 
 -- The member directories, given each listed directory's subdirectories.
-export members : &[Pattern] -> &[String] -> &[(String, Vec<String>)] -> Vec<(String, String)>
+pub members : &[Pattern] -> &[String] -> &[(String, Vec String)] -> Vec (String, String)
 members ps skip listed =
-  mut out : Vec<(String, String)> = Vec::new ()
-  for p in ps
-    for dir in expanded p listed
-      path = joined (&dir) (&p.manifest)
-      if !(skip.contains (&dir)) && !(out.iter () |> .any (\o -> o.1 == path))
-        out.push ((dir, path))
+  mut out : Vec (String, String) = Vec::new ()
+  mut it = ps.into_iter ()
+  loop
+    Some p = it.next () else break
+    mut it1 = (expanded p listed).into_iter ()
+    loop
+      Some dir = it1.next () else break
+      path = joined (&dir) $ &p.manifest
+      | !(skip.contains (&dir)) && !(out.iter ().any (\o -> o.1 == path)) = out.push (dir, path)
   out.sort ()
   out
 
-expanded : &Pattern -> &[(String, Vec<String>)] -> Vec<String>
+expanded : &Pattern -> &[(String, Vec String)] -> Vec String
 expanded p listed =
-  case glob_parent (&p.pattern) of
-    Some parent -> children (&parent) listed
-    None -> literal (&p.pattern)
+  | glob_parent (&p.pattern) is Some parent = children (&parent) listed
+  | glob_parent (&p.pattern) is None        = literal $ &p.pattern
 
-literal : &str -> Vec<String>
+literal : &str -> Vec String
 literal p =
-  if followable p
-    .to_vec ([p.to_string ()])
-  else
-    Vec::new ()
+  | followable p = [p.to_string ()].to_vec ()
+  | _            = Vec::new ()
 
-children : &str -> &[(String, Vec<String>)] -> Vec<String>
+children : &str -> &[(String, Vec String)] -> Vec String
 children parent listed =
-  case listed.iter () |> .find (\l -> l.0 == parent) of
-    None -> Vec::new ()
-    Some l -> l.1.iter () |> .map (\c -> joined parent c) |> .collect
+  | listed.iter ().find (\l -> l.0 == parent) is None   = Vec::new ()
+  | listed.iter ().find (\l -> l.0 == parent) is Some l = (l.1.iter ().map (\c -> joined parent c)).collect ()
 
 joined : &str -> &str -> String
 joined dir name =
-  if dir.is_empty ()
-    name.to_string ()
-  else
-    "#{dir}/#{name}"
+  | dir.is_empty () = name.to_string ()
+  | _               = "{dir}/{name}"
 
 -- The member manifests to fetch: every member's manifest not already read.
-export manifests_wanted : &[(String, String)] -> &[(String, Vec<String>)] -> Vec<String>
+pub manifests_wanted : &[(String, String)] -> &[(String, Vec String)] -> Vec String
 manifests_wanted files listed =
-  ps = patterns files
+  ps   = patterns files
   skip = excluded files
-  members (&ps) (&skip) listed |> .into_iter |> .map (\m -> m.1) |> .filter (\path -> !(files.iter () |> .any (\f -> &f.0 == path))) |> .collect
+  (((members (&ps) (&skip) listed).into_iter ().map (\m -> m.1)).filter (\path -> !(files.iter ().any (\f -> &f.0 == path)))).collect ()
 
-#[cfg(test)]
-files_of : &[(&str, &str)] -> Vec<(String, String)>
-files_of xs = xs.iter () |> .map (\x -> (x.0.to_string (), x.1.to_string ())) |> .collect
+@cfg test
+files_of : &[(&str, &str)] -> Vec (String, String)
+files_of xs = (xs.iter ().map (\x -> (x.0.to_string (), x.1.to_string ()))).collect ()
 
 test "Cargo, npm and uv workspaces declare their member patterns"
-  files = files_of (&[("Cargo.toml", "[workspace]\nmembers = [\"crates/*\", \"tools/cli\"]\nexclude = [\"crates/old\"]\n"), ("package.json", "{\"name\": \"x\", \"workspaces\": {\"packages\": [\"./packages/*\"]}}"), ("pyproject.toml", "[tool.uv.workspace]\nmembers = [\"libs/*\"]\n")])
-  ps = patterns (&files)
-  shown = ps.iter () |> .map (\p -> "#{p.pattern} #{p.manifest}") |> .collect : Vec<String>
-  assert_eq! \-> shown \-> .to_vec ([.to_string "crates/* Cargo.toml", .to_string "tools/cli Cargo.toml", .to_string "packages/* package.json", .to_string "libs/* pyproject.toml"])
-  assert_eq! \-> excluded (&files) \-> .to_vec ([.to_string "crates/old"])
-  assert_eq! \-> listings_wanted (&ps) \-> .to_vec ([.to_string "crates", .to_string "libs", .to_string "packages"])
+  files = files_of $ &[("Cargo.toml", "[workspace]\nmembers = [\"crates/*\", \"tools/cli\"]\nexclude = [\"crates/old\"]\n"), ("package.json", "{{\"name\": \"x\", \"workspaces\": {{\"packages\": [\"./packages/*\"]}}}}"), ("pyproject.toml", "[tool.uv.workspace]\nmembers = [\"libs/*\"]\n")]
+  ps    = patterns $ &files
+  shown = (ps.iter ().map (\p -> "{p.pattern} {p.manifest}")).collect () : Vec String
+  assert_eq! \-> shown \-> ["crates/* Cargo.toml".to_string (), "tools/cli Cargo.toml".to_string (), "packages/* package.json".to_string (), "libs/* pyproject.toml".to_string ()].to_vec ()
+  assert_eq! \-> excluded $ &files \-> ["crates/old".to_string ()].to_vec ()
+  assert_eq! \-> listings_wanted $ &ps \-> ["crates".to_string (), "libs".to_string (), "packages".to_string ()].to_vec ()
 
 test "members expand globs over the listings, skip excluded ones and what was read already"
-  files = files_of (&[("Cargo.toml", "[workspace]\nmembers = [\"crates/*\", \"tools/cli\", \"weird/**\"]\nexclude = [\"crates/old\"]\n"), ("tools/cli/Cargo.toml", "[package]\nname = \"cli\"\n")])
-  listed = .to_vec ([(.to_string "crates", .to_vec ([.to_string "a", .to_string "b", .to_string "old"]))])
-  assert_eq! \-> manifests_wanted (&files) (&listed) \-> .to_vec ([.to_string "crates/a/Cargo.toml", .to_string "crates/b/Cargo.toml"])
+  files  = files_of $ &[("Cargo.toml", "[workspace]\nmembers = [\"crates/*\", \"tools/cli\", \"weird/**\"]\nexclude = [\"crates/old\"]\n"), ("tools/cli/Cargo.toml", "[package]\nname = \"cli\"\n")]
+  listed = [("crates".to_string (), ["a".to_string (), "b".to_string (), "old".to_string ()].to_vec ())].to_vec ()
+  assert_eq! \-> manifests_wanted (&files) $ &listed \-> ["crates/a/Cargo.toml".to_string (), "crates/b/Cargo.toml".to_string ()].to_vec ()
 
 test "a repository that is not a workspace wants nothing"
-  files = files_of (&[("Cargo.toml", "[package]\nname = \"x\"\n"), ("package.json", "{\"name\": \"x\"}")])
-  assert! \-> patterns (&files) |> .is_empty
-  assert! \-> manifests_wanted (&files) (&Vec::new ()) |> .is_empty
-  assert_eq! \-> glob_parent "*" \-> Some (String::new ())
+  files = files_of $ &[("Cargo.toml", "[package]\nname = \"x\"\n"), ("package.json", "{{\"name\": \"x\"}}")]
+  assert! \-> (patterns $ &files).is_empty ()
+  assert! \-> (manifests_wanted (&files) $ &Vec::new ()).is_empty ()
+  assert_eq! \-> glob_parent "*" \-> Some $ String::new ()
   assert_eq! \-> glob_parent "a/b*/*" \-> None

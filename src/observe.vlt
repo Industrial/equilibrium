@@ -4,153 +4,169 @@
 -- member that cannot be read is `unobserved` (its dependees wait); an error
 -- whose disposition is to abort the pass (auth, a local command) aborts it.
 
+import std::sync::Arc
+import std::time::Duration
+
+import id_effect::{Concurrency, Effect, HNil, Never, effect, fail, for_each_par, succeed}
+import semver::Version
+
 import crate::caps::{Contents, ReadCaps}
 import crate::eco::lock_files_for
 import crate::error::{Disposition, EqError, disposition}
 import crate::model::{RepoId, Snapshot, World, package_key}
 import crate::planner::{Member, wanted}
 import crate::policy::{guarded, patient}
-import id_effect::{Concurrency, Effect, HNil, Never, effect, fail, for_each_par, succeed}
-import semver::Version
-import std::sync::Arc
-import std::time::Duration
 
 -- The files a member's snapshot reads beyond the root ones: its extra
 -- manifests and their lock files.
-export paths_of : &Member -> Vec<String>
+pub paths_of : &Member -> Vec String
 paths_of m =
   mut out = Vec::new ()
-  for p in m.manifests.iter ()
+  mut it = m.manifests.iter ().into_iter ()
+  loop
+    Some p = it.next () else break
     out.push (p.clone ())
     out.extend (lock_files_for p)
   out.sort ()
   out.dedup ()
   out
 
-snapshot_of : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> Member -> Effect<Result<Snapshot, (RepoId, String)>, EqError, HNil>
+snapshot_of : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> Member -> Effect (Result Snapshot (RepoId, String)) EqError HNil
 snapshot_of caps max_wait breaker m =
-  f = caps.forge.clone ()
-  r = m.repo.clone ()
-  paths = paths_of (&m)
-  b2 = breaker.clone ()
-  c2 = caps.clone ()
-  call = guarded breaker (patient max_wait (Arc::new (move \-> f.0.snapshot (r.clone ()) (paths.clone ())))) |> .flat_map (move \s -> discovered c2 max_wait b2 s)
+  f     = caps.forge.clone ()
+  r     = m.repo.clone ()
+  paths = paths_of $ &m
+  b2    = breaker.clone ()
+  c2    = caps.clone ()
+  call  = (guarded breaker (patient max_wait (Arc::new $ move \-> f.0.snapshot (r.clone ()) (paths.clone ())))).flat_map (move \s -> discovered c2 max_wait b2 s)
   shown = m.repo.clone ()
-  call |> .map (\s -> Ok s) |> .catch (move \e -> unreadable shown e)
+  (call.map (\s -> Ok s)).catch (move \e -> unreadable shown e)
 
 -- One `contents` call, patient and behind the breaker.
-read_contents : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> RepoId -> Vec<String> -> Vec<String> -> Effect<Contents, EqError, HNil>
+read_contents : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> RepoId -> Vec String -> Vec String -> Effect Contents EqError HNil
 read_contents caps max_wait breaker r dirs files =
-  if dirs.is_empty () && files.is_empty ()
-    succeed (Contents::default ())
-  else
+  | dirs.is_empty () && files.is_empty () = succeed $ Contents::default ()
+  | _                                     =
     f = caps.forge.clone ()
-    guarded breaker (patient max_wait (Arc::new (move \-> f.0.contents (r.clone ()) (dirs.clone ()) (files.clone ()))))
+    guarded breaker (patient max_wait (Arc::new $ move \-> f.0.contents (r.clone ()) (dirs.clone ()) (files.clone ())))
 
 -- The snapshot with its workspace members' manifests (#6): the member globs'
 -- directories listed, then every member manifest not read yet fetched — two
 -- more queries for a workspace, none for anything else.
-discovered : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> Snapshot -> Effect<Snapshot, EqError, HNil>
+discovered : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> Snapshot -> Effect Snapshot EqError HNil
 discovered caps max_wait breaker s =
-  patterns = crate::workspace::patterns (&s.files)
-  if patterns.is_empty ()
-    succeed s
-  else
-    dirs = crate::workspace::listings_wanted (&patterns)
+  patterns = crate::workspace::patterns $ &s.files
+  | patterns.is_empty () = succeed s
+  | _                    =
+    dirs      = crate::workspace::listings_wanted $ &patterns
     (c, b, r) = (caps.clone (), breaker.clone (), s.repo.clone ())
-    read_contents caps max_wait breaker (s.repo.clone ()) dirs (Vec::new ()) |> .flat_map (move \listed -> members_read c max_wait b r s listed)
+    (read_contents caps max_wait breaker (s.repo.clone ()) dirs $ Vec::new ()).flat_map (move \listed -> members_read c max_wait b r s listed)
 
-members_read : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> RepoId -> Snapshot -> Contents -> Effect<Snapshot, EqError, HNil>
+members_read : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> RepoId -> Snapshot -> Contents -> Effect Snapshot EqError HNil
 members_read caps max_wait breaker r s listed =
-  manifests = crate::workspace::manifests_wanted (&s.files) (&listed.dirs)
+  manifests  = crate::workspace::manifests_wanted (&s.files) (&listed.dirs)
   mut wanted = manifests.clone ()
-  for m in manifests.iter ()
-    for lock in lock_files_for m
-      if !(wanted.contains (&lock)) && !(s.files.iter () |> .any (\f -> f.0 == lock))
-        wanted.push lock
-  read_contents caps max_wait breaker r (Vec::new ()) wanted |> .map (move \found -> with_files s found.files)
+  mut it = manifests.iter ().into_iter ()
+  loop
+    Some m = it.next () else break
+    mut it1 = (lock_files_for m).into_iter ()
+    loop
+      Some lock = it1.next () else break
+      | !(wanted.contains (&lock)) && !(s.files.iter ().any (\f -> f.0 == lock)) = wanted.push lock
+  (read_contents caps max_wait breaker r (Vec::new ()) wanted).map (move \found -> with_files s found.files)
 
-with_files : Snapshot -> Vec<(String, String)> -> Snapshot
+with_files : Snapshot -> Vec (String, String) -> Snapshot
 with_files s more =
   mut files = s.files.clone ()
   files.extend more
   files.sort ()
   files.dedup_by (\a b -> a.0 == b.0)
-  Snapshot { files, ...s }
+  Snapshot {
+    files,
+    ...s
+  }
 
-
-unreadable : RepoId -> EqError -> Effect<Result<Snapshot, (RepoId, String)>, EqError, HNil>
+unreadable : RepoId -> EqError -> Effect (Result Snapshot (RepoId, String)) EqError HNil
 unreadable r e =
-  case disposition (&e) of
-    Disposition::AbortPass -> fail e
-    _ -> succeed (Err ((r, e.to_string ())))
+  | disposition (&e) is Disposition::AbortPass = fail e
+  | _                                          = succeed $ Err (r, e.to_string ())
 
-newest_of : ReadCaps -> Duration -> (String, String) -> Effect<Option<(String, Version)>, Never, HNil>
+newest_of : ReadCaps -> Duration -> (String, String) -> Effect (Option (String, Version)) Never HNil
 newest_of caps max_wait wanted =
   reg = caps.registry.clone ()
   (registry, package) = wanted
   key = package_key (&registry) (&package)
-  call = patient max_wait (Arc::new (move \-> reg.0.newest (registry.clone ()) (package.clone ())))
-  call |> .map (move \v -> v |> .map (\v -> (key, v))) |> .catch (\_e -> succeed None)
+  call = patient max_wait (Arc::new $ move \-> reg.0.newest (registry.clone ()) (package.clone ()))
+  (call.map (move \v -> v.map (\v -> (key, v)))).catch (\_e -> succeed None)
 
 -- The world, as GitHub and the registries show it now.
-export observe : ReadCaps -> Vec<Member> -> usize -> Duration -> id_effect_resilience::CircuitBreaker -> Effect<World, EqError, HNil>
-observe caps members n max_wait breaker =
-  effect!
-    let f = caps.forge.clone();
-    // A GitHub App's installation token may not answer `viewer`: only an auth
-    // failure is fatal; otherwise the login is unknown, and only forks need it.
-    let viewer = ~guarded(breaker.clone(), patient(max_wait, Arc::new(move || f.0.viewer()))).catch(|e| if matches!(crate::error::disposition(&e), Disposition::AbortPass) { fail(e) } else { succeed(String::new()) });
-    let c = caps.clone();
-    let seen = ~for_each_par(members.clone(), move |m| snapshot_of(c.clone(), max_wait, breaker.clone(), m), Concurrency::Bounded(n));
-    let mut snapshots = Vec::new();
-    let mut unobserved = Vec::new();
-    for s in seen {
-      match s {
-        Ok(s) => snapshots.push(s),
-        Err(u) => unobserved.push(u),
-      }
+pub observe : ReadCaps -> Vec Member -> usize -> Duration -> id_effect_resilience::CircuitBreaker -> Effect World EqError HNil
+observe caps members n max_wait breaker = effect!
+  let f = caps.forge.clone();
+  // A GitHub App's installation token may not answer `viewer`: only an auth
+  // failure is fatal; otherwise the login is unknown, and only forks need it.
+  let viewer = ~guarded(breaker.clone(), patient(max_wait, Arc::new(move || f.0.viewer()))).catch(|e| if matches!(crate::error::disposition(&e), Disposition::AbortPass) { fail(e) } else { succeed(String::new()) });
+  let c = caps.clone();
+  let seen = ~for_each_par(members.clone(), move |m| snapshot_of(c.clone(), max_wait, breaker.clone(), m), Concurrency::Bounded(n));
+  let mut snapshots = Vec::new();
+  let mut unobserved = Vec::new();
+  for s in seen {
+    match s {
+      Ok(s) => snapshots.push(s),
+      Err(u) => unobserved.push(u),
     }
-    let c2 = caps.clone();
-    let wants = wanted(&members, &snapshots);
-    let published = ~for_each_par(wants, move |w| newest_of(c2.clone(), max_wait, w), Concurrency::Bounded(n)).widen::<EqError>();
-    World { viewer, snapshots, published: published.into_iter().flatten().collect(), unobserved }
+  }
+  let c2 = caps.clone();
+  let wants = wanted(&members, &snapshots);
+  let published = ~for_each_par(wants, move |w| newest_of(c2.clone(), max_wait, w), Concurrency::Bounded(n)).widen::<EqError>();
+  World { viewer, snapshots, published: published.into_iter().flatten().collect(), unobserved }
 
-#[cfg(test)]
+@cfg test
 import crate::model::Action
 
-#[cfg(test)]
+@cfg test
 reads_of : crate::sim::Sim -> ReadCaps
-reads_of sim = ReadCaps { forge = crate::sim::reader (sim.clone ()), registry = crate::sim::registry sim, out = crate::out::recording (crate::out::Recording::default ()) }
+reads_of sim = ReadCaps {
+  forge = crate::sim::reader $ sim.clone (),
+  registry = crate::sim::registry sim,
+  out = crate::out::recording $ crate::out::Recording::default (),
+}
 
-#[cfg(test)]
+@cfg test
 member : &str -> Member
-member name = Member { repo = crate::model::parse_repo_id name |> .expect "a repository", release = true, publish = false, manifests = Vec::new (), ignore = Vec::new () }
+member name = Member {
+  repo = (crate::model::parse_repo_id name).expect "a repository",
+  release = true,
+  publish = false,
+  manifests = Vec::new (),
+  ignore = Vec::new (),
+}
 
 test "a workspace member's dependency is found without configuring its manifest (#6)"
   sim = crate::sim::new "me"
-  crate::sim::add_repo (&sim) "o/lib" crate::model::Permission::Admin (.to_vec ([(.to_string "Cargo.toml", crate::sim::cargo_toml "lib" (Vec::new ()))]))
+  crate::sim::add_repo (&sim) "o/lib" crate::model::Permission::Admin ([("Cargo.toml".to_string (), crate::sim::cargo_toml "lib" (Vec::new ()))].to_vec ())
   crate::sim::add_release (&sim) "o/lib" "v1.0.0"
-  root = .to_string "[workspace]\nmembers = [\"crates/*\"]\n"
-  app = crate::sim::cargo_toml "app" (.to_vec ([(.to_string "o/lib", .to_string "v1.0.0")]))
+  root = "[workspace]\nmembers = [\"crates/*\"]\n".to_string ()
+  app  = crate::sim::cargo_toml "app" ([("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ())
   core = crate::sim::cargo_toml "core" (Vec::new ())
-  crate::sim::add_repo (&sim) "o/ws" crate::model::Permission::Admin (.to_vec ([(.to_string "Cargo.toml", root), (.to_string "crates/app/Cargo.toml", app), (.to_string "crates/core/Cargo.toml", core), (.to_string "docs/readme.md", .to_string "x")]))
+  crate::sim::add_repo (&sim) "o/ws" crate::model::Permission::Admin ([("Cargo.toml".to_string (), root), ("crates/app/Cargo.toml".to_string (), app), ("crates/core/Cargo.toml".to_string (), core), ("docs/readme.md".to_string (), "x".to_string ())].to_vec ())
   crate::sim::add_release (&sim) "o/lib" "v1.1.0"
-  members = .to_vec ([member "o/lib", member "o/ws"])
-  w = id_effect::testing::expect_exit_success (id_effect::testing::run_test (observe (reads_of (sim.clone ())) (members.clone ()) 4 (Duration::from_secs 60) (crate::policy::github_breaker ())))
-  ws = crate::model::snapshot_of (&w) (&crate::model::repo_id "o" "ws") |> .expect "observed"
-  paths = ws.files.iter () |> .map (\f -> f.0.clone ()) |> .collect : Vec<String>
-  assert_eq! \-> paths \-> .to_vec ([.to_string "Cargo.toml", .to_string "crates/app/Cargo.toml", .to_string "crates/core/Cargo.toml"])
-  p = crate::planner::plan (&members) (&w) (&crate::planner::Settings { max_attempts = 1 })
-  manifests = p.actions.iter () |> .filter_map (\a -> bumped_manifest a) |> .collect : Vec<String>
-  assert_eq! \-> manifests \-> .to_vec ([.to_string "crates/app/Cargo.toml"])
-  calls = (crate::sim::state_of (&sim)).calls
-  contents_calls = calls.iter () |> .filter (\c -> c.as_str () == "contents") |> .count
+  members = [member "o/lib", member "o/ws"].to_vec ()
+  w       = id_effect::testing::expect_exit_success $ id_effect::testing::run_test $ observe (reads_of $ sim.clone ()) (members.clone ()) 4 (Duration::from_secs 60) $ crate::policy::github_breaker ()
+  ws      = (crate::model::snapshot_of (&w) (&crate::model::repo_id "o" "ws")).expect "observed"
+  paths   = (ws.files.iter ().map (\f -> f.0.clone ())).collect () : Vec String
+  assert_eq! \-> paths \-> ["Cargo.toml".to_string (), "crates/app/Cargo.toml".to_string (), "crates/core/Cargo.toml".to_string ()].to_vec ()
+  p = crate::planner::plan (&members) (&w) (&crate::planner::Settings {
+    max_attempts = 1,
+  })
+  manifests = (p.actions.iter ().filter_map (\a -> bumped_manifest a)).collect () : Vec String
+  assert_eq! \-> manifests \-> ["crates/app/Cargo.toml".to_string ()].to_vec ()
+  calls          = (crate::sim::state_of $ &sim).calls
+  contents_calls = (calls.iter ().filter (\c -> c.as_str () == "contents")).count ()
   assert_eq! \-> contents_calls \-> 2
 
-#[cfg(test)]
-bumped_manifest : &Action -> Option<String>
+@cfg test
+bumped_manifest : &Action -> Option String
 bumped_manifest a =
-  case a of
-    Action::Update { target, .. } -> target.bumps.first () |> .map (\b -> b.dep.manifest.clone ())
-    _ -> None
+  | a is Action::Update { target, .. } = target.bumps.first ().map (\b -> b.dep.manifest.clone ())
+  | _                                  = None

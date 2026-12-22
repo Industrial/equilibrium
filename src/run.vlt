@@ -3,72 +3,88 @@
 -- scripted double are proc.vlt's (leaf-proc-git); other leaves depend on this
 -- interface only.
 
-import crate::error::EqError
-import id_effect::{Effect, HNil}
 import std::sync::Arc
 import std::time::Duration
 
+import id_effect::{Effect, HNil}
+
+import crate::error::EqError
+
 -- One command: program, arguments, working directory, extra environment, and
 -- an optional limit on how long it may run.
-export data Cmd
-  { export program String
-  , export args Vec<String>
-  , export cwd Option<String>
-  , export env Vec<(String, String)>
-  , export timeout Option<Duration>
-  }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Cmd
+  pub program String
+  pub args    (Vec String)
+  pub cwd     (Option String)
+  pub env     (Vec (String, String))
+  pub timeout (Option Duration)
 
 -- What a finished command printed, and its exit code.
-export data Ran { export code i32, export stdout String, export stderr String }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Ran
+  pub code   i32
+  pub stdout String
+  pub stderr String
 
 -- `program args…`, no cwd, no extra environment, no time limit.
-export cmd : &str -> &[&str] -> Cmd
+pub cmd : &str -> &[&str] -> Cmd
 cmd program args =
-  owned = args.iter () |> .map (\a -> a.to_string ()) |> .collect : Vec<String>
-  Cmd { program = program.to_string (), args = owned, cwd = None, env = Vec::new (), timeout = None }
+  owned = (args.iter ().map (\a -> a.to_string ())).collect () : Vec String
+  Cmd {
+    program = program.to_string (),
+    args = owned,
+    cwd = None,
+    env = Vec::new (),
+    timeout = None,
+  }
 
 -- `program args…` as one line, for messages.
-export shown : &Cmd -> String
-shown c = "#{c.program} #{c.args.join (" ")}"
+pub shown : &Cmd -> String
+shown c = "{c.program} {c.args.join (" ")}"
 
 -- The last `n` lines of `text`.
-export tail_lines : &str -> usize -> String
+pub tail_lines : &str -> usize -> String
 tail_lines text n =
-  lines = text.lines () |> .collect : Vec<&str>
-  start = lines.len () |> .saturating_sub n
-  lines[start .. lines.len ()].join "\n"
+  lines = text.lines ().collect () : Vec (&str)
+  start = lines.len ().saturating_sub n
+  lines[start..lines.len ()].join "\n"
 
 -- A run that exited non-zero, as an error carrying the end of its stderr.
-export checked : &Cmd -> Ran -> Result<Ran, EqError>
+pub checked : &Cmd -> Ran -> Result Ran EqError
 checked c r =
-  if r.code == 0
-    Ok r
-  else
-    Err (EqError::Repo ("#{shown c} exited #{r.code}:\n#{tail_lines (&r.stderr) 20}"))
+  | r.code == 0 = Ok r
+  | _           = Err $ EqError::Repo "{shown c} exited {r.code}:\n{tail_lines (&r.stderr) 20}"
 
 -- Runs a command to completion. A non-zero exit is not an error here — it is
 -- `Ran.code`, and `checked` turns it into one. Not starting is `EqError::Command`;
 -- running out of `Cmd.timeout` (the whole process group is then killed) is
 -- `EqError::Transient`.
-export class Runner
-  run : &self -> Cmd -> Effect<Ran, EqError, HNil>
+pub class Runner
+  run : &Self -> Cmd -> Effect Ran EqError HNil
 
-export newtype Runners = Runners (export Arc<dyn Runner + Send + Sync>)
+pub newtype Runners = Runners (pub Arc (dyn Runner + Send + Sync))
 
 instance Clone Runners
-  clone : &self -> Self
-  clone self = Runners (Arc::clone (&self.0))
+  clone : &Self -> Self
+  clone it = Runners $ Arc::clone $ &it.0
 
 test "a command is shown as one line"
-  assert_eq! \-> shown (&cmd "git" (&["rev-parse", "HEAD"])) \-> "git rev-parse HEAD"
+  assert_eq! \-> shown $ &cmd "git" (&["rev-parse", "HEAD"]) \-> "git rev-parse HEAD"
 
 test "a non-zero exit becomes an error with the end of stderr"
-  c = cmd "git" (&["push"])
-  ok = Ran { code = 0, stdout = .to_string "", stderr = .to_string "" }
-  bad = Ran { code = 1, stdout = .to_string "", stderr = .to_string "a\nb\nrejected" }
-  assert! \-> checked (&c) ok |> .is_ok
-  e = checked (&c) bad |> .unwrap_err
-  assert! \-> e.to_string () |> .contains "git push exited 1"
-  assert! \-> e.to_string () |> .contains "rejected"
+  c = cmd "git" $ &["push"]
+  ok = Ran {
+    code = 0,
+    stdout = "".to_string (),
+    stderr = "".to_string (),
+  }
+  bad = Ran {
+    code = 1,
+    stdout = "".to_string (),
+    stderr = "a\nb\nrejected".to_string (),
+  }
+  assert! \-> (checked (&c) ok).is_ok ()
+  e = (checked (&c) bad).unwrap_err ()
+  assert! \-> e.to_string ().contains "git push exited 1"
+  assert! \-> e.to_string ().contains "rejected"

@@ -7,11 +7,12 @@
 -- `x.url = …;` inside `inputs = { … };`, or `x = { url = …; };` there. An
 -- edit replaces the ref inside that one URL and nothing else.
 
+import semver::Version
+
 import crate::eco::{Site, github_repo, has_file, unique}
 import crate::model::Source::Git
 import crate::model::{Dep, Ecosystem, RepoId}
 import crate::run::{Cmd, cmd}
-import semver::Version
 
 -- ------------------------------------------------------------ lexer
 
@@ -28,21 +29,26 @@ const LBRACE : u8 = 123
 const RBRACE : u8 = 125
 
 data Tok
-  = Ident { text String }
+  = Ident
+    text String
   | Assign
   | Open
   | Close
-  | Str { start usize, end usize }
+  | Str
+    start usize
+    end   usize
   | Other
 
 at : &[u8] -> usize -> u8
-at b i = b.get i |> .copied |> .unwrap_or 0
+at b i = (b.get i).copied ().unwrap_or 0
 
 -- The end of the line a `#` comment starts on.
 line_end : &[u8] -> usize -> usize
 line_end b from =
   mut k = from
-  while k < b.len () && b[k] != NEWLINE
+  loop
+    | !(k < b.len () && b[k] != NEWLINE) =
+      break
     k += 1
   k
 
@@ -50,7 +56,9 @@ line_end b from =
 block_end : &[u8] -> usize -> usize
 block_end b from =
   mut k = from
-  while k + 1 < b.len () && !(b[k] == STAR && b[k + 1] == SLASH)
+  loop
+    | !(k + 1 < b.len () && !(b[k] == STAR && b[k + 1] == SLASH)) =
+      break
     k += 1
   (k + 2).min (b.len ())
 
@@ -58,12 +66,14 @@ block_end b from =
 brace_end : &[u8] -> usize -> usize
 brace_end b from =
   mut depth = 0
-  mut k = from
-  mut open = true
-  while open && k < b.len ()
-    if b[k] == LBRACE
+  mut k     = from
+  mut open  = true
+  loop
+    | !(open && k < b.len ()) =
+      break
+    | b[k] == LBRACE          =
       depth += 1
-    else if b[k] == RBRACE
+    | b[k] == RBRACE          =
       depth -= 1
       open := depth > 0
     k += 1
@@ -73,12 +83,14 @@ brace_end b from =
 string_end : &[u8] -> usize -> usize
 string_end b from =
   mut k = from
-  while k < b.len () && b[k] != DQUOTE
-    if b[k] == BACKSLASH
+  loop
+    | !(k < b.len () && b[k] != DQUOTE)        =
+      break
+    | b[k] == BACKSLASH                        =
       k += 2
-    else if b[k] == DOLLAR && at b (k + 1) == LBRACE
-      k := brace_end b (k + 1)
-    else
+    | b[k] == DOLLAR && at b (k + 1) == LBRACE =
+      k := brace_end b $ k + 1
+    | _                                        =
       k += 1
   k.min (b.len ())
 
@@ -86,22 +98,22 @@ string_end b from =
 -- `from` (`'''`, `''$` and `''\` are escapes, not the end).
 indented_end : &[u8] -> usize -> usize
 indented_end b from =
-  mut k = from
+  mut k    = from
   mut open = true
-  while open && k + 1 < b.len ()
-    if b[k] == SQUOTE && b[k + 1] == SQUOTE
-      after = at b (k + 2)
-      if after == SQUOTE || after == DOLLAR || after == BACKSLASH
+  loop
+    | !(open && k + 1 < b.len ())          =
+      break
+    | b[k] == SQUOTE && b[k + 1] == SQUOTE =
+      after = at b $ k + 2
+      | after == SQUOTE || after == DOLLAR || after == BACKSLASH =
         k += 3
-      else
+      | _                                                        =
         k += 2
         open := false
-    else
+    | _                                    =
       k += 1
-  if open
-    b.len ()
-  else
-    k
+  | open = b.len ()
+  | _    = k
 
 ident_start : u8 -> bool
 ident_start c = c.is_ascii_alphabetic () || c == b'_'
@@ -112,115 +124,106 @@ ident_byte c = c.is_ascii_alphanumeric () || c == b'_' || c == b'-' || c == b'.'
 ident_end : &[u8] -> usize -> usize
 ident_end b from =
   mut k = from
-  while k < b.len () && ident_byte (b[k])
+  loop
+    | !(k < b.len () && ident_byte b[k]) =
+      break
     k += 1
   k
 
 -- A string token and where scanning resumes.
-string_tok : &[u8] -> usize -> (Option<Tok>, usize)
+string_tok : &[u8] -> usize -> (Option Tok, usize)
 string_tok b from =
   end = string_end b from
-  (Some (Str { start = from, end }), end + 1)
+  (Some (Str {
+    start = from,
+    end,
+  }), end + 1)
 
-ident_tok : &[u8] -> usize -> (Option<Tok>, usize)
+ident_tok : &[u8] -> usize -> (Option Tok, usize)
 ident_tok b from =
-  end = ident_end b from
-  text = String::from_utf8_lossy (&b[from .. end]) |> .to_string
-  (Some (Ident { text }), end)
+  end  = ident_end b from
+  text = (String::from_utf8_lossy $ &b[from..end]).to_string ()
+  (Some (Ident {
+    text,
+  }), end)
 
 -- The token at `i` (None for blanks and comments) and where the next starts.
-next_tok : &[u8] -> usize -> (Option<Tok>, usize)
+next_tok : &[u8] -> usize -> (Option Tok, usize)
 next_tok b i =
-  c = b[i]
-  next = at b (i + 1)
-  if c == HASH
-    (None, line_end b i)
-  else if c == SLASH && next == STAR
-    (None, block_end b (i + 2))
-  else if c == DQUOTE
-    string_tok b (i + 1)
-  else if c == SQUOTE && next == SQUOTE
-    (Some Other, indented_end b (i + 2))
-  else if c == LBRACE
-    (Some Open, i + 1)
-  else if c == RBRACE
-    (Some Close, i + 1)
-  else if c == EQUALS && next == EQUALS
-    (Some Other, i + 2)
-  else if c == EQUALS
-    (Some Assign, i + 1)
-  else if ident_start c
-    ident_tok b i
-  else if c.is_ascii_whitespace ()
-    (None, i + 1)
-  else
-    (Some Other, i + 1)
+  c    = b[i]
+  next = at b $ i + 1
+  | c == HASH                     = (None, line_end b i)
+  | c == SLASH && next == STAR    = (None, block_end b $ i + 2)
+  | c == DQUOTE                   = string_tok b $ i + 1
+  | c == SQUOTE && next == SQUOTE = (Some Other, indented_end b $ i + 2)
+  | c == LBRACE                   = (Some Open, i + 1)
+  | c == RBRACE                   = (Some Close, i + 1)
+  | c == EQUALS && next == EQUALS = (Some Other, i + 2)
+  | c == EQUALS                   = (Some Assign, i + 1)
+  | ident_start c                 = ident_tok b i
+  | c.is_ascii_whitespace ()      = (None, i + 1)
+  | _                             = (Some Other, i + 1)
 
-lex : &[u8] -> Vec<Tok>
+lex : &[u8] -> Vec Tok
 lex b =
-  mut out = Vec::new () : Vec<Tok>
-  mut i = 0
-  while i < b.len ()
+  mut out = Vec::new () : Vec Tok
+  mut i   = 0
+  loop
+    | !(i < b.len ()) =
+      break
     step = next_tok b i
-    if step.0 is Some t
-      out.push t
+    | step.0 is Some t = out.push t
     i := step.1
   out
 
 -- ------------------------------------------------------------ bindings
 
 -- An attribute path under the enclosing one.
-joined : &str -> Option<String> -> String
+joined : &str -> Option String -> String
 joined top path =
-  case path of
-    None -> top.to_string ()
-    Some p ->
-      if top.is_empty ()
-        p
-      else
-        "#{top}.#{p}"
+  | path is None   = top.to_string ()
+  | path is Some p =
+    | top.is_empty () = p
+    | _               = "{top}.{p}"
 
 -- `inputs.<name>.url` → name.
-input_name : &str -> Option<String>
+input_name : &str -> Option String
 input_name path =
   rest = (path.strip_prefix "inputs.")?
   name = (rest.strip_suffix ".url")?
-  if name.is_empty () || name.contains '.'
-    None
-  else
-    Some (name.to_string ())
+  | name.is_empty () || name.contains '.' = None
+  | _                                     = Some $ name.to_string ()
 
 -- Every string bound to an input's url: (input, contents start, end).
-urls_of : &[Tok] -> Vec<(String, usize, usize)>
+urls_of : &[Tok] -> Vec (String, usize, usize)
 urls_of toks =
-  mut stack = .to_vec ([String::new ()]) : Vec<String>
-  mut last = None : Option<String>
-  mut pending = None : Option<String>
-  mut out = Vec::new () : Vec<(String, usize, usize)>
-  for t in toks.iter ()
-    top = stack.last () |> .cloned () |> .unwrap_or_default
-    case t of
-      Ident { text } ->
-        last := Some (text.clone ())
-        pending := None
-      Assign ->
-        pending := last.take ()
-      Open ->
-        stack.push (joined (&top) (pending.take ()))
-        last := None
-      Close ->
-        if stack.len () > 1
-          drop (stack.pop ())
-        last := None
-        pending := None
-      Str { start, end } ->
-        full = joined (&top) (pending.take ())
-        if input_name (&full) is Some name
-          out.push ((name, *start, *end))
-        last := None
-      Other ->
-        last := None
-        pending := None
+  mut stack   = [String::new ()].to_vec () : Vec String
+  mut last    = None : Option String
+  mut pending = None : Option String
+  mut out     = Vec::new () : Vec (String, usize, usize)
+  mut it = toks.iter ().into_iter ()
+  loop
+    Some t = it.next () else break
+    top = stack.last ().cloned ().unwrap_or_default ()
+    | t is Ident { text }     =
+      last := Some $ text.clone ()
+      pending := None
+    | t is Assign             =
+      pending := last.take ()
+    | t is Open               =
+      stack.push (joined (&top) $ pending.take ())
+      last := None
+    | t is Close              =
+      | stack.len () > 1 = drop $ stack.pop ()
+      last := None
+      pending := None
+    | t is Str { start, end } =
+      full = joined (&top) $ pending.take ()
+      | input_name (&full) is Some name = out.push (name, *start, *end)
+      last := None
+    | t is Other              =
+      last := None
+      pending := None
   out
 
 -- ------------------------------------------------------------ refs
@@ -228,135 +231,148 @@ urls_of toks =
 const PARAM_ENDS : [char; 2] = ['&', '#']
 
 -- `github:o/r/<ref>`: where the ref starts and ends in the URL.
-path_ref : &str -> Option<(usize, usize)>
+path_ref : &str -> Option (usize, usize)
 path_ref url =
-  rest = (url.strip_prefix "github:")?
-  path_len = rest.find '?' |> .unwrap_or (rest.len ())
-  path = (rest.get (0 .. path_len))?
-  first = (path.find '/')?
-  tail = (path.get (first + 1 .. path.len ()))?
-  second = (tail.find '/')?
-  start = 7 + first + 1 + second + 1
-  end = 7 + path_len
-  if start < end
-    Some ((start, end))
-  else
-    None
+  rest     = (url.strip_prefix "github:")?
+  path_len = (rest.find '?').unwrap_or (rest.len ())
+  path     = (rest.get (0..path_len))?
+  first    = (path.find '/')?
+  tail     = (path.get (first + 1..path.len ()))?
+  second   = (tail.find '/')?
+  start    = 7 + first + 1 + second + 1
+  end      = 7 + path_len
+  | start < end = Some (start, end)
+  | _           = None
 
 -- `…?ref=<ref>` or `…&ref=<ref>`: where the ref starts and ends.
-query_ref : &str -> Option<(usize, usize)>
+query_ref : &str -> Option (usize, usize)
 query_ref url =
-  q = (url.find '?')?
-  query = (url.get (q .. url.len ()))?
-  key = case query.find "?ref=" of
-    Some k -> Some k
-    None -> query.find "&ref="
-  start = q + (key)? + 5
-  rest = (url.get (start .. url.len ()))?
-  end = start + (rest.find PARAM_ENDS |> .unwrap_or (rest.len ()))
-  if start < end
-    Some ((start, end))
-  else
-    None
+  q     = (url.find '?')?
+  query = (url.get (q..url.len ()))?
+  key =
+    | query.find "?ref=" is Some k = Some k
+    | query.find "?ref=" is None   = query.find "&ref="
+  start = q + key? + 5
+  rest  = (url.get (start..url.len ()))?
+  end   = start + (rest.find PARAM_ENDS).unwrap_or (rest.len ())
+  | start < end = Some (start, end)
+  | _           = None
 
 -- A flake URL on GitHub with a ref: the repository, and where the ref is.
-export nix_ref : &str -> Option<(RepoId, usize, usize)>
+pub nix_ref : &str -> Option (RepoId, usize, usize)
 nix_ref url =
   repo = (github_repo url)?
-  span = (path_ref url |> .or (query_ref url))?
-  Some ((repo, span.0, span.1))
+  span = ((path_ref url).or (query_ref url))?
+  Some (repo, span.0, span.1)
 
 -- ------------------------------------------------------------ the module
 
 -- Every input of a flake.nix pinned to a GitHub ref, with the bytes of the
 -- ref. Inputs without a ref, or not on GitHub, are not equilibrium's.
-export sites : &str -> &str -> Result<Vec<Site>, String>
+pub sites : &str -> &str -> Result (Vec Site) String
 sites path text =
-  toks = lex (text.as_bytes ())
-  mut out = Vec::new () : Vec<Site>
-  for found in urls_of (&toks)
-    url = text.get (found.1 .. found.2) |> .unwrap_or ""
-    if nix_ref url is Some r
-      tag = url.get (r.1 .. r.2) |> .unwrap_or "" |> .to_string
-      dep = Dep { ecosystem = Ecosystem::Nix, manifest = path.to_string (), name = found.0.clone (), source = Git { repo = r.0.clone (), tag }, pinned = None }
-      out.push (Site { dep, start = found.1 + r.1, end = found.1 + r.2 })
+  toks    = lex $ text.as_bytes ()
+  mut out = Vec::new () : Vec Site
+  mut it = (urls_of $ &toks).into_iter ()
+  loop
+    Some found = it.next () else break
+    url = (text.get (found.1..found.2)).unwrap_or ""
+    | nix_ref url is Some r =
+      tag = ((url.get (r.1..r.2)).unwrap_or "").to_string ()
+      dep = Dep {
+        ecosystem = Ecosystem::Nix,
+        manifest = path.to_string (),
+        name = found.0.clone (),
+        source = Git {
+          repo = r.0.clone (),
+          tag,
+        },
+        pinned = None,
+      }
+      out.push (Site {
+        dep,
+        start = found.1 + r.1,
+        end = found.1 + r.2,
+      })
   Ok out
 
 -- No registry: a flake input is always a git pin.
-export locked : &[(String, String)] -> &str -> &str -> &str -> Option<Version>
+pub locked : &[(String, String)] -> &str -> &str -> &str -> Option Version
 locked _files _manifest _package _requirement = None
 
 -- `nix flake update <input>…`, when flake.lock is beside the flake.
-export relock : &[(String, String)] -> &str -> Vec<String> -> Option<Cmd>
+pub relock : &[(String, String)] -> &str -> Vec String -> Option Cmd
 relock files manifest names =
-  if !(has_file files manifest "flake.lock" false)
-    None
-  else
+  | !(has_file files manifest "flake.lock" false) = None
+  | _                                             =
     mut c = cmd "nix" (&["flake", "update"])
     c.args.extend (unique names)
     Some c
 
 -- A flake publishes to no registry.
-export package_name : &str -> Option<String>
+pub package_name : &str -> Option String
 package_name _text = None
 
 rust """
-  #[cfg(test)]
-  pub const FLAKE: &str = r##"{
-  description = "a flake";
+    #[cfg(test)]
+    pub const FLAKE: &str = r##"{{
+    description = "a flake";
 
-  # inputs.commented.url = "github:o/commented/v9.9.9";
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  inputs.top.url = "github:o/top/v1.0.0"; # trailing
-  /* inputs.block.url = "github:o/block/v1"; */
-  inputs = {
-    query.url = "github:o/query?ref=v2.0.0&dir=sub";
-    plus.url = "git+https://github.com/o/plus.git?ref=v3.1.0";
-    nested = {
-      url = "github:o/nested/v4.0.0";
-      flake = false;
-    };
-    floating.url = "github:o/floating";
-    gitlab.url = "gitlab:o/gitlab/v1.0.0";
-    nested.inputs.nixpkgs.follows = "nixpkgs";
-  };
+    # inputs.commented.url = "github:o/commented/v9.9.9";
+    inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    inputs.top.url = "github:o/top/v1.0.0"; # trailing
+    /* inputs.block.url = "github:o/block/v1"; */
+    inputs = {{
+      query.url = "github:o/query?ref=v2.0.0&dir=sub";
+      plus.url = "git+https://github.com/o/plus.git?ref=v3.1.0";
+      nested = {{
+        url = "github:o/nested/v4.0.0";
+        flake = false;
+      }};
+      floating.url = "github:o/floating";
+      gitlab.url = "gitlab:o/gitlab/v1.0.0";
+      nested.inputs.nixpkgs.follows = "nixpkgs";
+    }};
 
-  outputs = { self, nixpkgs, ... }: let
-    script = ''
-      echo "${self}" ''${HOME}
-    '';
-    fake = { url = "github:o/fake/v0.0.1"; };
-  in {
-    check = if "a" == "b" then "x" else "github:o/y/v1";
-  };
-}
-"##;
+    outputs = {{ self, nixpkgs, ... }}: let
+      script = ''
+        echo "${{self}}" ''${{HOME}}
+      '';
+      fake = {{ url = "github:o/fake/v0.0.1"; }};
+    in {{
+      check = if "a" == "b" then "x" else "github:o/y/v1";
+    }};
+  }}
+  "##;
 """
 
-#[cfg(test)]
-files_of : Vec<(&str, &str)> -> Vec<(String, String)>
-files_of fs = fs.iter () |> .map (\f -> (f.0.to_string (), f.1.to_string ())) |> .collect
+@cfg test
+files_of : Vec (&str, &str) -> Vec (String, String)
+files_of fs = (fs.iter ().map (\f -> (f.0.to_string (), f.1.to_string ()))).collect ()
 
-#[cfg(test)]
+@cfg test
 find : &[Dep] -> &str -> Dep
-find deps name = deps.iter () |> .find (\d -> d.name == name) |> .cloned () |> .expect name
+find deps name = (deps.iter ().find (\d -> d.name == name)).cloned ().expect name
 
-#[cfg(test)]
+@cfg test
 source_named : &[Dep] -> &str -> crate::model::Source
 source_named deps name =
   d = find deps name
   d.source
 
-#[cfg(test)]
+@cfg test
 git_of : &str -> &str -> crate::model::Source
-git_of repo tag = Git { repo = crate::model::parse_repo_id repo |> .expect repo, tag = tag.to_string () }
+git_of repo tag = Git {
+  repo = (crate::model::parse_repo_id repo).expect repo,
+  tag = tag.to_string (),
+}
 
 test "flake inputs in every form, pinned by ref; comments and unpinned ones skipped"
-  files = files_of (.to_vec ([("flake.nix", FLAKE)]))
-  parsed = crate::eco::deps_in (&files)
-  deps = parsed.0
-  names = deps.iter () |> .map (\d -> d.name.clone ()) |> .collect : Vec<String>
-  assert_eq! \-> names \-> .to_vec ([.to_string "nixpkgs", .to_string "top", .to_string "query", .to_string "plus", .to_string "nested"])
+  files  = files_of $ [("flake.nix", FLAKE)].to_vec ()
+  parsed = crate::eco::deps_in $ &files
+  deps   = parsed.0
+  names  = (deps.iter ().map (\d -> d.name.clone ())).collect () : Vec String
+  assert_eq! \-> names \-> ["nixpkgs".to_string (), "top".to_string (), "query".to_string (), "plus".to_string (), "nested".to_string ()].to_vec ()
   assert_eq! \-> source_named (&deps) "top" \-> git_of "o/top" "v1.0.0"
   assert_eq! \-> source_named (&deps) "query" \-> git_of "o/query" "v2.0.0"
   assert_eq! \-> source_named (&deps) "plus" \-> git_of "o/plus" "v3.1.0"
@@ -364,32 +380,32 @@ test "flake inputs in every form, pinned by ref; comments and unpinned ones skip
   nixpkgs = find (&deps) "nixpkgs"
   assert_eq! \-> nixpkgs.pinned \-> None
   top = find (&deps) "top"
-  assert_eq! \-> top.pinned \-> Some (Version::new 1 0 0)
+  assert_eq! \-> top.pinned \-> Some $ Version::new 1 0 0
 
 test "flake edits change the one ref and nothing else"
-  files = files_of (.to_vec ([("flake.nix", FLAKE)]))
-  parsed = crate::eco::deps_in (&files)
-  deps = parsed.0
-  to = Version::new 5 0 0
-  out = crate::eco::edit (&find (&deps) "query") FLAKE (&to) "v5.0.0" |> .expect "edited"
+  files  = files_of $ [("flake.nix", FLAKE)].to_vec ()
+  parsed = crate::eco::deps_in $ &files
+  deps   = parsed.0
+  to     = Version::new 5 0 0
+  out    = (crate::eco::edit (&find (&deps) "query") FLAKE (&to) "v5.0.0").expect "edited"
   assert_eq! \-> out \-> FLAKE.replace "query?ref=v2.0.0&" "query?ref=v5.0.0&"
-  out2 = crate::eco::edit (&find (&deps) "nested") FLAKE (&to) "v5.0.0" |> .expect "edited"
+  out2 = (crate::eco::edit (&find (&deps) "nested") FLAKE (&to) "v5.0.0").expect "edited"
   assert_eq! \-> out2 \-> FLAKE.replace "o/nested/v4.0.0" "o/nested/v5.0.0"
-  out3 = crate::eco::edit (&find (&deps) "top") FLAKE (&to) "v5.0.0" |> .expect "edited"
+  out3 = (crate::eco::edit (&find (&deps) "top") FLAKE (&to) "v5.0.0").expect "edited"
   assert_eq! \-> out3 \-> FLAKE.replace "o/top/v1.0.0" "o/top/v5.0.0"
 
 test "relock: nix flake update the changed inputs, only beside a flake.lock"
-  files = files_of (.to_vec ([("flake.nix", FLAKE), ("flake.lock", "{}")]))
-  parsed = crate::eco::deps_in (&files)
-  dep = find (&parsed.0) "top"
-  c = crate::eco::relock (&dep) (&files) (.to_vec ([.to_string "top", .to_string "query"])) |> .expect "a command"
-  assert_eq! \-> crate::run::shown (&c) \-> "nix flake update query top"
-  assert_eq! \-> c.cwd \-> Some (.to_string ".")
-  bare = files_of (.to_vec ([("flake.nix", FLAKE)]))
+  files  = files_of $ [("flake.nix", FLAKE), ("flake.lock", "{{}}")].to_vec ()
+  parsed = crate::eco::deps_in $ &files
+  dep    = find (&parsed.0) "top"
+  c      = (crate::eco::relock (&dep) (&files) (["top".to_string (), "query".to_string ()].to_vec ())).expect "a command"
+  assert_eq! \-> crate::run::shown $ &c \-> "nix flake update query top"
+  assert_eq! \-> c.cwd \-> Some $ ".".to_string ()
+  bare = files_of $ [("flake.nix", FLAKE)].to_vec ()
   assert_eq! \-> crate::eco::relock (&dep) (&bare) (Vec::new ()) \-> None
 
 test "a flake URL's ref"
-  assert_eq! \-> nix_ref "github:o/r/v1.2.0" |> .map (\r -> (r.1, r.2)) \-> Some ((11, 17))
+  assert_eq! \-> (nix_ref "github:o/r/v1.2.0").map (\r -> (r.1, r.2)) \-> Some (11, 17)
   assert_eq! \-> nix_ref "github:o/r" \-> None
   assert_eq! \-> nix_ref "git+https://github.com/o/r?rev=abc" \-> None
   assert_eq! \-> nix_ref "https://example.com/o/r?ref=v1" \-> None

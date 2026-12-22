@@ -7,71 +7,80 @@ import semver::Version
 -- A repository on GitHub. Owner and name are kept lowercase: GitHub compares
 -- them case-insensitively, so `Industrial/Assay` and `industrial/assay` are
 -- one node.
-export data RepoId { export owner String, export name String }
-  deriving (Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)
+@derive Debug Clone PartialEq Eq Hash PartialOrd Ord
+pub data RepoId
+  pub owner String
+  pub name  String
 
-export repo_id : &str -> &str -> RepoId
-repo_id owner name = RepoId { owner = owner.to_lowercase (), name = name.to_lowercase () }
+pub repo_id : &str -> &str -> RepoId
+repo_id owner name = RepoId {
+  owner = owner.to_lowercase (),
+  name = name.to_lowercase (),
+}
 
 -- `owner/name` (a trailing `.git` allowed), or None.
-export parse_repo_id : &str -> Option<RepoId>
+pub parse_repo_id : &str -> Option RepoId
 parse_repo_id s =
-  t = s.trim () |> .trim_end_matches ".git"
-  case t.split_once '/' of
-    None -> None
-    Some pair ->
-      o = pair.0
-      n = pair.1
-      if o.is_empty () || n.is_empty () || n.contains '/'
-        None
-      else
-        Some (repo_id o n)
+  t = s.trim ().trim_end_matches ".git"
+  | t.split_once '/' is None      = None
+  | t.split_once '/' is Some pair =
+    o = pair.0
+    n = pair.1
+    | o.is_empty () || n.is_empty () || n.contains '/' = None
+    | _                                                = Some $ repo_id o n
 
 -- `owner/name`.
-export shown : &RepoId -> String
-shown r = "#{r.owner}/#{r.name}"
+pub shown : &RepoId -> String
+shown r = "{r.owner}/{r.name}"
 
 -- What equilibrium may do in a repository, derived from its permissions there
 -- (never configured):
 --   Owned       push: branch, PR, auto-merge, LLM fix, release, publish
 --   Downstream  no push, depends on a member: fork + PR, then wait
 --   Upstream    no push, no member dependencies: read releases only
-export data Role
+@derive Debug Clone Copy PartialEq Eq Hash
+pub data Role
   = Owned
   | Downstream
   | Upstream
-  deriving (Debug, Clone, Copy, PartialEq, Eq, Hash)
 
 -- The package ecosystem a manifest belongs to.
-export data Ecosystem
+@derive Debug Clone Copy PartialEq Eq Hash PartialOrd Ord
+pub data Ecosystem
   = Cargo
   | Nix
   | Npm
   | Uv
-  deriving (Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)
 
 -- Where a dependency comes from: a git tag of a repository, or a registry
 -- package at a version requirement.
-export data Source
-  = Git { repo RepoId, tag String }
-  | Registry { registry String, package String, requirement String }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Source
+  = Git
+    repo RepoId
+    tag  String
+  | Registry
+    registry    String
+    package     String
+    requirement String
 
 -- One dependency as a manifest declares it. `manifest` is the path of the
 -- manifest inside its repository; `pinned` is the release it resolves to now
 -- (from the lock file where there is one), when that is a release.
-export data Dep
-  { export ecosystem Ecosystem
-  , export manifest String
-  , export name String
-  , export source Source
-  , export pinned Option<Version>
-  }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Dep
+  pub ecosystem Ecosystem
+  pub manifest  String
+  pub name      String
+  pub source    Source
+  pub pinned    (Option Version)
 
 -- `dependee` depends on `dependency` through `dep`.
-export data Edge { export dependee RepoId, export dependency RepoId, export dep Dep }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Edge
+  pub dependee   RepoId
+  pub dependency RepoId
+  pub dep        Dep
 
 -- ------------------------------------------------------------ observed
 --
@@ -79,79 +88,92 @@ export data Edge { export dependee RepoId, export dependency RepoId, export dep 
 -- values and nowhere else, so the planner is a pure function of them.
 
 -- The viewer's permission on a repository, as GitHub's `viewerPermission`.
-export data Permission
+@derive Debug Clone Copy PartialEq Eq Hash
+pub data Permission
   = Admin
   | Maintain
   | Write
   | Triage
   | Read
   | NoAccess
-  deriving (Debug, Clone, Copy, PartialEq, Eq, Hash)
 
 -- Push permission: equilibrium may branch, merge and release there.
-export can_push : Permission -> bool
+pub can_push : Permission -> bool
 can_push p =
-  case p of
-    Admin -> true
-    Maintain -> true
-    Write -> true
-    _ -> false
+  | p is Admin    = true
+  | p is Maintain = true
+  | p is Write    = true
+  | _             = false
 
 -- The combined CI state of a commit: GitHub's status-check rollup.
-export data Ci
+@derive Debug Clone Copy PartialEq Eq Hash
+pub data Ci
   = Passing
   | Failing
   | Running
   | Unchecked
-  deriving (Debug, Clone, Copy, PartialEq, Eq, Hash)
 
 -- A failed check: its name, its page, and its Actions job when it is one (for
 -- the log the agent's brief quotes).
-export data Check { export name String, export url String, export job Option<u64> }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Check
+  pub name String
+  pub url  String
+  pub job  (Option u64)
 
-export data PullState
+@derive Debug Clone Copy PartialEq Eq Hash
+pub data PullState
   = Open
   | Merged
   | Closed
-  deriving (Debug, Clone, Copy, PartialEq, Eq, Hash)
 
 -- What equilibrium writes into its pull request body, and reads back: the
 -- target it moves to (a stable hash of the bumps), the LLM attempts spent on
 -- it, and whether it was handed to a human.
-export data Marker { export target String, export attempt u32, export human bool }
-  deriving (Debug, Clone, PartialEq, Eq, Default)
+@derive Debug Clone PartialEq Eq Default
+pub data Marker
+  pub target  String
+  pub attempt u32
+  pub human   bool
 
 -- A pull request whose head branch is equilibrium's. `head_owner` is the
 -- owner of the head repository (the viewer's fork for a downstream repo).
-export data Pull
-  { export number u64
-  , export node String
-  , export url String
-  , export state PullState
-  , export head_owner String
-  , export head_sha String
-  , export body String
-  , export marker Option<Marker>
-  , export ci Ci
-  , export failing Vec<Check>
-  , export auto_merge bool
-  , export labels Vec<String>
-  , export merge_commit Option<String>
-  }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Pull
+  pub number       u64
+  pub node         String
+  pub url          String
+  pub state        PullState
+  pub head_owner   String
+  pub head_sha     String
+  pub body         String
+  pub marker       (Option Marker)
+  pub ci           Ci
+  pub failing      (Vec Check)
+  pub auto_merge   bool
+  pub labels       (Vec String)
+  pub merge_commit (Option String)
 
 -- equilibrium's open tracking issue in a repository.
-export data Issue { export number u64, export url String, export body String }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Issue
+  pub number u64
+  pub url    String
+  pub body   String
 
 -- A commit of the default branch.
-export data Commit { export oid String, export headline String, export body String }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Commit
+  pub oid      String
+  pub headline String
+  pub body     String
 
 -- A GitHub release whose tag is a semver version, and the commit it tags.
-export data Release { export tag String, export version Version, export commit String }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Release
+  pub tag     String
+  pub version Version
+  pub commit  String
 
 -- One repository as one pass sees it.
 --   files     manifest and lock files at `head`, by path (absent: not there);
@@ -160,60 +182,64 @@ export data Release { export tag String, export version Version, export commit S
 --             commit (exclusive) or a fixed depth;
 --   branch    the head of equilibrium's branch in this repository, if any;
 --   pulls     equilibrium's pull requests here, newest first.
-export data Snapshot
-  { export repo RepoId
-  , export permission Permission
-  , export archived bool
-  , export default_branch String
-  , export head String
-  , export files Vec<(String, String)>
-  , export releases Vec<Release>
-  , export history Vec<Commit>
-  , export branch Option<String>
-  , export pulls Vec<Pull>
-  , export issue Option<Issue>
-  }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Snapshot
+  pub repo           RepoId
+  pub permission     Permission
+  pub archived       bool
+  pub default_branch String
+  pub head           String
+  pub files          (Vec (String, String))
+  pub releases       (Vec Release)
+  pub history        (Vec Commit)
+  pub branch         (Option String)
+  pub pulls          (Vec Pull)
+  pub issue          (Option Issue)
 
 -- The text of the file at `path` in the snapshot.
-export file_of : &Snapshot -> &str -> Option<String>
-file_of s path = s.files.iter () |> .find (\f -> f.0 == path) |> .map (\f -> f.1.clone ())
+pub file_of : &Snapshot -> &str -> Option String
+file_of s path = (s.files.iter ().find (\f -> f.0 == path)).map (\f -> f.1.clone ())
 
 -- The newest release, by semver.
-export latest : &Snapshot -> Option<Release>
-latest s = s.releases.iter () |> .max_by (\a b -> a.version.cmp (&b.version)) |> .cloned ()
+pub latest : &Snapshot -> Option Release
+latest s = (s.releases.iter ().max_by (\a b -> a.version.cmp (&b.version))).cloned ()
 
 -- equilibrium's newest pull request here.
-export newest_pull : &Snapshot -> Option<Pull>
-newest_pull s = s.pulls.first () |> .cloned ()
+pub newest_pull : &Snapshot -> Option Pull
+newest_pull s = s.pulls.first ().cloned ()
 
 -- Everything one pass observed. `published` is the newest version each
 -- registry package has (key: `registry/package`); `unobserved` the members
 -- that could not be read this pass, and why.
-export data World
-  { export viewer String
-  , export snapshots Vec<Snapshot>
-  , export published Vec<(String, Version)>
-  , export unobserved Vec<(RepoId, String)>
-  }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data World
+  pub viewer     String
+  pub snapshots  (Vec Snapshot)
+  pub published  (Vec (String, Version))
+  pub unobserved (Vec (RepoId, String))
 
-export snapshot_of : &World -> &RepoId -> Option<Snapshot>
-snapshot_of w r = w.snapshots.iter () |> .find (\s -> &s.repo == r) |> .cloned ()
+pub snapshot_of : &World -> &RepoId -> Option Snapshot
+snapshot_of w r = (w.snapshots.iter ().find (\s -> &s.repo == r)).cloned ()
 
 -- `registry/package`, the key of `World.published`.
-export package_key : &str -> &str -> String
-package_key registry package = "#{registry}/#{package}"
+pub package_key : &str -> &str -> String
+package_key registry package = "{registry}/{package}"
 
 -- ------------------------------------------------------------ planned
 
 -- One dependency of a dependee moved to its dependency's newest release.
-export data Bump { export dep Dep, export dependency RepoId, export to Version, export tag String }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Bump
+  pub dep        Dep
+  pub dependency RepoId
+  pub to         Version
+  pub tag        String
 
 -- Everything one dependee moves to in one pull request, and its stable hash.
-export data Target { export hash String, export bumps Vec<Bump> }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Target
+  pub hash  String
+  pub bumps (Vec Bump)
 
 -- A mutation. The planner returns these; only the executor performs them.
 --   Update      issue + branch + pull request towards `target`, built on
@@ -229,45 +255,88 @@ export data Target { export hash String, export bumps Vec<Bump> }
 --   Publish     a semver release of merged, unreleased work (an ensure: a
 --               tag already there is success), then `packages` published to
 --               their registries (opt-in; empty when publishing is off).
-export data Action
-  = Update { repo RepoId, base String, head String, branch Option<String>, target Target, fork bool, pull Option<Pull>, issue Option<Issue> }
-  | ArmMerge { repo RepoId, pull Pull }
-  | Fix { repo RepoId, pull Pull, target Target, attempt u32 }
-  | NeedsHuman { repo RepoId, pull Pull, why String }
-  | Publish { repo RepoId, tag String, version Version, commit String, notes String, packages Vec<crate::publish::Publication> }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Action
+  = Update
+    repo   RepoId
+    base   String
+    head   String
+    branch (Option String)
+    target Target
+    fork   bool
+    pull   (Option Pull)
+    issue  (Option Issue)
+  | ArmMerge
+    repo RepoId
+    pull Pull
+  | Fix
+    repo    RepoId
+    pull    Pull
+    target  Target
+    attempt u32
+  | NeedsHuman
+    repo RepoId
+    pull Pull
+    why  String
+  | Publish
+    repo     RepoId
+    tag      String
+    version  Version
+    commit   String
+    notes    String
+    packages (Vec crate::publish::Publication)
 
 -- What the planner saw and did nothing about, for the report.
-export data Note
-  = Waiting { repo RepoId, on Vec<RepoId> }
-  | CiRunning { repo RepoId, pull u64 }
-  | TheirTurn { repo RepoId, pull u64 }
-  | Declined { repo RepoId, pull u64 }
-  | Handed { repo RepoId, pull u64 }
-  | Cycle { path Vec<RepoId> }
-  | Unpinned { repo RepoId, dep String, why String }
-  | Unreadable { repo RepoId, why String }
-  | Archived { repo RepoId }
-  | Ignored { repo RepoId, dep String }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Note
+  = Waiting
+    repo RepoId
+    on   (Vec RepoId)
+  | CiRunning
+    repo RepoId
+    pull u64
+  | TheirTurn
+    repo RepoId
+    pull u64
+  | Declined
+    repo RepoId
+    pull u64
+  | Handed
+    repo RepoId
+    pull u64
+  | Cycle
+    path (Vec RepoId)
+  | Unpinned
+    repo RepoId
+    dep  String
+    why  String
+  | Unreadable
+    repo RepoId
+    why  String
+  | Archived
+    repo RepoId
+  | Ignored
+    repo RepoId
+    dep  String
 
 -- One pass's plan.
-export data Plan { export actions Vec<Action>, export notes Vec<Note> }
-  deriving (Debug, Clone, PartialEq, Eq, Default)
+@derive Debug Clone PartialEq Eq Default
+pub data Plan
+  pub actions (Vec Action)
+  pub notes   (Vec Note)
 
 -- The repository an action is about.
-export action_repo : &Action -> RepoId
+pub action_repo : &Action -> RepoId
 action_repo a =
-  case a of
-    Update { repo, .. } -> repo.clone ()
-    ArmMerge { repo, .. } -> repo.clone ()
-    Fix { repo, .. } -> repo.clone ()
-    NeedsHuman { repo, .. } -> repo.clone ()
-    Publish { repo, .. } -> repo.clone ()
+  | a is Update { repo, .. }     = repo.clone ()
+  | a is ArmMerge { repo, .. }   = repo.clone ()
+  | a is Fix { repo, .. }        = repo.clone ()
+  | a is NeedsHuman { repo, .. } = repo.clone ()
+  | a is Publish { repo, .. }    = repo.clone ()
 
 test "owner/name is case-insensitive and tolerates .git"
-  assert_eq! \-> parse_repo_id "Industrial/Assay.git" \-> Some (repo_id "industrial" "assay")
-  assert_eq! \-> shown (&repo_id "Industrial" "Assay") \-> "industrial/assay"
+  assert_eq! \-> parse_repo_id "Industrial/Assay.git" \-> Some $ repo_id "industrial" "assay"
+  assert_eq! \-> shown $ &repo_id "Industrial" "Assay" \-> "industrial/assay"
 
 test "anything but exactly owner/name is refused"
   assert_eq! \-> parse_repo_id "assay" \-> None

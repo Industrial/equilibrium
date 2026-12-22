@@ -20,80 +20,99 @@
 --
 -- Error texts match the live forge's for the same situation.
 
+import std::sync::{Arc, Mutex, PoisonError}
+
+import id_effect::{Effect, HNil, Never, succeed, suspend}
+import semver::Version
+
 import crate::caps::{Change, ForgeRead, ForgeReader, ForgeWrite, ForgeWriter, Git, GitTool, Lease, Opened, PullDraft, Registry, RegistryTool}
 import crate::error::{EqError, lifted}
 import crate::marker::BRANCH
 import crate::model::{Check, Ci, Commit, Issue, Permission, Pull, PullState, Release, RepoId, Snapshot, parse_repo_id, repo_id, shown}
-import id_effect::{Effect, HNil, Never, succeed, suspend}
-import semver::Version
-import std::sync::{Arc, Mutex, PoisonError}
 
-export data SimCommit { export oid String, export headline String, export body String, export files Vec<(String, String)> }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data SimCommit
+  pub oid      String
+  pub headline String
+  pub body     String
+  pub files    (Vec (String, String))
 
-export data SimPull
-  { export number u64
-  , export state PullState
-  , export head_repo RepoId
-  , export head_branch String
-  , export base String
-  , export title String
-  , export body String
-  , export ci Vec<(String, Ci)>
-  , export auto_merge bool
-  , export labels Vec<String>
-  , export merged_head Option<String>
-  , export merge_commit Option<String>
-  }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data SimPull
+  pub number       u64
+  pub state        PullState
+  pub head_repo    RepoId
+  pub head_branch  String
+  pub base         String
+  pub title        String
+  pub body         String
+  pub ci           (Vec (String, Ci))
+  pub auto_merge   bool
+  pub labels       (Vec String)
+  pub merged_head  (Option String)
+  pub merge_commit (Option String)
 
-export data SimIssue { export number u64, export title String, export body String, export open bool, export labels Vec<String> }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data SimIssue
+  pub number u64
+  pub title  String
+  pub body   String
+  pub open   bool
+  pub labels (Vec String)
 
-export data SimRepo
-  { export repo RepoId
-  , export permission Permission
-  , export archived bool
-  , export default_branch String
-  , export commits Vec<SimCommit>
-  , export branches Vec<(String, SimCommit)>
-  , export releases Vec<Release>
-  , export pulls Vec<SimPull>
-  , export issues Vec<SimIssue>
-  , export labels Vec<String>
-  , export next_number u64
-  , export red u32
-  }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data SimRepo
+  pub repo           RepoId
+  pub permission     Permission
+  pub archived       bool
+  pub default_branch String
+  pub commits        (Vec SimCommit)
+  pub branches       (Vec (String, SimCommit))
+  pub releases       (Vec Release)
+  pub pulls          (Vec SimPull)
+  pub issues         (Vec SimIssue)
+  pub labels         (Vec String)
+  pub next_number    u64
+  pub red            u32
 
-export data Worktree { export dir String, export repo RepoId, export base SimCommit, export commit Option<SimCommit> }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Worktree
+  pub dir    String
+  pub repo   RepoId
+  pub base   SimCommit
+  pub commit (Option SimCommit)
 
-export data State
-  { export viewer String
-  , export repos Vec<SimRepo>
-  , export published Vec<(String, Version)>
-  , export worktrees Vec<Worktree>
-  , export next_oid u64
-  , export log Vec<String>
-  , export faults Vec<(String, u32)>
-  , export limits Vec<(String, u64)>
-  , export maintainers_merge bool
-  , export calls Vec<String>
-  }
-  deriving (Debug, Clone, PartialEq, Eq, Default)
+@derive Debug Clone PartialEq Eq Default
+pub data State
+  pub viewer String
+  pub repos (Vec SimRepo)
+  pub published (Vec (String, Version))
+  pub worktrees (Vec Worktree)
+  pub next_oid u64
+  pub log (Vec String)
+  pub faults (Vec (String, u32))
+  pub limits (Vec (String, u64))
+  pub maintainers_merge bool
+  pub calls (Vec String)
 
-export data Sim { export state Arc<Mutex<State>> }
-  deriving (Clone)
+@derive Clone
+pub data Sim
+  pub state (Arc (Mutex State))
 
 -- ------------------------------------------------------------ building
 
-export new : &str -> Sim
-new viewer = Sim { state = Arc::new (Mutex::new (State { viewer = viewer.to_string (), next_oid = 1, ...State::default () })) }
+pub new : &str -> Sim
+new viewer = Sim {
+  state = Arc::new $ Mutex::new (State {
+    viewer = viewer.to_string (),
+    next_oid = 1,
+    ...State::default ()
+  }),
+}
 
 -- A snapshot of the whole state, for assertions.
-export state_of : &Sim -> State
-state_of sim = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner |> .clone
+pub state_of : &Sim -> State
+state_of sim = (sim.state.lock ().unwrap_or_else PoisonError::into_inner).clone ()
 
 fresh_oid : &mut State -> String
 fresh_oid st =
@@ -103,292 +122,360 @@ fresh_oid st =
 
 rust """
   /// A 40-hex-digit object id for the n-th commit (deterministic).
-  fn oid_of(n: u64) -> String {
-      format!("{n:040x}")
-  }
+  fn oid_of(n: u64) -> String {{
+      format!("{{n:040x}}")
+  }}
 """
 
 id_of : &str -> RepoId
-id_of text = parse_repo_id text |> .unwrap_or_else (\-> repo_id "invalid" text)
+id_of text = (parse_repo_id text).unwrap_or_else (\-> repo_id "invalid" text)
 
-repo_index : &State -> &RepoId -> Option<usize>
-repo_index st r = st.repos.iter () |> .position (\x -> &x.repo == r)
+repo_index : &State -> &RepoId -> Option usize
+repo_index st r = st.repos.iter ().position (\x -> &x.repo == r)
 
 -- A repository with one commit holding `files`.
-export add_repo : &Sim -> &str -> Permission -> Vec<(String, String)> -> ()
+pub add_repo : &Sim -> &str -> Permission -> Vec (String, String) -> ()
 add_repo sim name permission files =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  oid = fresh_oid (&mut g)
-  first = SimCommit { oid, headline = .to_string "initial", body = String::new (), files }
-  g.repos.push (SimRepo { repo = id_of name, permission, archived = false, default_branch = .to_string "main", commits = .to_vec ([first]), branches = Vec::new (), releases = Vec::new (), pulls = Vec::new (), issues = Vec::new (), labels = Vec::new (), next_number = 1, red = 0 })
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  oid   = fresh_oid $ &mut g
+  first = SimCommit {
+    oid,
+    headline = "initial".to_string (),
+    body = String::new (),
+    files,
+  }
+  g.repos.push (SimRepo {
+    repo = id_of name,
+    permission,
+    archived = false,
+    default_branch = "main".to_string (),
+    commits = [first].to_vec (),
+    branches = Vec::new (),
+    releases = Vec::new (),
+    pulls = Vec::new (),
+    issues = Vec::new (),
+    labels = Vec::new (),
+    next_number = 1,
+    red = 0,
+  })
   ()
 
 -- A commit on the default branch (headline, files replaced or added).
-export add_commit : &Sim -> &str -> &str -> Vec<(String, String)> -> String
+pub add_commit : &Sim -> &str -> &str -> Vec (String, String) -> String
 add_commit sim name headline changed =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  oid = fresh_oid (&mut g)
-  i = repo_index (&g) (&id_of name) |> .expect "a repository of the sim"
-  head = g.repos[i].commits.last () |> .cloned () |> .expect "a commit"
-  files = overlaid (&head.files) (&changed)
-  g.repos[i].commits.push (SimCommit { oid = oid.clone (), headline = headline.to_string (), body = String::new (), files })
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  oid   = fresh_oid $ &mut g
+  i     = (repo_index (&g) $ &id_of name).expect "a repository of the sim"
+  head  = g.repos[i].commits.last ().cloned ().expect "a commit"
+  files = overlaid (&head.files) $ &changed
+  g.repos[i].commits.push (SimCommit {
+    oid = oid.clone (),
+    headline = headline.to_string (),
+    body = String::new (),
+    files,
+  })
   oid
 
-overlaid : &[(String, String)] -> &[(String, String)] -> Vec<(String, String)>
+overlaid : &[(String, String)] -> &[(String, String)] -> Vec (String, String)
 overlaid base changed =
-  mut out = base.iter () |> .filter (\f -> !(changed.iter () |> .any (\c -> c.0 == f.0))) |> .cloned () |> .collect : Vec<(String, String)>
-  out.extend (changed.iter () |> .cloned ())
+  mut out = (base.iter ().filter (\f -> !(changed.iter ().any (\c -> c.0 == f.0)))).cloned ().collect () : Vec (String, String)
+  out.extend (changed.iter ().cloned ())
   out.sort ()
   out
 
 -- A release `tag` at the default branch's head.
-export add_release : &Sim -> &str -> &str -> ()
+pub add_release : &Sim -> &str -> &str -> ()
 add_release sim name tag =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  i = repo_index (&g) (&id_of name) |> .expect "a repository of the sim"
-  head = g.repos[i].commits.last () |> .map (\c -> c.oid.clone ()) |> .unwrap_or_default
-  if parse_version tag is Some version
-    g.repos[i].releases.push (Release { tag = tag.to_string (), version, commit = head })
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  i     = (repo_index (&g) $ &id_of name).expect "a repository of the sim"
+  head  = (g.repos[i].commits.last ().map (\c -> c.oid.clone ())).unwrap_or_default ()
+  | parse_version tag is Some version = g.repos[i].releases.push (Release {
+    tag = tag.to_string (),
+    version,
+    commit = head,
+  })
   ()
 
-parse_version : &str -> Option<Version>
-parse_version tag = Version::parse (tag.trim_start_matches 'v') |> .ok () |> .filter (\v -> v.pre.is_empty ())
+parse_version : &str -> Option Version
+parse_version tag = (Version::parse $ tag.trim_start_matches 'v').ok ().filter (\v -> v.pre.is_empty ())
 
 -- The next `n` CI runs of the repository's pull requests fail.
-export set_red : &Sim -> &str -> u32 -> ()
+pub set_red : &Sim -> &str -> u32 -> ()
 set_red sim name n =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  if repo_index (&g) (&id_of name) is Some i
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  | repo_index (&g) (&id_of name) is Some i =
     g.repos[i].red := n
   ()
 
 -- A maintainer closes the repository's newest open pull request unmerged.
-export close_pull : &Sim -> &str -> ()
+pub close_pull : &Sim -> &str -> ()
 close_pull sim name =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  at = repo_index (&g) (&id_of name)
-  if at is Some i
-    open = g.repos[i].pulls.iter () |> .rposition (\p -> p.state == PullState::Open)
-    if open is Some k
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  at    = repo_index (&g) $ &id_of name
+  | at is Some i =
+    open = g.repos[i].pulls.iter ().rposition (\p -> p.state == PullState::Open)
+    | open is Some k =
       g.repos[i].pulls[k].state := PullState::Closed
   ()
 
-export set_archived : &Sim -> &str -> ()
+pub set_archived : &Sim -> &str -> ()
 set_archived sim name =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  if repo_index (&g) (&id_of name) is Some i
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  | repo_index (&g) (&id_of name) is Some i =
     g.repos[i].archived := true
   ()
 
-export set_maintainers_merge : &Sim -> bool -> ()
+pub set_maintainers_merge : &Sim -> bool -> ()
 set_maintainers_merge sim on =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
   g.maintainers_merge := on
   ()
 
-export publish : &Sim -> &str -> &str -> &str -> ()
+pub publish : &Sim -> &str -> &str -> &str -> ()
 publish sim registry package version =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  if Version::parse version is Ok v
-    g.published.push ((crate::model::package_key registry package, v))
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  | Version::parse version is Ok v = g.published.push (crate::model::package_key registry package, v)
   ()
 
 -- The next `n` calls of `op` fail transiently.
-export fault : &Sim -> &str -> u32 -> ()
+pub fault : &Sim -> &str -> u32 -> ()
 fault sim op n =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  g.faults.push ((op.to_string (), n))
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  g.faults.push (op.to_string (), n)
   ()
 
 -- The next call of `op` is rate limited for `secs`.
-export limit : &Sim -> &str -> u64 -> ()
+pub limit : &Sim -> &str -> u64 -> ()
 limit sim op secs =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  g.limits.push ((op.to_string (), secs))
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  g.limits.push (op.to_string (), secs)
   ()
 
 -- A Cargo.toml for crate `name` with git dependencies on other repositories
 -- (`owner/name`, tag), each named after its repository.
-export cargo_toml : &str -> Vec<(String, String)> -> String
+pub cargo_toml : &str -> Vec (String, String) -> String
 cargo_toml name deps =
-  lines = deps.iter () |> .map (\d -> dep_line (&d.0) (&d.1)) |> .collect : Vec<String>
-  "[package]\nname = \"#{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n#{lines.join "\n"}\n"
+  lines = (deps.iter ().map (\d -> dep_line (&d.0) $ &d.1)).collect () : Vec String
+  "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n{lines.join "\n"}\n"
 
 dep_line : &str -> &str -> String
 dep_line repo tag =
-  short = repo.rsplit '/' |> .next |> .unwrap_or repo
-  "#{short} = { git = \"https://github.com/#{repo}\", tag = \"#{tag}\" }"
+  short = (repo.rsplit '/').next ().unwrap_or repo
+  "{short} = {{ git = \"https://github.com/{repo}\", tag = \"{tag}\" }}"
 
 -- The text of `path` at the head of the default branch.
-export head_file : &Sim -> &str -> &str -> Option<String>
+pub head_file : &Sim -> &str -> &str -> Option String
 head_file sim name path =
-  st = state_of sim
-  i = (repo_index (&st) (&id_of name))?
-  head = (st.repos[i].commits.last ())?
-  head.files.iter () |> .find (\f -> f.0 == path) |> .map (\f -> f.1.clone ())
+  st   = state_of sim
+  i    = (repo_index (&st) $ &id_of name)?
+  head = st.repos[i].commits.last ()?
+  (head.files.iter ().find (\f -> f.0 == path)).map (\f -> f.1.clone ())
 
 -- The text of `path` at the head of equilibrium's branch (the pull
 -- request's head, in the repository itself).
-export branch_file : &Sim -> &str -> &str -> Option<String>
+pub branch_file : &Sim -> &str -> &str -> Option String
 branch_file sim name path =
-  st = state_of sim
-  i = (repo_index (&st) (&id_of name))?
+  st   = state_of sim
+  i    = (repo_index (&st) $ &id_of name)?
   head = (branch_of (&st.repos[i]) BRANCH)?
-  head.files.iter () |> .find (\f -> f.0 == path) |> .map (\f -> f.1.clone ())
+  (head.files.iter ().find (\f -> f.0 == path)).map (\f -> f.1.clone ())
 
 -- Every mutation performed, in order ("op owner/name detail").
-export log_of : &Sim -> Vec<String>
+pub log_of : &Sim -> Vec String
 log_of sim = (state_of sim).log
 
 -- ------------------------------------------------------------ faults
 
 -- A planned failure of `op`, if one is due (and spent by this call).
-due : &mut State -> &str -> Option<EqError>
+due : &mut State -> &str -> Option EqError
 due st op =
   st.calls.push (op.to_string ())
-  at = st.limits.iter () |> .position (\l -> l.0 == op)
-  if at is Some i
+  at = st.limits.iter ().position (\l -> l.0 == op)
+  | at is Some i =
     secs = st.limits[i].1
     st.limits.remove i
-    Some (EqError::RateLimited secs ("API rate limit exceeded (#{op})"))
-  else
-    transient_due st op
+    Some $ EqError::RateLimited secs "API rate limit exceeded ({op})"
+  | _            = transient_due st op
 
-transient_due : &mut State -> &str -> Option<EqError>
+transient_due : &mut State -> &str -> Option EqError
 transient_due st op =
-  at = st.faults.iter () |> .position (\f -> f.0 == op && f.1 > 0)
-  if at is Some i
-    st.faults[i].1 := st.faults[i].1 - 1
-    Some (EqError::Transient ("gh api: HTTP 502: Bad Gateway (#{op})"))
-  else
-    None
+  at = st.faults.iter ().position (\f -> f.0 == op && f.1 > 0)
+  | at is Some i =
+    st.faults[i].1 -= 1
+    Some $ EqError::Transient "gh api: HTTP 502: Bad Gateway ({op})"
+  | _            = None
 
 -- Runs `f` on the state unless a fault is due for `op`.
-on : given <A: Send + 'static> &Sim -> &str -> (impl FnOnce (&mut State) -> Result<A, EqError>) -> Result<A, EqError>
+on : given <A: Send + 'static> &Sim -> &str -> (impl FnOnce(&mut State) -> Result A EqError) -> Result A EqError
 on sim op f =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  case due (&mut g) op of
-    Some e -> Err e
-    None -> f (&mut g)
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  | due (&mut g) op is Some e = Err e
+  | due (&mut g) op is None   = f $ &mut g
 
 missing : &RepoId -> EqError
-missing r = EqError::Repo ("GitHub: HTTP 404: Not Found (repos/#{shown r})")
+missing r = EqError::Repo "GitHub: HTTP 404: Not Found (repos/{shown r})"
 
-found : &State -> &RepoId -> Result<usize, EqError>
-found st r = repo_index st r |> .ok_or_else (\-> missing r)
+found : &State -> &RepoId -> Result usize EqError
+found st r = (repo_index st r).ok_or_else (\-> missing r)
 
 -- ------------------------------------------------------------ reading
 
 head_of : &SimRepo -> SimCommit
-head_of r = r.commits.last () |> .cloned () |> .unwrap_or (SimCommit { oid = String::new (), headline = String::new (), body = String::new (), files = Vec::new () })
+head_of r = r.commits.last ().cloned ().unwrap_or (SimCommit {
+  oid = String::new (),
+  headline = String::new (),
+  body = String::new (),
+  files = Vec::new (),
+})
 
-branch_of : &SimRepo -> &str -> Option<SimCommit>
-branch_of r name = r.branches.iter () |> .find (\b -> b.0 == name) |> .map (\b -> b.1.clone ())
+branch_of : &SimRepo -> &str -> Option SimCommit
+branch_of r name = (r.branches.iter ().find (\b -> b.0 == name)).map (\b -> b.1.clone ())
 
-newest_release_commit : &SimRepo -> Option<String>
-newest_release_commit r = r.releases.iter () |> .max_by (\a b -> a.version.cmp (&b.version)) |> .map (\x -> x.commit.clone ())
+newest_release_commit : &SimRepo -> Option String
+newest_release_commit r = (r.releases.iter ().max_by (\a b -> a.version.cmp (&b.version))).map (\x -> x.commit.clone ())
 
 -- The default branch, newest first, back to the newest release (exclusive).
-history_of : &SimRepo -> Vec<Commit>
+history_of : &SimRepo -> Vec Commit
 history_of r =
-  stop = newest_release_commit r
+  stop    = newest_release_commit r
   mut out = Vec::new ()
-  for c in r.commits.iter () |> .rev ()
-    if Some (c.oid.clone ()) == stop || out.len () >= 50
+  mut it = r.commits.iter ().rev ().into_iter ()
+  loop
+    Some c = it.next () else break
+    | Some (c.oid.clone ()) == stop || out.len () >= 50 =
       break
-    out.push (Commit { oid = c.oid.clone (), headline = c.headline.clone (), body = c.body.clone () })
+    out.push (Commit {
+      oid = c.oid.clone (),
+      headline = c.headline.clone (),
+      body = c.body.clone (),
+    })
   out
 
 -- The commit at the head of a pull request's head branch.
-pull_head : &State -> &SimPull -> Option<String>
+pull_head : &State -> &SimPull -> Option String
 pull_head st p =
-  case &p.merged_head of
-    Some h -> Some (h.clone ())
-    None -> head_branch_oid st p
+  | &p.merged_head is Some h = Some $ h.clone ()
+  | &p.merged_head is None   = head_branch_oid st p
 
-head_branch_oid : &State -> &SimPull -> Option<String>
+head_branch_oid : &State -> &SimPull -> Option String
 head_branch_oid st p =
-  i = (repo_index st (&p.head_repo))?
-  branch_of (&st.repos[i]) (&p.head_branch) |> .map (\c -> c.oid)
+  i = (repo_index st $ &p.head_repo)?
+  (branch_of (&st.repos[i]) $ &p.head_branch).map (\c -> c.oid)
 
 ci_at : &SimPull -> &str -> Ci
-ci_at p sha = p.ci.iter () |> .find (\c -> c.0 == sha) |> .map (\c -> c.1) |> .unwrap_or Ci::Running
+ci_at p sha = ((p.ci.iter ().find (\c -> c.0 == sha)).map (\c -> c.1)).unwrap_or Ci::Running
 
 pull_of : &State -> &SimRepo -> &SimPull -> Pull
 pull_of st r p =
-  sha = pull_head st p |> .unwrap_or_default
-  ci = ci_at p (&sha)
-  failing = if ci == Ci::Failing
-    .to_vec ([Check { name = .to_string "test", url = "https://github.com/#{shown (&r.repo)}/actions/runs/1", job = Some 1 }])
-  else
-    Vec::new ()
-  Pull { number = p.number, node = node_of (&r.repo) p.number, url = "https://github.com/#{shown (&r.repo)}/pull/#{p.number}", state = p.state, head_owner = p.head_repo.owner.clone (), head_sha = sha, body = p.body.clone (), marker = None, ci, failing, auto_merge = p.auto_merge, labels = p.labels.clone (), merge_commit = p.merge_commit.clone () }
+  sha = (pull_head st p).unwrap_or_default ()
+  ci  = ci_at p $ &sha
+  failing =
+    | ci == Ci::Failing = [Check {
+      name = "test".to_string (),
+      url = "https://github.com/{shown (&r.repo)}/actions/runs/1",
+      job = Some 1,
+    }].to_vec ()
+    | _                 = Vec::new ()
+  Pull {
+    number = p.number,
+    node = node_of (&r.repo) p.number,
+    url = "https://github.com/{shown (&r.repo)}/pull/{p.number}",
+    state = p.state,
+    head_owner = p.head_repo.owner.clone (),
+    head_sha = sha,
+    body = p.body.clone (),
+    marker = None,
+    ci,
+    failing,
+    auto_merge = p.auto_merge,
+    labels = p.labels.clone (),
+    merge_commit = p.merge_commit.clone (),
+  }
 
 node_of : &RepoId -> u64 -> String
-node_of r n = "PR_#{r.owner}_#{r.name}_#{n}"
+node_of r n = "PR_{r.owner}_{r.name}_{n}"
 
-issue_of : &SimRepo -> Option<Issue>
-issue_of r = r.issues.iter () |> .rev () |> .find (\i -> i.open && (i.labels.iter () |> .any (\l -> l == "equilibrium"))) |> .map (\i -> Issue { number = i.number, url = "https://github.com/#{shown (&r.repo)}/issues/#{i.number}", body = i.body.clone () })
+issue_of : &SimRepo -> Option Issue
+issue_of r = (r.issues.iter ().rev ().find (\i -> i.open && i.labels.iter ().any (\l -> l == "equilibrium"))).map (\i -> Issue {
+  number = i.number,
+  url = "https://github.com/{shown (&r.repo)}/issues/{i.number}",
+  body = i.body.clone (),
+})
 
 snapshot_in : &State -> &SimRepo -> &[String] -> Snapshot
 snapshot_in st r paths =
-  head = head_of r
-  mut pulls = r.pulls.iter () |> .filter (\p -> p.head_branch == BRANCH) |> .map (\p -> pull_of st r p) |> .collect : Vec<Pull>
+  head      = head_of r
+  mut pulls = ((r.pulls.iter ().filter (\p -> p.head_branch == BRANCH)).map (\p -> pull_of st r p)).collect () : Vec Pull
   pulls.reverse ()
-  Snapshot { repo = r.repo.clone (), permission = r.permission, archived = r.archived, default_branch = r.default_branch.clone (), head = head.oid.clone (), files = read_files (&head.files) paths, releases = r.releases.clone (), history = history_of r, branch = branch_of r BRANCH |> .map (\c -> c.oid), pulls, issue = issue_of r }
+  Snapshot {
+    repo = r.repo.clone (),
+    permission = r.permission,
+    archived = r.archived,
+    default_branch = r.default_branch.clone (),
+    head = head.oid.clone (),
+    files = read_files (&head.files) paths,
+    releases = r.releases.clone (),
+    history = history_of r,
+    branch = (branch_of r BRANCH).map (\c -> c.oid),
+    pulls,
+    issue = issue_of r,
+  }
 
 -- What a snapshot reads, as the live forge does: the root manifests and lock
 -- files, and `paths`.
-read_files : &[(String, String)] -> &[String] -> Vec<(String, String)>
-read_files all paths = all.iter () |> .filter (\f -> crate::eco::ROOT_FILES.contains (&f.0.as_str ()) || paths.contains (&f.0)) |> .cloned () |> .collect
+read_files : &[(String, String)] -> &[String] -> Vec (String, String)
+read_files all paths = (all.iter ().filter (\f -> crate::eco::ROOT_FILES.contains (&f.0.as_str ()) || paths.contains (&f.0))).cloned ().collect ()
 
-snapshot_now : &mut State -> RepoId -> Vec<String> -> Result<Snapshot, EqError>
+snapshot_now : &mut State -> RepoId -> Vec String -> Result Snapshot EqError
 snapshot_now st r paths =
-  i = (found st (&r))?
-  Ok (snapshot_in st (&st.repos[i]) (&paths))
+  i = (found st $ &r)?
+  Ok $ snapshot_in st (&st.repos[i]) $ &paths
 
 instance ForgeRead Sim
-  viewer : &self -> Effect<String, EqError, HNil>
-  viewer self =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "viewer" (\st -> Ok (st.viewer.clone ()))))
+  viewer : &Self -> Effect String EqError HNil
+  viewer it =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "viewer" $ \st -> Ok $ st.viewer.clone ()
 
-  snapshot : &self -> RepoId -> Vec<String> -> Effect<Snapshot, EqError, HNil>
-  snapshot self r paths =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "snapshot" (move \st -> snapshot_now st r paths)))
+  snapshot : &Self -> RepoId -> Vec String -> Effect Snapshot EqError HNil
+  snapshot it r paths =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "snapshot" $ move \st -> snapshot_now st r paths
 
-  log_tail : &self -> RepoId -> u64 -> Effect<String, EqError, HNil>
-  log_tail self _r _job = succeed (.to_string "error[E0425]: cannot find value `x` in this scope\ntest result: FAILED")
+  log_tail : &Self -> RepoId -> u64 -> Effect String EqError HNil
+  log_tail it _r _job = succeed $ "error[E0425]: cannot find value `x` in this scope\ntest result: FAILED".to_string ()
 
-  contents : &self -> RepoId -> Vec<String> -> Vec<String> -> Effect<crate::caps::Contents, EqError, HNil>
-  contents self r dirs files =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "contents" (move \st -> contents_in st r dirs files)))
+  contents : &Self -> RepoId -> Vec String -> Vec String -> Effect crate::caps::Contents EqError HNil
+  contents it r dirs files =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "contents" $ move \st -> contents_in st r dirs files
 
 -- The subdirectories of `dirs` and the texts of `files`, at the head.
-contents_in : &mut State -> RepoId -> Vec<String> -> Vec<String> -> Result<crate::caps::Contents, EqError>
+contents_in : &mut State -> RepoId -> Vec String -> Vec String -> Result crate::caps::Contents EqError
 contents_in st r dirs files =
-  i = (found st (&r))?
-  head = head_of (&st.repos[i])
-  listed = dirs.iter () |> .map (\d -> (d.clone (), subdirs_in (&head.files) d)) |> .collect
-  texts = head.files.iter () |> .filter (\f -> files.contains (&f.0)) |> .cloned () |> .collect
-  Ok (crate::caps::Contents { dirs = listed, files = texts })
+  i      = (found st $ &r)?
+  head   = head_of $ &st.repos[i]
+  listed = (dirs.iter ().map (\d -> (d.clone (), subdirs_in (&head.files) d))).collect ()
+  texts  = (head.files.iter ().filter (\f -> files.contains (&f.0))).cloned ().collect ()
+  Ok (crate::caps::Contents {
+    dirs = listed,
+    files = texts,
+  })
 
-subdirs_in : &[(String, String)] -> &str -> Vec<String>
+subdirs_in : &[(String, String)] -> &str -> Vec String
 subdirs_in files dir =
-  prefix = if dir.is_empty ()
-    String::new ()
-  else
-    "#{dir}/"
-  mut out : Vec<String> = Vec::new ()
-  for f in files
-    if f.0.starts_with (prefix.as_str ())
-      rest = &f.0[prefix.len () .. f.0.len ()]
-      if rest.split_once '/' is Some parts
+  prefix =
+    | dir.is_empty () = String::new ()
+    | _               = "{dir}/"
+  mut out : Vec String = Vec::new ()
+  mut it = files.into_iter ()
+  loop
+    Some f = it.next () else break
+    | f.0.starts_with (prefix.as_str ()) =
+      rest = &f.0[prefix.len ()..f.0.len ()]
+      | rest.split_once '/' is Some parts =
         name = parts.0.to_string ()
-        if !(out.contains (&name))
-          out.push name
+        | !(out.contains (&name)) = out.push name
   out.sort ()
   out
 
@@ -399,81 +486,107 @@ logged st line =
   st.log.push line
   ()
 
-label_in : &mut State -> RepoId -> String -> Result<(), EqError>
+label_in : &mut State -> RepoId -> String -> Result () EqError
 label_in st r name =
-  i = (found st (&r))?
-  if !(st.repos[i].labels.contains (&name))
+  i = (found st $ &r)?
+  | !(st.repos[i].labels.contains (&name)) =
     st.repos[i].labels.push (name.clone ())
-    logged st ("label #{shown (&r)} #{name}")
+    logged st "label {shown (&r)} {name}"
   Ok ()
 
-issue_in : &mut State -> RepoId -> Option<u64> -> String -> String -> Result<Issue, EqError>
+issue_in : &mut State -> RepoId -> Option u64 -> String -> String -> Result Issue EqError
 issue_in st r existing title body =
-  i = (found st (&r))?
-  n = case existing of
-    Some n -> n
-    None -> st.repos[i].next_number
-  if existing.is_none ()
+  i = (found st $ &r)?
+  n =
+    | existing is Some n = n
+    | existing is None   = st.repos[i].next_number
+  | existing.is_none () =
     st.repos[i].next_number := n + 1
-    st.repos[i].issues.push (SimIssue { number = n, title, body = body.clone (), open = true, labels = .to_vec ([.to_string "equilibrium"]) })
-    logged st ("issue #{shown (&r)} ##{n}")
-  else
-    refresh_issue st i n body
-  Ok (Issue { number = n, url = "https://github.com/#{shown (&r)}/issues/#{n}", body = String::new () })
+    st.repos[i].issues.push (SimIssue {
+      number = n,
+      title,
+      body = body.clone (),
+      open = true,
+      labels = ["equilibrium".to_string ()].to_vec (),
+    })
+    logged st "issue {shown (&r)} #{n}"
+  | _                   = refresh_issue st i n body
+  Ok (Issue {
+    number = n,
+    url = "https://github.com/{shown (&r)}/issues/{n}",
+    body = String::new (),
+  })
 
 refresh_issue : &mut State -> usize -> u64 -> String -> ()
 refresh_issue st i n body =
-  at = st.repos[i].issues.iter () |> .position (\x -> x.number == n)
-  if at is Some k
+  at = st.repos[i].issues.iter ().position (\x -> x.number == n)
+  | at is Some k =
     st.repos[i].issues[k].body := body
   ()
 
 -- `owner:branch` or `branch` → the head repository and branch.
 head_parts : &RepoId -> &str -> (RepoId, String)
 head_parts base head =
-  case head.split_once ':' of
-    Some pair -> (repo_id pair.0 (&base.name), pair.1.to_string ())
-    None -> (base.clone (), head.to_string ())
+  | head.split_once ':' is Some pair = (repo_id pair.0 (&base.name), pair.1.to_string ())
+  | head.split_once ':' is None      = (base.clone (), head.to_string ())
 
-pull_in : &mut State -> RepoId -> PullDraft -> Result<Opened, EqError>
+pull_in : &mut State -> RepoId -> PullDraft -> Result Opened EqError
 pull_in st r d =
-  i = (found st (&r))?
-  (head_repo, head_branch) = head_parts (&r) (&d.head)
-  open = st.repos[i].pulls.iter () |> .position (\p -> p.state == PullState::Open && p.head_repo == head_repo && p.head_branch == head_branch)
-  k = case d.existing |> .and_then (\n -> st.repos[i].pulls.iter () |> .position (\p -> p.number == n)) |> .or open of
-    Some k -> k
-    None -> created st i head_repo head_branch (&d)
+  i = (found st $ &r)?
+  (head_repo, head_branch) = head_parts (&r) $ &d.head
+  open = st.repos[i].pulls.iter ().position (\p -> p.state == PullState::Open && p.head_repo == head_repo && p.head_branch == head_branch)
+  k =
+    | (d.existing.and_then (\n -> st.repos[i].pulls.iter ().position (\p -> p.number == n))).or open is Some k = k
+    | (d.existing.and_then (\n -> st.repos[i].pulls.iter ().position (\p -> p.number == n))).or open is None   = created st i head_repo head_branch $ &d
   st.repos[i].pulls[k].title := d.title.clone ()
   st.repos[i].pulls[k].body := d.body.clone ()
   n = st.repos[i].pulls[k].number
-  Ok (Opened { number = n, node = node_of (&r) n, url = "https://github.com/#{shown (&r)}/pull/#{n}" })
+  Ok (Opened {
+    number = n,
+    node = node_of (&r) n,
+    url = "https://github.com/{shown (&r)}/pull/{n}",
+  })
 
 created : &mut State -> usize -> RepoId -> String -> &PullDraft -> usize
 created st i head_repo head_branch d =
   n = st.repos[i].next_number
   st.repos[i].next_number := n + 1
-  st.repos[i].pulls.push (SimPull { number = n, state = PullState::Open, head_repo, head_branch, base = d.base.clone (), title = d.title.clone (), body = d.body.clone (), ci = Vec::new (), auto_merge = false, labels = Vec::new (), merged_head = None, merge_commit = None })
-  line = "pull #{shown (&st.repos[i].repo)} ##{n}"
+  st.repos[i].pulls.push (SimPull {
+    number = n,
+    state = PullState::Open,
+    head_repo,
+    head_branch,
+    base = d.base.clone (),
+    title = d.title.clone (),
+    body = d.body.clone (),
+    ci = Vec::new (),
+    auto_merge = false,
+    labels = Vec::new (),
+    merged_head = None,
+    merge_commit = None,
+  })
+  line = "pull {shown (&st.repos[i].repo)} #{n}"
   logged st line
   st.repos[i].pulls.len () - 1
 
-labels_in : &mut State -> RepoId -> u64 -> Vec<String> -> Result<(), EqError>
+labels_in : &mut State -> RepoId -> u64 -> Vec String -> Result () EqError
 labels_in st r n labels =
-  i = (found st (&r))?
-  at = st.repos[i].pulls.iter () |> .position (\p -> p.number == n)
-  if at is Some k
-    for l in labels.iter ()
-      if !(st.repos[i].pulls[k].labels.contains l)
-        st.repos[i].pulls[k].labels.push (l.clone ())
-  logged st ("labels #{shown (&r)} ##{n} #{labels.join ","}")
+  i  = (found st $ &r)?
+  at = st.repos[i].pulls.iter ().position (\p -> p.number == n)
+  | at is Some k =
+    mut it = labels.iter ().into_iter ()
+    loop
+      Some l = it.next () else break
+      | !(st.repos[i].pulls[k].labels.contains l) = st.repos[i].pulls[k].labels.push (l.clone ())
+  logged st "labels {shown (&r)} #{n} {labels.join ","}"
   Ok ()
 
-body_in : &mut State -> RepoId -> u64 -> String -> Result<(), EqError>
+body_in : &mut State -> RepoId -> u64 -> String -> Result () EqError
 body_in st r n body =
-  i = (found st (&r))?
-  k = (st.repos[i].pulls.iter () |> .position (\p -> p.number == n) |> .ok_or_else (\-> missing (&r)))?
+  i = (found st $ &r)?
+  k = ((st.repos[i].pulls.iter ().position (\p -> p.number == n)).ok_or_else (\-> missing $ &r))?
   st.repos[i].pulls[k].body := body
-  logged st ("body #{shown (&r)} ##{n}")
+  logged st "body {shown (&r)} #{n}"
   Ok ()
 
 -- Every repository of the sim requires its checks, as GitHub does it: a pull
@@ -481,24 +594,23 @@ body_in st r n body =
 -- it. The live forge takes that refusal as success and leaves the pull
 -- request open, never merged from here (GH-314), so the sim does the same:
 -- nothing armed, the refusal logged.
-arm_in : &mut State -> RepoId -> String -> Result<(), EqError>
+arm_in : &mut State -> RepoId -> String -> Result () EqError
 arm_in st r node =
-  i = (found st (&r))?
-  k = (st.repos[i].pulls.iter () |> .position (\p -> node_of (&r) p.number == node) |> .ok_or_else (\-> missing (&r)))?
-  p = st.repos[i].pulls[k].clone ()
-  sha = head_branch_oid st (&p) |> .unwrap_or_default
-  if ci_at (&p) (&sha) == Ci::Passing
-    logged st ("refuse arm #{shown (&r)} ##{p.number} (clean)")
-  else
+  i   = (found st $ &r)?
+  k   = ((st.repos[i].pulls.iter ().position (\p -> node_of (&r) p.number == node)).ok_or_else (\-> missing $ &r))?
+  p   = st.repos[i].pulls[k].clone ()
+  sha = (head_branch_oid st $ &p).unwrap_or_default ()
+  | ci_at (&p) (&sha) == Ci::Passing = logged st "refuse arm {shown (&r)} #{p.number} (clean)"
+  | _                                =
     st.repos[i].pulls[k].auto_merge := true
-    logged st ("arm #{shown (&r)} ##{p.number}")
+    logged st "arm {shown (&r)} #{p.number}"
   Ok ()
 
-fork_in : &mut State -> RepoId -> Result<RepoId, EqError>
+fork_in : &mut State -> RepoId -> Result RepoId EqError
 fork_in st r =
-  i = (found st (&r))?
+  i    = (found st $ &r)?
   mine = repo_id (&st.viewer) (&r.name)
-  if repo_index st (&mine) |> .is_none ()
+  | (repo_index st $ &mine).is_none () =
     mut copy = st.repos[i].clone ()
     copy.repo := mine.clone ()
     copy.permission := Permission::Admin
@@ -506,243 +618,268 @@ fork_in st r =
     copy.issues := Vec::new ()
     copy.branches := Vec::new ()
     st.repos.push copy
-    logged st ("fork #{shown (&r)} #{shown (&mine)}")
+    logged st "fork {shown (&r)} {shown (&mine)}"
   Ok mine
 
-release_in : &mut State -> RepoId -> String -> String -> Result<(), EqError>
+release_in : &mut State -> RepoId -> String -> String -> Result () EqError
 release_in st r tag commit =
-  i = (found st (&r))?
-  exists = st.repos[i].releases.iter () |> .any (\x -> x.tag == tag)
-  if !exists
-    if parse_version (&tag) is Some version
-      st.repos[i].releases.push (Release { tag = tag.clone (), version, commit })
-      logged st ("release #{shown (&r)} #{tag}")
+  i      = (found st $ &r)?
+  exists = st.repos[i].releases.iter ().any (\x -> x.tag == tag)
+  | !exists =
+    | parse_version (&tag) is Some version =
+      st.repos[i].releases.push (Release {
+        tag = tag.clone (),
+        version,
+        commit,
+      })
+      logged st "release {shown (&r)} {tag}"
   Ok ()
 
 instance ForgeWrite Sim
-  ensure_label : &self -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
-  ensure_label self r name _colour _description =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "ensure_label" (move \st -> label_in st r name)))
+  ensure_label : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  ensure_label it r name _colour _description =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "ensure_label" $ move \st -> label_in st r name
 
-  ensure_issue : &self -> RepoId -> Option<u64> -> String -> String -> Effect<Issue, EqError, HNil>
-  ensure_issue self r existing title body =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "ensure_issue" (move \st -> issue_in st r existing title body)))
+  ensure_issue : &Self -> RepoId -> Option u64 -> String -> String -> Effect Issue EqError HNil
+  ensure_issue it r existing title body =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "ensure_issue" $ move \st -> issue_in st r existing title body
 
-  ensure_pull : &self -> RepoId -> PullDraft -> Effect<Opened, EqError, HNil>
-  ensure_pull self r d =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "ensure_pull" (move \st -> pull_in st r d)))
+  ensure_pull : &Self -> RepoId -> PullDraft -> Effect Opened EqError HNil
+  ensure_pull it r d =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "ensure_pull" $ move \st -> pull_in st r d
 
-  add_labels : &self -> RepoId -> u64 -> Vec<String> -> Effect<(), EqError, HNil>
-  add_labels self r n labels =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "add_labels" (move \st -> labels_in st r n labels)))
+  add_labels : &Self -> RepoId -> u64 -> Vec String -> Effect () EqError HNil
+  add_labels it r n labels =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "add_labels" $ move \st -> labels_in st r n labels
 
-  edit_body : &self -> RepoId -> u64 -> String -> Effect<(), EqError, HNil>
-  edit_body self r n body =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "edit_body" (move \st -> body_in st r n body)))
+  edit_body : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
+  edit_body it r n body =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "edit_body" $ move \st -> body_in st r n body
 
-  arm_merge : &self -> RepoId -> String -> Effect<(), EqError, HNil>
-  arm_merge self r node =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "arm_merge" (move \st -> arm_in st r node)))
+  arm_merge : &Self -> RepoId -> String -> Effect () EqError HNil
+  arm_merge it r node =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "arm_merge" $ move \st -> arm_in st r node
 
-  fork : &self -> RepoId -> Effect<RepoId, EqError, HNil>
-  fork self r =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "fork" (move \st -> fork_in st r)))
+  fork : &Self -> RepoId -> Effect RepoId EqError HNil
+  fork it r =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "fork" $ move \st -> fork_in st r
 
-  release : &self -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
-  release self r tag commit _notes =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "release" (move \st -> release_in st r tag commit)))
+  release : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  release it r tag commit _notes =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "release" $ move \st -> release_in st r tag commit
 
 -- ------------------------------------------------------------ git
 
 rust """
   /// Every file under `dir` (relative path, text), sorted; `.git` skipped.
-  fn files_in(dir: &str) -> Result<Vec<(String, String)>, String> {
-      fn walk(root: &std::path::Path, at: &std::path::Path, out: &mut Vec<(String, String)>) -> Result<(), String> {
-          let entries = std::fs::read_dir(at).map_err(|e| format!("reading {}: {e}", at.display()))?;
-          for entry in entries {
+  fn files_in(dir: &str) -> Result<Vec<(String, String)>, String> {{
+      fn walk(root: &std::path::Path, at: &std::path::Path, out: &mut Vec<(String, String)>) -> Result<(), String> {{
+          let entries = std::fs::read_dir(at).map_err(|e| format!("reading {{}}: {{e}}", at.display()))?;
+          for entry in entries {{
               let path = entry.map_err(|e| e.to_string())?.path();
-              if path.file_name().is_some_and(|n| n == ".git") {
+              if path.file_name().is_some_and(|n| n == ".git") {{
                   continue;
-              }
-              if path.is_dir() {
+              }}
+              if path.is_dir() {{
                   walk(root, &path, out)?;
-              } else {
+              }} else {{
                   let rel = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().into_owned();
-                  let text = std::fs::read_to_string(&path).map_err(|e| format!("reading {rel}: {e}"))?;
+                  let text = std::fs::read_to_string(&path).map_err(|e| format!("reading {{rel}}: {{e}}"))?;
                   out.push((rel, text));
-              }
-          }
+              }}
+          }}
           Ok(())
-      }
+      }}
       let mut out = Vec::new();
       let root = std::path::Path::new(dir);
       walk(root, root, &mut out)?;
       out.sort();
       Ok(out)
-  }
+  }}
 
   /// Writes `files` under `dir` (which must not exist yet).
-  fn write_files(dir: &str, files: &[(String, String)]) -> Result<(), String> {
-      if std::path::Path::new(dir).exists() {
-          return Err(format!("{dir} exists"));
-      }
-      for (path, text) in files {
+  fn write_files(dir: &str, files: &[(String, String)]) -> Result<(), String> {{
+      if std::path::Path::new(dir).exists() {{
+          return Err(format!("{{dir}} exists"));
+      }}
+      for (path, text) in files {{
           let full = std::path::Path::new(dir).join(path);
-          if let Some(parent) = full.parent() {
+          if let Some(parent) = full.parent() {{
               std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-          }
-          std::fs::write(&full, text).map_err(|e| format!("writing {}: {e}", full.display()))?;
-      }
+          }}
+          std::fs::write(&full, text).map_err(|e| format!("writing {{}}: {{e}}", full.display()))?;
+      }}
       std::fs::create_dir_all(dir).map_err(|e| e.to_string())
-  }
+  }}
 """
 
 -- The commit `rev` names in a repository: a commit id or a branch.
-resolved : &SimRepo -> &str -> Option<SimCommit>
+resolved : &SimRepo -> &str -> Option SimCommit
 resolved r rev =
-  by_oid = r.commits.iter () |> .find (\c -> c.oid == rev) |> .cloned ()
-  by_branch = r.branches.iter () |> .find (\b -> b.0 == rev || b.1.oid == rev) |> .map (\b -> b.1.clone ())
-  by_oid |> .or by_branch |> .or (default_head r rev)
+  by_oid    = (r.commits.iter ().find (\c -> c.oid == rev)).cloned ()
+  by_branch = (r.branches.iter ().find (\b -> b.0 == rev || b.1.oid == rev)).map (\b -> b.1.clone ())
+  (by_oid.or by_branch).or (default_head r rev)
 
-default_head : &SimRepo -> &str -> Option<SimCommit>
+default_head : &SimRepo -> &str -> Option SimCommit
 default_head r rev =
-  if rev == r.default_branch
-    r.commits.last () |> .cloned ()
-  else
-    None
+  | rev == r.default_branch = r.commits.last ().cloned ()
+  | _                       = None
 
-checkout_in : &mut State -> RepoId -> String -> String -> Result<(), EqError>
+checkout_in : &mut State -> RepoId -> String -> String -> Result () EqError
 checkout_in st r rev dir =
-  i = (found st (&r))?
-  base = (resolved (&st.repos[i]) (&rev) |> .ok_or_else (\-> EqError::Repo ("git: no commit #{rev} in #{shown (&r)}")))?
-  (write_files (&dir) (&base.files) |> .map_err (\e -> EqError::Command ("git worktree add: #{e}")))?
-  st.worktrees.push (Worktree { dir, repo = r, base, commit = None })
+  i    = (found st $ &r)?
+  base = ((resolved (&st.repos[i]) $ &rev).ok_or_else (\-> EqError::Repo "git: no commit {rev} in {shown (&r)}"))?
+  ((write_files (&dir) (&base.files)).map_err (\e -> EqError::Command "git worktree add: {e}"))?
+  st.worktrees.push (Worktree {
+    dir,
+    repo = r,
+    base,
+    commit = None,
+  })
   Ok ()
 
-worktree_at : &State -> &str -> Result<usize, EqError>
-worktree_at st dir = st.worktrees.iter () |> .position (\w -> w.dir == dir) |> .ok_or_else (\-> EqError::Command ("git: #{dir} is not a work tree"))
+worktree_at : &State -> &str -> Result usize EqError
+worktree_at st dir = (st.worktrees.iter ().position (\w -> w.dir == dir)).ok_or_else (\-> EqError::Command "git: {dir} is not a work tree")
 
-changes_in : &mut State -> String -> Result<Vec<Change>, EqError>
+changes_in : &mut State -> String -> Result (Vec Change) EqError
 changes_in st dir =
-  k = (worktree_at st (&dir))?
-  now = (files_in (&dir) |> .map_err (\e -> EqError::Command e))?
+  k    = (worktree_at st $ &dir)?
+  now  = ((files_in $ &dir).map_err (\e -> EqError::Command e))?
   base = st.worktrees[k].base.files.clone ()
-  Ok (diffed (&base) (&now))
+  Ok $ diffed (&base) $ &now
 
-diffed : &[(String, String)] -> &[(String, String)] -> Vec<Change>
+diffed : &[(String, String)] -> &[(String, String)] -> Vec Change
 diffed base now =
   mut out = Vec::new ()
-  for f in now
-    before = base.iter () |> .find (\b -> b.0 == f.0) |> .map (\b -> b.1.clone ())
-    if before.as_ref () != Some (&f.1)
-      out.push (Change { path = f.0.clone (), added = f.1.lines () |> .count () |> .try_into () |> .unwrap_or 0, removed = before |> .map (\b -> b.lines () |> .count ()) |> .unwrap_or 0 |> .try_into () |> .unwrap_or 0, binary = false })
-  for b in base
-    if !(now.iter () |> .any (\f -> f.0 == b.0))
-      out.push (Change { path = b.0.clone (), added = 0, removed = b.1.lines () |> .count () |> .try_into () |> .unwrap_or 0, binary = false })
+  mut it = now.into_iter ()
+  loop
+    Some f = it.next () else break
+    before = (base.iter ().find (\b -> b.0 == f.0)).map (\b -> b.1.clone ())
+    | before.as_ref () != Some (&f.1) = out.push (Change {
+      path = f.0.clone (),
+      added = f.1.lines ().count ().try_into ().unwrap_or 0,
+      removed = ((before.map (\b -> b.lines ().count ())).unwrap_or 0).try_into ().unwrap_or 0,
+      binary = false,
+    })
+  mut it = base.into_iter ()
+  loop
+    Some b = it.next () else break
+    | !(now.iter ().any (\f -> f.0 == b.0)) = out.push (Change {
+      path = b.0.clone (),
+      added = 0,
+      removed = b.1.lines ().count ().try_into ().unwrap_or 0,
+      binary = false,
+    })
   out
 
-commit_in : &mut State -> String -> String -> Result<Option<String>, EqError>
+commit_in : &mut State -> String -> String -> Result (Option String) EqError
 commit_in st dir message =
-  k = (worktree_at st (&dir))?
-  now = (files_in (&dir) |> .map_err (\e -> EqError::Command e))?
-  parent = st.worktrees[k].commit.clone () |> .unwrap_or (st.worktrees[k].base.clone ())
-  if now == parent.files
-    Ok None
-  else
-    oid = fresh_oid st
-    headline = message.lines () |> .next () |> .unwrap_or "" |> .to_string
-    st.worktrees[k].commit := Some (SimCommit { oid = oid.clone (), headline, body = message.clone (), files = now })
-    Ok (Some oid)
+  k      = (worktree_at st $ &dir)?
+  now    = ((files_in $ &dir).map_err (\e -> EqError::Command e))?
+  parent = st.worktrees[k].commit.clone ().unwrap_or (st.worktrees[k].base.clone ())
+  | now == parent.files = Ok None
+  | _                   =
+    oid      = fresh_oid st
+    headline = (message.lines ().next ().unwrap_or "").to_string ()
+    st.worktrees[k].commit := Some (SimCommit {
+      oid = oid.clone (),
+      headline,
+      body = message.clone (),
+      files = now,
+    })
+    Ok $ Some oid
 
-push_in : &mut State -> String -> RepoId -> String -> Lease -> Result<(), EqError>
+push_in : &mut State -> String -> RepoId -> String -> Lease -> Result () EqError
 push_in st dir remote branch lease =
-  k = (worktree_at st (&dir))?
-  head = st.worktrees[k].commit.clone () |> .unwrap_or (st.worktrees[k].base.clone ())
-  i = (found st (&remote))?
-  current = branch_of (&st.repos[i]) (&branch) |> .map (\c -> c.oid)
-  (leased (&lease) (&current) (&remote) (&branch))?
+  k       = (worktree_at st $ &dir)?
+  head    = st.worktrees[k].commit.clone ().unwrap_or (st.worktrees[k].base.clone ())
+  i       = (found st $ &remote)?
+  current = (branch_of (&st.repos[i]) $ &branch).map (\c -> c.oid)
+  (leased (&lease) (&current) (&remote) $ &branch)?
   st.repos[i].branches.retain (\b -> b.0 != branch)
-  st.repos[i].branches.push ((branch.clone (), head.clone ()))
-  logged st ("push #{shown (&remote)} #{branch} #{head.oid}")
+  st.repos[i].branches.push (branch.clone (), head.clone ())
+  logged st "push {shown (&remote)} {branch} {head.oid}"
   Ok ()
 
-leased : &Lease -> &Option<String> -> &RepoId -> &str -> Result<(), EqError>
+leased : &Lease -> &Option String -> &RepoId -> &str -> Result () EqError
 leased lease current remote branch =
-  ok = case lease of
-    Lease::Absent -> current.is_none ()
-    Lease::At sha -> current.as_ref () == Some sha
-    Lease::Anything -> true
-  if ok
-    Ok ()
-  else
-    Err (EqError::Conflict ("git push #{shown remote} #{branch}: stale info (the branch moved)"))
+  ok =
+    | lease is Lease::Absent   = current.is_none ()
+    | lease is Lease::At sha   = current.as_ref () == Some sha
+    | lease is Lease::Anything = true
+  | ok = Ok ()
+  | _  = Err $ EqError::Conflict "git push {shown remote} {branch}: stale info (the branch moved)"
 
-discard_in : &mut State -> String -> Result<(), EqError>
+discard_in : &mut State -> String -> Result () EqError
 discard_in st dir =
   st.worktrees.retain (\w -> w.dir != dir)
-  std::fs::remove_dir_all (&dir) |> .ok ()
+  (std::fs::remove_dir_all $ &dir).ok ()
   Ok ()
 
 instance Git Sim
-  checkout : &self -> RepoId -> String -> String -> Effect<(), EqError, HNil>
-  checkout self r rev dir =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "checkout" (move \st -> checkout_in st r rev dir)))
+  checkout : &Self -> RepoId -> String -> String -> Effect () EqError HNil
+  checkout it r rev dir =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "checkout" $ move \st -> checkout_in st r rev dir
 
-  changes : &self -> String -> Effect<Vec<Change>, EqError, HNil>
-  changes self dir =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "changes" (move \st -> changes_in st dir)))
+  changes : &Self -> String -> Effect (Vec Change) EqError HNil
+  changes it dir =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "changes" $ move \st -> changes_in st dir
 
-  commit : &self -> String -> String -> Effect<Option<String>, EqError, HNil>
-  commit self dir message =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "commit" (move \st -> commit_in st dir message)))
+  commit : &Self -> String -> String -> Effect (Option String) EqError HNil
+  commit it dir message =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "commit" $ move \st -> commit_in st dir message
 
-  push : &self -> String -> RepoId -> String -> Lease -> Effect<(), EqError, HNil>
-  push self dir remote branch lease =
-    sim = self.clone ()
-    suspend (move \-> lifted (on (&sim) "push" (move \st -> push_in st dir remote branch lease)))
+  push : &Self -> String -> RepoId -> String -> Lease -> Effect () EqError HNil
+  push it dir remote branch lease =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "push" $ move \st -> push_in st dir remote branch lease
 
-  discard : &self -> String -> Effect<(), Never, HNil>
-  discard self dir =
-    sim = self.clone ()
-    mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-    discard_in (&mut g) dir |> .ok ()
+  discard : &Self -> String -> Effect () Never HNil
+  discard it dir =
+    sim   = it.clone ()
+    mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+    (discard_in (&mut g) dir).ok ()
     succeed (())
 
 instance Registry Sim
-  newest : &self -> String -> String -> Effect<Option<Version>, EqError, HNil>
-  newest self registry package =
-    st = state_of self
+  newest : &Self -> String -> String -> Effect (Option Version) EqError HNil
+  newest it registry package =
+    st  = state_of it
     key = crate::model::package_key (&registry) (&package)
-    succeed (st.published.iter () |> .filter (\p -> p.0 == key) |> .map (\p -> p.1.clone ()) |> .max ())
+    succeed $ ((st.published.iter ().filter (\p -> p.0 == key)).map (\p -> p.1.clone ())).max ()
 
 -- ------------------------------------------------------------ between passes
 
 -- CI on every open pull request's new head; armed green pull requests merge;
 -- downstream maintainers merge green ones when they do.
-export tick : &Sim -> ()
+pub tick : &Sim -> ()
 tick sim =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  n = g.repos.len ()
-  for i in 0 .. n
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  n     = g.repos.len ()
+  mut it = (0..n).into_iter ()
+  loop
+    Some i = it.next () else break
     ticked (&mut g) i
   ()
 
 ticked : &mut State -> usize -> ()
 ticked st i =
   m = st.repos[i].pulls.len ()
-  for k in 0 .. m
-    if st.repos[i].pulls[k].state == PullState::Open
+  mut it = (0..m).into_iter ()
+  loop
+    Some k = it.next () else break
+    | st.repos[i].pulls[k].state == PullState::Open =
       ran_ci st i k
       maybe_merged st i k
   ()
@@ -750,184 +887,213 @@ ticked st i =
 ran_ci : &mut State -> usize -> usize -> ()
 ran_ci st i k =
   p = st.repos[i].pulls[k].clone ()
-  if head_branch_oid st (&p) is Some sha
-    if !(p.ci.iter () |> .any (\c -> c.0 == sha))
+  | head_branch_oid st (&p) is Some sha =
+    | !(p.ci.iter ().any (\c -> c.0 == sha)) =
       red = st.repos[i].red
-      result = if red > 0
-        Ci::Failing
-      else
-        Ci::Passing
-      if red > 0
+      result =
+        | red > 0 = Ci::Failing
+        | _       = Ci::Passing
+      | red > 0 =
         st.repos[i].red := red - 1
-      st.repos[i].pulls[k].ci.push ((sha, result))
+      st.repos[i].pulls[k].ci.push (sha, result)
   ()
 
 maybe_merged : &mut State -> usize -> usize -> ()
 maybe_merged st i k =
-  p = st.repos[i].pulls[k].clone ()
-  sha = head_branch_oid st (&p) |> .unwrap_or_default
+  p     = st.repos[i].pulls[k].clone ()
+  sha   = (head_branch_oid st $ &p).unwrap_or_default ()
   green = ci_at (&p) (&sha) == Ci::Passing
-  own = p.head_repo == st.repos[i].repo
-  if green && ((own && p.auto_merge) || (!own && st.maintainers_merge))
-    merged st i k sha
+  own   = p.head_repo == st.repos[i].repo
+  | green && (own && p.auto_merge || !own && st.maintainers_merge) = merged st i k sha
   ()
 
 -- The squash merge: the head's files become a new commit on the default branch.
 merged : &mut State -> usize -> usize -> String -> ()
 merged st i k sha =
-  p = st.repos[i].pulls[k].clone ()
-  files = head_files st (&p) |> .unwrap_or_default
-  oid = fresh_oid st
-  st.repos[i].commits.push (SimCommit { oid = oid.clone (), headline = "#{p.title} (##{p.number})", body = String::new (), files })
+  p     = st.repos[i].pulls[k].clone ()
+  files = (head_files st $ &p).unwrap_or_default ()
+  oid   = fresh_oid st
+  st.repos[i].commits.push (SimCommit {
+    oid = oid.clone (),
+    headline = "{p.title} (#{p.number})",
+    body = String::new (),
+    files,
+  })
   st.repos[i].pulls[k].state := PullState::Merged
   st.repos[i].pulls[k].merged_head := Some sha
-  st.repos[i].pulls[k].merge_commit := Some (oid.clone ())
+  st.repos[i].pulls[k].merge_commit := Some $ oid.clone ()
   st.repos[i].branches.retain (\b -> b.0 != p.head_branch)
-  closed_by st i (&p.body)
-  line = "merge #{shown (&st.repos[i].repo)} ##{p.number} #{oid}"
+  closed_by st i $ &p.body
+  line = "merge {shown (&st.repos[i].repo)} #{p.number} {oid}"
   logged st line
   ()
 
-head_files : &State -> &SimPull -> Option<Vec<(String, String)>>
+head_files : &State -> &SimPull -> Option (Vec (String, String))
 head_files st p =
-  j = (repo_index st (&p.head_repo))?
-  branch_of (&st.repos[j]) (&p.head_branch) |> .map (\c -> c.files)
+  j = (repo_index st $ &p.head_repo)?
+  (branch_of (&st.repos[j]) $ &p.head_branch).map (\c -> c.files)
 
 closed_by : &mut State -> usize -> &str -> ()
 closed_by st i body =
   m = st.repos[i].issues.len ()
-  for k in 0 .. m
+  mut it = (0..m).into_iter ()
+  loop
+    Some k = it.next () else break
     n = st.repos[i].issues[k].number
-    if body.contains ("Closes ##{n}." |> .as_str)
+    | body.contains ("Closes #{n}.".as_str ()) =
       st.repos[i].issues[k].open := false
   ()
 
 -- ------------------------------------------------------------ fan-out
 
-export reader : Sim -> ForgeReader
-reader sim = ForgeReader (Arc::new sim)
+pub reader : Sim -> ForgeReader
+reader sim = ForgeReader $ Arc::new sim
 
-export writer : Sim -> ForgeWriter
-writer sim = ForgeWriter (Arc::new sim)
+pub writer : Sim -> ForgeWriter
+writer sim = ForgeWriter $ Arc::new sim
 
-export git : Sim -> GitTool
-git sim = GitTool (Arc::new sim)
+pub git : Sim -> GitTool
+git sim = GitTool $ Arc::new sim
 
-export registry : Sim -> RegistryTool
-registry sim = RegistryTool (Arc::new sim)
+pub registry : Sim -> RegistryTool
+registry sim = RegistryTool $ Arc::new sim
 
 -- A fresh directory for work trees of one test.
-export scratch : &str -> String
+pub scratch : &str -> String
 scratch name =
-  dir = std::env::temp_dir () |> .join ("equilibrium-sim-#{name}-#{std::process::id ()}") |> .to_string_lossy |> .to_string
-  std::fs::remove_dir_all (&dir) |> .ok ()
+  dir = ((std::env::temp_dir ()).join "equilibrium-sim-{name}-{std::process::id ()}").to_string_lossy ().to_string ()
+  (std::fs::remove_dir_all $ &dir).ok ()
   dir
 
 -- ------------------------------------------------------------ tests
 
-#[cfg(test)]
-run : given <A: Send + 'static> Effect<A, EqError, HNil> -> A
-run eff = id_effect::testing::expect_exit_success (id_effect::testing::run_test eff)
+@cfg test
+run : given <A: Send + 'static> Effect A EqError HNil -> A
+run eff = id_effect::testing::expect_exit_success $ id_effect::testing::run_test eff
 
-#[cfg(test)]
+@cfg test
 two : Sim
 two =
   sim = new "me"
-  add_repo (&sim) "o/lib" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "lib" (Vec::new ()))]))
+  add_repo (&sim) "o/lib" Permission::Admin $ [("Cargo.toml".to_string (), cargo_toml "lib" $ Vec::new ())].to_vec ()
   add_release (&sim) "o/lib" "v1.0.0"
-  add_repo (&sim) "o/app" Permission::Admin (.to_vec ([(.to_string "Cargo.toml", cargo_toml "app" (.to_vec ([(.to_string "o/lib", .to_string "v1.0.0")])))]))
+  add_repo (&sim) "o/app" Permission::Admin $ [("Cargo.toml".to_string (), cargo_toml "app" $ [("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ())].to_vec ()
   sim
 
 test "a snapshot shows the files, the releases and the history since the newest release"
   sim = two ()
-  add_commit (&sim) "o/lib" "feat: more" (.to_vec ([(.to_string "src.rs", .to_string "x")]))
-  s = run (sim.snapshot (repo_id "o" "lib") (Vec::new ()))
+  add_commit (&sim) "o/lib" "feat: more" $ [("src.rs".to_string (), "x".to_string ())].to_vec ()
+  s = run $ sim.snapshot (repo_id "o" "lib") (Vec::new ())
   assert_eq! \-> s.releases.len () \-> 1
   assert_eq! \-> s.history.len () \-> 1
   assert_eq! \-> s.history[0].headline \-> "feat: more"
-  assert! \-> crate::model::file_of (&s) "Cargo.toml" |> .is_some
+  assert! \-> (crate::model::file_of (&s) "Cargo.toml").is_some ()
   assert_eq! \-> s.branch \-> None
 
 test "a branch pushed from a work tree, a pull request, CI and the merge"
   sim = two ()
   dir = scratch "flow"
   app = repo_id "o" "app"
-  run (sim.checkout (app.clone ()) (.to_string "main") (dir.clone ()))
-  std::fs::write ("#{dir}/Cargo.toml") "changed\n" |> .expect "write"
-  changes = run (sim.changes (dir.clone ()))
+  run $ sim.checkout (app.clone ()) ("main".to_string ()) (dir.clone ())
+  (std::fs::write "{dir}/Cargo.toml" "changed\n").expect "write"
+  changes = run $ sim.changes (dir.clone ())
   assert_eq! \-> changes.len () \-> 1
-  sha = run (sim.commit (dir.clone ()) (.to_string "chore: bump")) |> .expect "a commit"
-  run (sim.push (dir.clone ()) (app.clone ()) (BRANCH.to_string ()) Lease::Absent)
+  sha = (run $ sim.commit (dir.clone ()) ("chore: bump".to_string ())).expect "a commit"
+  run $ sim.push (dir.clone ()) (app.clone ()) (BRANCH.to_string ()) Lease::Absent
   again = sim.push (dir.clone ()) (app.clone ()) (BRANCH.to_string ()) Lease::Absent
-  assert! \-> id_effect::testing::run_test again |> .into_result |> .is_err
-  opened = run (sim.ensure_pull (app.clone ()) (PullDraft { base = .to_string "main", head = BRANCH.to_string (), title = .to_string "t", body = .to_string "b", existing = None }))
-  same = run (sim.ensure_pull (app.clone ()) (PullDraft { base = .to_string "main", head = BRANCH.to_string (), title = .to_string "t2", body = .to_string "b2", existing = None }))
+  assert! \-> (id_effect::testing::run_test again).into_result ().is_err ()
+  opened = run $ sim.ensure_pull (app.clone ()) (PullDraft {
+    base = "main".to_string (),
+    head = BRANCH.to_string (),
+    title = "t".to_string (),
+    body = "b".to_string (),
+    existing = None,
+  })
+  same = run $ sim.ensure_pull (app.clone ()) (PullDraft {
+    base = "main".to_string (),
+    head = BRANCH.to_string (),
+    title = "t2".to_string (),
+    body = "b2".to_string (),
+    existing = None,
+  })
   assert_eq! \-> opened.number \-> same.number
-  s1 = run (sim.snapshot (app.clone ()) (Vec::new ()))
+  s1 = run $ sim.snapshot (app.clone ()) (Vec::new ())
   assert_eq! \-> s1.pulls[0].ci \-> Ci::Running
   assert_eq! \-> s1.pulls[0].head_sha \-> sha
-  run (sim.arm_merge (app.clone ()) (s1.pulls[0].node.clone ()))
-  tick (&sim)
-  assert_eq! \-> head_file (&sim) "o/app" "Cargo.toml" \-> Some (.to_string "changed\n")
-  s3 = run (sim.snapshot (app.clone ()) (Vec::new ()))
+  run $ sim.arm_merge (app.clone ()) (s1.pulls[0].node.clone ())
+  tick $ &sim
+  assert_eq! \-> head_file (&sim) "o/app" "Cargo.toml" \-> Some $ "changed\n".to_string ()
+  s3 = run $ sim.snapshot (app.clone ()) (Vec::new ())
   assert_eq! \-> s3.pulls[0].state \-> PullState::Merged
-  id_effect::testing::run_test (sim.discard (dir.clone ()))
-  assert! \-> !(std::path::Path::new (&dir) |> .exists)
+  id_effect::testing::run_test $ sim.discard (dir.clone ())
+  assert! \-> !((std::path::Path::new $ &dir).exists ())
 
 test "a pull request that is green already is clean: arming it is refused, and it is never merged"
   sim = two ()
   dir = scratch "clean"
   app = repo_id "o" "app"
-  run (sim.checkout (app.clone ()) (.to_string "main") (dir.clone ()))
-  std::fs::write ("#{dir}/Cargo.toml") "changed\n" |> .expect "write"
-  run (sim.commit (dir.clone ()) (.to_string "chore: bump"))
-  run (sim.push (dir.clone ()) (app.clone ()) (BRANCH.to_string ()) Lease::Absent)
-  run (sim.ensure_pull (app.clone ()) (PullDraft { base = .to_string "main", head = BRANCH.to_string (), title = .to_string "t", body = .to_string "b", existing = None }))
-  tick (&sim)
-  green = run (sim.snapshot (app.clone ()) (Vec::new ()))
+  run $ sim.checkout (app.clone ()) ("main".to_string ()) (dir.clone ())
+  (std::fs::write "{dir}/Cargo.toml" "changed\n").expect "write"
+  run $ sim.commit (dir.clone ()) ("chore: bump".to_string ())
+  run $ sim.push (dir.clone ()) (app.clone ()) (BRANCH.to_string ()) Lease::Absent
+  run $ sim.ensure_pull (app.clone ()) (PullDraft {
+    base = "main".to_string (),
+    head = BRANCH.to_string (),
+    title = "t".to_string (),
+    body = "b".to_string (),
+    existing = None,
+  })
+  tick $ &sim
+  green = run $ sim.snapshot (app.clone ()) (Vec::new ())
   assert_eq! \-> green.pulls[0].ci \-> Ci::Passing
-  run (sim.arm_merge (app.clone ()) (green.pulls[0].node.clone ()))
-  tick (&sim)
-  after = run (sim.snapshot (app.clone ()) (Vec::new ()))
+  run $ sim.arm_merge (app.clone ()) (green.pulls[0].node.clone ())
+  tick $ &sim
+  after = run $ sim.snapshot (app.clone ()) (Vec::new ())
   assert_eq! \-> after.pulls[0].state \-> PullState::Open
   assert! \-> !after.pulls[0].auto_merge
-  assert! \-> log_of (&sim) |> .iter |> .any (\l -> l == "refuse arm o/app #1 (clean)")
-  id_effect::testing::run_test (sim.discard dir)
+  assert! \-> (log_of $ &sim).iter ().any (\l -> l == "refuse arm o/app #1 (clean)")
+  id_effect::testing::run_test $ sim.discard dir
   ()
 
 test "a planned fault fails the call, then the next one succeeds"
   sim = two ()
   fault (&sim) "snapshot" 1
   limit (&sim) "viewer" 30
-  first = id_effect::testing::run_test (sim.snapshot (repo_id "o" "lib") (Vec::new ())) |> .into_result
+  first = (id_effect::testing::run_test $ sim.snapshot (repo_id "o" "lib") (Vec::new ())).into_result ()
   assert! \-> first.is_err ()
-  s = run (sim.snapshot (repo_id "o" "lib") (Vec::new ()))
+  s = run $ sim.snapshot (repo_id "o" "lib") (Vec::new ())
   assert_eq! \-> s.releases.len () \-> 1
-  v = id_effect::testing::run_test (sim.viewer ()) |> .into_result
+  v = (id_effect::testing::run_test $ sim.viewer ()).into_result ()
   assert! \-> v.is_err ()
-  assert_eq! \-> run (sim.viewer ()) \-> "me"
+  assert_eq! \-> run $ sim.viewer () \-> "me"
 
 test "red CI lasts as many runs as asked, then goes green"
   sim = two ()
   set_red (&sim) "o/app" 1
   dir = scratch "red"
   app = repo_id "o" "app"
-  run (sim.checkout (app.clone ()) (.to_string "main") (dir.clone ()))
-  std::fs::write ("#{dir}/x") "1" |> .expect "write"
-  run (sim.commit (dir.clone ()) (.to_string "a"))
-  run (sim.push (dir.clone ()) (app.clone ()) (BRANCH.to_string ()) Lease::Absent)
-  run (sim.ensure_pull (app.clone ()) (PullDraft { base = .to_string "main", head = BRANCH.to_string (), title = .to_string "t", body = .to_string "b", existing = None }))
-  tick (&sim)
-  red = run (sim.snapshot (app.clone ()) (Vec::new ()))
+  run $ sim.checkout (app.clone ()) ("main".to_string ()) (dir.clone ())
+  (std::fs::write "{dir}/x" "1").expect "write"
+  run $ sim.commit (dir.clone ()) ("a".to_string ())
+  run $ sim.push (dir.clone ()) (app.clone ()) (BRANCH.to_string ()) Lease::Absent
+  run $ sim.ensure_pull (app.clone ()) (PullDraft {
+    base = "main".to_string (),
+    head = BRANCH.to_string (),
+    title = "t".to_string (),
+    body = "b".to_string (),
+    existing = None,
+  })
+  tick $ &sim
+  red = run $ sim.snapshot (app.clone ()) (Vec::new ())
   assert_eq! \-> red.pulls[0].ci \-> Ci::Failing
-  std::fs::write ("#{dir}/x") "2" |> .expect "write"
-  run (sim.commit (dir.clone ()) (.to_string "fix"))
-  old = red.branch.clone () |> .expect "branch"
-  run (sim.push (dir.clone ()) (app.clone ()) (BRANCH.to_string ()) (Lease::At old))
-  tick (&sim)
-  green = run (sim.snapshot (app.clone ()) (Vec::new ()))
+  (std::fs::write "{dir}/x" "2").expect "write"
+  run $ sim.commit (dir.clone ()) ("fix".to_string ())
+  old = red.branch.clone ().expect "branch"
+  run $ sim.push (dir.clone ()) (app.clone ()) (BRANCH.to_string ()) (Lease::At old)
+  tick $ &sim
+  green = run $ sim.snapshot (app.clone ()) (Vec::new ())
   assert_eq! \-> green.pulls[0].ci \-> Ci::Passing
-  id_effect::testing::run_test (sim.discard dir)
+  id_effect::testing::run_test $ sim.discard dir
   ()
 
 -- ------------------------------------------------------------ for the model-based test (model_tests.vlt)
@@ -935,35 +1101,40 @@ test "red CI lasts as many runs as asked, then goes green"
 -- Someone other than equilibrium commits on the repository's equilibrium
 -- branch (a file `HUMAN` grows a line): whether there was a branch to push
 -- to. Not a mutation of equilibrium's, so not in the log.
-export human_push : &Sim -> &str -> bool
+pub human_push : &Sim -> &str -> bool
 human_push sim name =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
-  at = repo_index (&g) (&id_of name)
-  case at of
-    None -> false
-    Some i -> pushed_by_human (&mut g) i
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  at    = repo_index (&g) $ &id_of name
+  | at is None   = false
+  | at is Some i = pushed_by_human (&mut g) i
 
 pushed_by_human : &mut State -> usize -> bool
 pushed_by_human st i =
-  case branch_of (&st.repos[i]) BRANCH of
-    None -> false
-    Some head ->
-      oid = fresh_oid st
-      before = head.files.iter () |> .find (\f -> f.0 == "HUMAN") |> .map (\f -> f.1.clone ()) |> .unwrap_or_default
-      grown = (.to_string "HUMAN", "#{before}pushed\n")
-      files = overlaid (&head.files) (std::slice::from_ref (&grown))
-      st.repos[i].branches.retain (\b -> b.0 != BRANCH)
-      st.repos[i].branches.push ((BRANCH.to_string (), SimCommit { oid, headline = .to_string "chore: a human's commit", body = String::new (), files }))
-      true
+  | branch_of (&st.repos[i]) BRANCH is None      = false
+  | branch_of (&st.repos[i]) BRANCH is Some head =
+    oid    = fresh_oid st
+    before = ((head.files.iter ().find (\f -> f.0 == "HUMAN")).map (\f -> f.1.clone ())).unwrap_or_default ()
+    grown  = ("HUMAN".to_string (), "{before}pushed\n")
+    files  = overlaid (&head.files) $ std::slice::from_ref $ &grown
+    st.repos[i].branches.retain (\b -> b.0 != BRANCH)
+    st.repos[i].branches.push (BRANCH.to_string (), SimCommit {
+      oid,
+      headline = "chore: a human's commit".to_string (),
+      body = String::new (),
+      files,
+    })
+    true
 
 -- Every planned fault and rate limit dropped.
-export clear_faults : &Sim -> ()
+pub clear_faults : &Sim -> ()
 clear_faults sim =
-  mut g = sim.state.lock () |> .unwrap_or_else PoisonError::into_inner
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
   g.faults.clear ()
   g.limits.clear ()
   ()
 
 -- An independent copy of the world (what-if checks leave the original alone).
-export copied : &Sim -> Sim
-copied sim = Sim { state = Arc::new (Mutex::new (state_of sim)) }
+pub copied : &Sim -> Sim
+copied sim = Sim {
+  state = Arc::new $ Mutex::new $ state_of sim,
+}

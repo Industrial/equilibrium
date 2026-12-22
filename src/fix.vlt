@@ -3,126 +3,127 @@
 -- changes. The session itself is agent.vlt's; committing and pushing what
 -- passes the refusal is the executor's — never the agent's.
 
-import crate::caps::Change
-import crate::model::{Bump, Check, Pull, RepoId, Target, shown}
-import semver::Version
 import std::time::Duration
 
+import semver::Version
+
+import crate::caps::Change
+import crate::model::{Bump, Check, Pull, RepoId, Target, shown}
+
 -- The default limits of an acceptable fix (`[agent] max_files`, `max_lines`).
-export const MAX_FILES : usize = 50
-export const MAX_LINES : u64 = 2000
+pub const MAX_FILES : usize = 50
+
+pub const MAX_LINES : u64 = 2000
 
 -- The limits of an acceptable fix: files touched, and lines added plus
 -- removed. A port to a new major version of a language or framework touches
 -- most of a repository, so a deployment may raise them.
-export data Limits { export files usize, export lines u64 }
-  deriving (Debug, Clone, Copy, PartialEq, Eq)
+@derive Debug Clone Copy PartialEq Eq
+pub data Limits
+  pub files usize
+  pub lines u64
 
-export default_limits : Limits
-default_limits = Limits { files = MAX_FILES, lines = MAX_LINES }
+pub default_limits : Limits
+default_limits = Limits {
+  files = MAX_FILES,
+  lines = MAX_LINES,
+}
 
 -- Paths an agent may never change: CI itself, and anything secret-shaped.
-forbidden : &str -> Option<String>
+forbidden : &str -> Option String
 forbidden path =
-  name = path.rsplit '/' |> .next |> .unwrap_or path
-  if path.starts_with ".github/"
-    Some ("#{path}: CI configuration is not the agent's to change")
-  else if path.split '/' |> .any (\part -> part == "..")
-    Some ("#{path}: outside the repository")
-  else if name == ".env" || name.ends_with ".pem" || name.ends_with ".key" || name.starts_with "id_rsa" || name.starts_with "id_ed25519"
-    Some ("#{path}: looks like a secret")
-  else
-    None
+  name = (path.rsplit '/').next ().unwrap_or path
+  | path.starts_with ".github/"                                                                                                    = Some "{path}: CI configuration is not the agent's to change"
+  | (path.split '/').any (\part -> part == "..")                                                                                   = Some "{path}: outside the repository"
+  | name == ".env" || name.ends_with ".pem" || name.ends_with ".key" || name.starts_with "id_rsa" || name.starts_with "id_ed25519" = Some "{path}: looks like a secret"
+  | _                                                                                                                              = None
 
 -- Why the changes are refused, or None when they may be committed.
-export refusal : &[Change] -> &Limits -> Option<String>
+pub refusal : &[Change] -> &Limits -> Option String
 refusal changes limits =
-  lines = changes.iter () |> .map (\c -> c.added + c.removed) |> .sum : u64
-  bad = changes.iter () |> .find_map (\c -> forbidden (&c.path))
-  binary = changes.iter () |> .find (\c -> c.binary)
-  if changes.is_empty ()
-    Some (.to_string "the agent changed nothing")
-  else if bad.is_some ()
-    bad
-  else if binary.is_some ()
-    binary |> .map (\c -> "#{c.path}: a binary file")
-  else if changes.len () > limits.files
-    Some ("#{changes.len ()} files changed; at most #{limits.files}")
-  else if lines > limits.lines
-    Some ("#{lines} lines changed; at most #{limits.lines}")
-  else
-    None
+  lines  = (changes.iter ().map (\c -> c.added + c.removed)).sum () : u64
+  bad    = changes.iter ().find_map (\c -> forbidden $ &c.path)
+  binary = changes.iter ().find (\c -> c.binary)
+  | changes.is_empty ()           = Some $ "the agent changed nothing".to_string ()
+  | bad.is_some ()                = bad
+  | binary.is_some ()             = binary.map (\c -> "{c.path}: a binary file")
+  | changes.len () > limits.files = Some "{changes.len ()} files changed; at most {limits.files}"
+  | lines > limits.lines          = Some "{lines} lines changed; at most {limits.lines}"
+  | _                             = None
 
 -- What a session is told about itself: which attempt, how long it has, and
 -- what the diff guard accepts.
-export data Briefing { export attempt u32, export max u32, export limit Duration, export limits Limits }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Briefing
+  pub attempt u32
+  pub max     u32
+  pub limit   Duration
+  pub limits  Limits
 
 pinned_of : &Bump -> String
-pinned_of b = b.dep.pinned |> .as_ref |> .map (\v -> v.to_string ()) |> .unwrap_or_default
+pinned_of b = (b.dep.pinned.as_ref ().map (\v -> v.to_string ())).unwrap_or_default ()
 
 -- A move that semver says may break: a new major version, or a new minor
 -- version below 1.0. Unknown `from` (a dependency equilibrium could not pin)
 -- counts as breaking.
-export breaking : Option<&Version> -> &Version -> bool
+pub breaking : Option (&Version) -> &Version -> bool
 breaking from to =
-  case from of
-    None -> true
-    Some f -> f.major != to.major || (f.major == 0 && f.minor != to.minor)
+  | from is None   = true
+  | from is Some f = f.major != to.major || f.major == 0 && f.minor != to.minor
 
 bump_line : &Bump -> String
 bump_line b =
-  note = if breaking (b.dep.pinned |> .as_ref) (&b.to)
-    " — **breaking (semver)**: read the migration guide first"
-  else
-    ""
-  "- #{b.dep.name} (#{b.dep.manifest}): #{pinned_of b} → #{b.to}#{note}"
+  note =
+    | breaking (b.dep.pinned.as_ref ()) $ &b.to = " — **breaking (semver)**: read the migration guide first"
+    | _                                         = ""
+  "- {b.dep.name} ({b.dep.manifest}): {pinned_of b} → {b.to}{note}"
 
 -- One line per upstream release (a repository's crates share one tag).
-export upstream : &[Bump] -> Vec<String>
+pub upstream : &[Bump] -> Vec String
 upstream bumps =
-  mut seen : Vec<String> = Vec::new ()
-  mut out : Vec<String> = Vec::new ()
-  for b in bumps.iter ()
-    repo = shown (&b.dependency)
-    key = "#{repo}@#{b.tag}"
-    if !(seen.contains (&key))
+  mut seen : Vec String = Vec::new ()
+  mut out : Vec String  = Vec::new ()
+  mut it = bumps.iter ().into_iter ()
+  loop
+    Some b = it.next () else break
+    repo = shown $ &b.dependency
+    key  = "{repo}@{b.tag}"
+    | !(seen.contains (&key)) =
       seen.push key
-      out.push ("- #{repo} #{b.tag}: release notes https://github.com/#{repo}/releases/tag/#{b.tag}, source https://github.com/#{repo}/tree/#{b.tag} (raw files: https://raw.githubusercontent.com/#{repo}/#{b.tag}/<path>)")
+      out.push "- {repo} {b.tag}: release notes https://github.com/{repo}/releases/tag/{b.tag}, source https://github.com/{repo}/tree/{b.tag} (raw files: https://raw.githubusercontent.com/{repo}/{b.tag}/<path>)"
   out
 
 check_line : &Check -> String
-check_line c = "- #{c.name}: #{c.url}"
+check_line c = "- {c.name}: {c.url}"
 
 -- The brief for one attempt on a red pull request. `logs` are (check name,
 -- the end of its log).
-export brief : &RepoId -> &Target -> &Pull -> &Briefing -> &[(String, String)] -> String
+pub brief : &RepoId -> &Target -> &Pull -> &Briefing -> &[(String, String)] -> String
 brief repo t p s logs =
-  bumps = t.bumps.iter () |> .map bump_line |> .collect : Vec<String>
-  sources = upstream (&t.bumps)
-  checks = p.failing.iter () |> .map check_line |> .collect : Vec<String>
-  tails = logs.iter () |> .map (\l -> "### #{l.0}\n\n```\n#{l.1}\n```") |> .collect : Vec<String>
-  "#{header repo p s}\n\n#{start s}\n\n## The update\n\n#{bumps.join "\n"}\n\n## Upstream\n\n#{sources.join "\n"}\n\n#{UPSTREAM}\n\n## Failing checks\n\n#{checks.join "\n"}\n\n## Logs\n\n#{tails.join "\n\n"}\n\n#{limits_of s}\n\n#{RULES}\n"
+  bumps   = (t.bumps.iter ().map bump_line).collect () : Vec String
+  sources = upstream $ &t.bumps
+  checks  = (p.failing.iter ().map check_line).collect () : Vec String
+  tails   = (logs.iter ().map (\l -> "### {l.0}\n\n```\n{l.1}\n```")).collect () : Vec String
+  "{header repo p s}\n\n{start s}\n\n## The update\n\n{bumps.join "\n"}\n\n## Upstream\n\n{sources.join "\n"}\n\n{UPSTREAM}\n\n## Failing checks\n\n{checks.join "\n"}\n\n## Logs\n\n{tails.join "\n\n"}\n\n{limits_of s}\n\n{RULES}\n"
 
 header : &RepoId -> &Pull -> &Briefing -> String
-header repo p s = "# Make CI pass on #{shown repo}##{p.number} (attempt #{s.attempt} of #{s.max})\n\nThis work tree is the head of a pull request that moves dependencies to their latest releases. CI fails on it. Change the code so that it passes with the new versions."
+header repo p s = "# Make CI pass on {shown repo}#{p.number} (attempt {s.attempt} of {s.max})\n\nThis work tree is the head of a pull request that moves dependencies to their latest releases. CI fails on it. Change the code so that it passes with the new versions."
 
 start : &Briefing -> String
 start s =
-  earlier = if s.attempt > 1
-    " Earlier attempts' work is already committed on this branch (`git log`): continue from it, do not start over."
-  else
-    ""
-  "## Before you start\n\n- Read this repository's own instructions (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, README.md: whichever exist) and use the build and test commands they name.\n- `git log` and `git diff HEAD~1` show what the update changed.#{earlier}"
+  earlier =
+    | s.attempt > 1 = " Earlier attempts' work is already committed on this branch (`git log`): continue from it, do not start over."
+    | _             = ""
+  "## Before you start\n\n- Read this repository's own instructions (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, README.md: whichever exist) and use the build and test commands they name.\n- `git log` and `git diff HEAD~1` show what the update changed.{earlier}"
 
 limits_of : &Briefing -> String
-limits_of s = "## Limits\n\n- This session ends after #{s.limit.as_secs () / 60} minutes. If it is cut off, whatever you changed by then that passes the checks below is still committed and pushed, and the next attempt continues from it. So work in steps that each leave the tree coherent (finish one module before starting the next), and run the build and tests before you stop.\n- At most #{s.limits.files} files and #{s.limits.lines} changed lines in all, no binary files, nothing under `.github/`, nothing secret-shaped: otherwise equilibrium refuses the whole change."
+limits_of s = "## Limits\n\n- This session ends after {s.limit.as_secs () / 60} minutes. If it is cut off, whatever you changed by then that passes the checks below is still committed and pushed, and the next attempt continues from it. So work in steps that each leave the tree coherent (finish one module before starting the next), and run the build and tests before you stop.\n- At most {s.limits.files} files and {s.limits.lines} changed lines in all, no binary files, nothing under `.github/`, nothing secret-shaped: otherwise equilibrium refuses the whole change."
 
-export const UPSTREAM : &str = """Before changing code for a breaking update, read the dependency's release notes, its CHANGELOG entry for the new version, and its migration guide when it has one (MIGRATION.md, UPGRADING.md, docs/MIGRATION.md, or what the CHANGELOG points to). When the guide describes a migration tool, use the tool the way the guide says rather than porting by hand, and fix by hand only what it refuses. To read many files, clone the release: `git clone --depth 1 --branch <tag> https://github.com/<owner>/<name> "${TMPDIR:-/tmp}/<name>"`.
+pub const UPSTREAM : &str = """Before changing code for a breaking update, read the dependency's release notes, its CHANGELOG entry for the new version, and its migration guide when it has one (MIGRATION.md, UPGRADING.md, docs/MIGRATION.md, or what the CHANGELOG points to). When the guide describes a migration tool, use the tool the way the guide says rather than porting by hand, and fix by hand only what it refuses. To read many files, clone the release: `git clone --depth 1 --branch <tag> https://github.com/<owner>/<name> "${{TMPDIR:-/tmp}}/<name>"`.
 
-Install any tool you need, including an older version a migration tool compares against, under `${TMPDIR:-/tmp}`, never in this directory: for a Rust CLI, `cargo install <crate> --version <x.y.z> --locked --root "${TMPDIR:-/tmp}/<crate>-<x.y.z>"`, then run `"${TMPDIR:-/tmp}/<crate>-<x.y.z>/bin/<binary>"`."""
+Install any tool you need, including an older version a migration tool compares against, under `${{TMPDIR:-/tmp}}`, never in this directory: for a Rust CLI, `cargo install <crate> --version <x.y.z> --locked --root "${{TMPDIR:-/tmp}}/<crate>-<x.y.z>"`, then run `"${{TMPDIR:-/tmp}}/<crate>-<x.y.z>/bin/<binary>"`."""
 
-export const RULES : &str = """## Rules
+pub const RULES : &str = """## Rules
 
 - Edit files in this directory only. Do not commit, push, or open anything: equilibrium does that after reviewing your changes.
 - Keep the new dependency versions. Do not pin back, vendor, or patch the dependencies.
@@ -130,63 +131,121 @@ export const RULES : &str = """## Rules
 - Leave nothing in this directory but source changes: no installed tools, downloaded sources or scratch files.
 - Make the smallest change that makes the failing checks pass; run the project's own build and tests to check."""
 
-#[cfg(test)]
+@cfg test
 change : &str -> u64 -> Change
-change path n = Change { path = path.to_string (), added = n, removed = 0, binary = false }
+change path n = Change {
+  path = path.to_string (),
+  added = n,
+  removed = 0,
+  binary = false,
+}
 
 test "the diff guard accepts a small source change"
-  cs = .to_vec ([change "src/lib.rs" 10, change "Cargo.toml" 2])
-  assert_eq! \-> refusal (&cs) (&default_limits ()) \-> None
+  cs = [change "src/lib.rs" 10, change "Cargo.toml" 2].to_vec ()
+  assert_eq! \-> refusal (&cs) $ &default_limits () \-> None
 
 test "the diff guard refuses CI, secrets, escapes, binaries, size and emptiness"
-  d = default_limits ()
-  cs = .to_vec ([change ".github/workflows/ci.yml" 1])
-  assert! \-> refusal (&cs) (&d) |> .is_some
-  cs = .to_vec ([change "keys/id_ed25519" 1])
-  assert! \-> refusal (&cs) (&d) |> .is_some
-  cs = .to_vec ([change "a/../../etc/passwd" 1])
-  assert! \-> refusal (&cs) (&d) |> .is_some
-  cs = .to_vec ([Change { path = .to_string "logo.png", added = 0, removed = 0, binary = true }])
-  assert! \-> refusal (&cs) (&d) |> .is_some
-  cs = .to_vec ([change "big.rs" 5000])
-  assert! \-> refusal (&cs) (&d) |> .is_some
-  assert! \-> refusal (&Vec::new ()) (&d) |> .is_some
+  d  = default_limits ()
+  cs = [change ".github/workflows/ci.yml" 1].to_vec ()
+  assert! \-> (refusal (&cs) $ &d).is_some ()
+  cs = [change "keys/id_ed25519" 1].to_vec ()
+  assert! \-> (refusal (&cs) $ &d).is_some ()
+  cs = [change "a/../../etc/passwd" 1].to_vec ()
+  assert! \-> (refusal (&cs) $ &d).is_some ()
+  cs = [Change {
+    path = "logo.png".to_string (),
+    added = 0,
+    removed = 0,
+    binary = true,
+  }].to_vec ()
+  assert! \-> (refusal (&cs) $ &d).is_some ()
+  cs = [change "big.rs" 5000].to_vec ()
+  assert! \-> (refusal (&cs) $ &d).is_some ()
+  assert! \-> (refusal (&Vec::new ()) $ &d).is_some ()
 
 test "raised limits admit a port of a whole repository, and still bound it"
-  wide = Limits { files = 200, lines = 40000 }
-  many = (0 .. 120) |> .map (\i -> change (&"src/m#{i}.vlt") 300) |> .collect : Vec<Change>
-  assert! \-> refusal (&many) (&default_limits ()) |> .is_some
-  assert_eq! \-> refusal (&many) (&wide) \-> None
-  more = (0 .. 201) |> .map (\i -> change (&"src/m#{i}.vlt") 1) |> .collect : Vec<Change>
-  assert_eq! \-> refusal (&more) (&wide) \-> Some (.to_string "201 files changed; at most 200")
+  wide = Limits {
+    files = 200,
+    lines = 40000,
+  }
+  many = ((0..120).map (\i -> change (&"src/m{i}.vlt") 300)).collect () : Vec Change
+  assert! \-> (refusal (&many) $ &default_limits ()).is_some ()
+  assert_eq! \-> refusal (&many) $ &wide \-> None
+  more = ((0..201).map (\i -> change (&"src/m{i}.vlt") 1)).collect () : Vec Change
+  assert_eq! \-> refusal (&more) $ &wide \-> Some $ "201 files changed; at most 200".to_string ()
 
 test "breaking: a new major, or a new minor below 1.0"
-  assert! \-> breaking (Some (&Version::new 2 0 0)) (&Version::new 3 0 0)
-  assert! \-> breaking (Some (&Version::new 0 3 0)) (&Version::new 0 4 0)
-  assert! \-> !(breaking (Some (&Version::new 1 2 0)) (&Version::new 1 5 0))
-  assert! \-> !(breaking (Some (&Version::new 0 3 0)) (&Version::new 0 3 1))
-  assert! \-> breaking None (&Version::new 1 0 0)
+  assert! \-> breaking (Some $ &Version::new 2 0 0) $ &Version::new 3 0 0
+  assert! \-> breaking (Some $ &Version::new 0 3 0) $ &Version::new 0 4 0
+  assert! \-> !(breaking (Some $ &Version::new 1 2 0) $ &Version::new 1 5 0)
+  assert! \-> !(breaking (Some $ &Version::new 0 3 0) $ &Version::new 0 3 1)
+  assert! \-> breaking None $ &Version::new 1 0 0
 
-#[cfg(test)]
+@cfg test
 bump_of : &str -> &str -> Version -> Bump
 bump_of name repo to =
-  dep = crate::model::Dep { ecosystem = crate::model::Ecosystem::Cargo, manifest = .to_string "Cargo.toml", name = name.to_string (), source = crate::model::Source::Registry { registry = .to_string "crates.io", package = name.to_string (), requirement = .to_string "=2.0.0" }, pinned = Some (Version::new 2 0 0) }
-  Bump { dep, dependency = crate::model::repo_id "Industrial" repo, to = to.clone (), tag = "v#{to}" }
+  dep = crate::model::Dep {
+    ecosystem = crate::model::Ecosystem::Cargo,
+    manifest = "Cargo.toml".to_string (),
+    name = name.to_string (),
+    source = crate::model::Source::Registry {
+      registry = "crates.io".to_string (),
+      package = name.to_string (),
+      requirement = "=2.0.0".to_string (),
+    },
+    pinned = Some $ Version::new 2 0 0,
+  }
+  Bump {
+    dep,
+    dependency = crate::model::repo_id "Industrial" repo,
+    to = to.clone (),
+    tag = "v{to}",
+  }
 
 test "the brief names the upstream release once per tag, its guide, the limits and the continuation"
-  t = Target { hash = .to_string "aa", bumps = .to_vec ([bump_of "voltaic-driver" "voltaic" (Version::new 3 0 0), bump_of "voltaic-diag" "voltaic" (Version::new 3 0 0), bump_of "id_effect" "id_effect" (Version::new 2 1 0)]) }
-  assert_eq! \-> upstream (&t.bumps) |> .len \-> 2
-  p = crate::model::Pull { number = 7, node = String::new (), url = .to_string "u", state = crate::model::PullState::Open, head_owner = .to_string "industrial", head_sha = .to_string "s", body = String::new (), marker = None, ci = crate::model::Ci::Failing, failing = Vec::new (), auto_merge = false, labels = Vec::new (), merge_commit = None }
-  s = Briefing { attempt = 2, max = 4, limit = Duration::from_secs 5400, limits = Limits { files = 200, lines = 40000 } }
-  text = brief (&crate::model::repo_id "Industrial" "id_voomkiller") (&t) (&p) (&s) (&Vec::new ())
+  t = Target {
+    hash = "aa".to_string (),
+    bumps = [bump_of "voltaic-driver" "voltaic" (Version::new 3 0 0), bump_of "voltaic-diag" "voltaic" $ Version::new 3 0 0, bump_of "id_effect" "id_effect" $ Version::new 2 1 0].to_vec (),
+  }
+  assert_eq! \-> (upstream $ &t.bumps).len () \-> 2
+  p = crate::model::Pull {
+    number = 7,
+    node = String::new (),
+    url = "u".to_string (),
+    state = crate::model::PullState::Open,
+    head_owner = "industrial".to_string (),
+    head_sha = "s".to_string (),
+    body = String::new (),
+    marker = None,
+    ci = crate::model::Ci::Failing,
+    failing = Vec::new (),
+    auto_merge = false,
+    labels = Vec::new (),
+    merge_commit = None,
+  }
+  s = Briefing {
+    attempt = 2,
+    max = 4,
+    limit = Duration::from_secs 5400,
+    limits = Limits {
+      files = 200,
+      lines = 40000,
+    },
+  }
+  text = brief (&crate::model::repo_id "Industrial" "id_voomkiller") (&t) (&p) (&s) $ &Vec::new ()
   assert! \-> text.contains "(attempt 2 of 4)"
   assert! \-> text.contains "voltaic-driver (Cargo.toml): 2.0.0 → 3.0.0 — **breaking (semver)**"
   assert! \-> text.contains "https://github.com/industrial/voltaic/releases/tag/v3.0.0"
-  assert_eq! \-> text.matches "releases/tag/v3.0.0" |> .count \-> 1
+  assert_eq! \-> (text.matches "releases/tag/v3.0.0").count () \-> 1
   assert! \-> text.contains "migration guide"
   assert! \-> text.contains "AGENTS.md"
   assert! \-> text.contains "continue from it"
   assert! \-> text.contains "ends after 90 minutes"
   assert! \-> text.contains "At most 200 files and 40000 changed lines"
-  first = brief (&crate::model::repo_id "Industrial" "id_voomkiller") (&t) (&p) (&Briefing { attempt = 1, max = 4, limit = Duration::from_secs 60, limits = default_limits () }) (&Vec::new ())
+  first = brief (&crate::model::repo_id "Industrial" "id_voomkiller") (&t) (&p) (&Briefing {
+    attempt = 1,
+    max = 4,
+    limit = Duration::from_secs 60,
+    limits = default_limits (),
+  }) $ &Vec::new ()
   assert! \-> !(first.contains "continue from it")

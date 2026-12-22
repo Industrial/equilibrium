@@ -11,6 +11,11 @@
 --      130 interrupted. Ctrl-C interrupts (finalizers run: work trees go,
 --      process groups are killed); SIGTERM is turned into the same interrupt.
 
+import std::time::Duration
+
+import id_effect::{Effect, HNil, die, effect, fail, succeed}
+import id_effect_cli::{RunMainConfig, run_main}
+
 import crate::caps::{ReadCaps, WriteCaps, bounds}
 import crate::cli::{Command, Format, USAGE, parse}
 import crate::config::{Config, EXAMPLE}
@@ -19,11 +24,8 @@ import crate::executor::Outcome
 import crate::model::{Action, Note, Plan}
 import crate::pass::{Passed, Setup, bugs_in, only_for, planned, reconcile, setup_of, status, watch}
 import crate::report::{compact, dot_of, outcomes_text, pass_json, plan_json, plan_text, rows, status_json, status_text, summary_text}
-import id_effect::{Effect, HNil, die, effect, fail, succeed}
-import id_effect_cli::{RunMainConfig, run_main}
-import std::time::Duration
 
-export const VERSION : &str = env! "CARGO_PKG_VERSION"
+pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
 
 -- A failure as run_main prints it (`error: {:?}`): the message itself.
 
@@ -31,286 +33,296 @@ rust """
   /// A failure as run_main prints it: its message, no wrapper.
   pub struct Failure(pub String);
 
-  impl std::fmt::Debug for Failure {
-      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+  impl std::fmt::Debug for Failure {{
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{
           f.write_str(&self.0)
-      }
-  }
+      }}
+  }}
 
   /// `eff`, interrupted like Ctrl-C when the process gets SIGTERM: the signal
   /// raises SIGINT, which run_main's handler turns into an interrupt of the
   /// root fiber (finalizers run, exit 130).
-  fn terminable<A: Send + 'static, E: Send + 'static>(eff: id_effect::Effect<A, E, id_effect::HNil>) -> id_effect::Effect<A, E, id_effect::HNil> {
-      let term = id_effect::from_async(move || async move {
-          if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+  fn terminable<A: Send + 'static, E: Send + 'static>(eff: id_effect::Effect<A, E, id_effect::HNil>) -> id_effect::Effect<A, E, id_effect::HNil> {{
+      let term = id_effect::from_async(move || async move {{
+          if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {{
               s.recv().await;
               // SAFETY: raise(2) with a valid signal number has no preconditions.
-              unsafe { libc::raise(libc::SIGINT) };
-          }
+              unsafe {{ libc::raise(libc::SIGINT) }};
+          }}
           std::future::pending::<Result<A, E>>().await
-      });
+      }});
       eff.race_first(term)
-  }
+  }}
 """
 
 -- On a fiber of the runtime's executor (as vbump and vverify do): run_main
 -- polls its root outside the executor's context.
-supervised : Effect<(), Failure, HNil> -> Effect<(), Failure, HNil>
-supervised eff =
-  effect!
-    let child = ~eff.fork();
-    ~child.join::<HNil>()
+supervised : Effect () Failure HNil -> Effect () Failure HNil
+supervised eff = effect!
+  let child = ~eff.fork();
+  ~child.join::<HNil>()
 
 failure : EqError -> Failure
-failure e = Failure (e.to_string ())
+failure e = Failure $ e.to_string ()
 
 -- ------------------------------------------------------------ wiring
 
 cache_root : &Config -> String
 cache_root c =
-  case &c.cache of
-    Some dir -> dir.clone ()
-    None -> default_cache ()
+  | &c.cache is Some dir = dir.clone ()
+  | &c.cache is None     = default_cache ()
 
 default_cache : String
 default_cache =
-  xdg = std::env::var "XDG_CACHE_HOME" |> .ok ()
-  home = std::env::var "HOME" |> .unwrap_or (.to_string "/tmp")
-  base = xdg |> .unwrap_or ("#{home}/.cache")
-  "#{base}/equilibrium"
+  xdg  = (std::env::var "XDG_CACHE_HOME").ok ()
+  home = (std::env::var "HOME").unwrap_or ("/tmp".to_string ())
+  base = xdg.unwrap_or "{home}/.cache"
+  "{base}/equilibrium"
 
-token : Option<String>
-token = std::env::var "GH_TOKEN" |> .ok () |> .or (std::env::var "GITHUB_TOKEN" |> .ok ()) |> .filter (\t -> !t.is_empty ())
+token : Option String
+token = ((std::env::var "GH_TOKEN").ok ().or ((std::env::var "GITHUB_TOKEN").ok ())).filter (\t -> !t.is_empty ())
 
 forge_of : &Config -> crate::forge::Live
-forge_of c = crate::forge::Live { runner = crate::proc::live (crate::proc::default_env ()), gh = .to_string "gh", token = source_of c, label = c.label.clone () }
+forge_of c = crate::forge::Live {
+  runner = crate::proc::live $ crate::proc::default_env (),
+  gh = "gh".to_string (),
+  token = source_of c,
+  label = c.label.clone (),
+}
 
 -- The token for gh and git: `[github] token_file` (read at every call), else
 -- GH_TOKEN / GITHUB_TOKEN, else gh's own login.
 source_of : &Config -> crate::token::Source
-source_of c = crate::token::Source { fixed = token (), file = c.token_file.clone () }
+source_of c = crate::token::Source {
+  fixed = token (),
+  file = c.token_file.clone (),
+}
 
 reads_of : &Config -> ReadCaps
 reads_of c =
-  runner = crate::proc::live (crate::proc::default_env ())
-  ReadCaps { forge = crate::forge::reader (forge_of c), registry = crate::registry::live (crate::registry::Live { runner, curl = .to_string "curl" }), out = crate::out::live () }
+  runner = crate::proc::live $ crate::proc::default_env ()
+  ReadCaps {
+    forge = crate::forge::reader $ forge_of c,
+    registry = crate::registry::live (crate::registry::Live {
+      runner,
+      curl = "curl".to_string (),
+    }),
+    out = crate::out::live (),
+  }
 
 writes_of : &Config -> WriteCaps
 writes_of c =
-  runner = crate::proc::live (crate::proc::default_env ())
-  git = crate::git::live (crate::git::Live { runner = crate::token::authed (runner.clone ()) (source_of c), cache = cache_root c, name = c.git_name.clone (), email = c.git_email.clone (), host = .to_string "https://github.com" })
-  agent = crate::agent::live (crate::agent::Live { runner = runner.clone (), command = c.agent.command.clone () })
-  WriteCaps { forge = crate::forge::writer (forge_of c), git, runner, agent, bounds = bounds c.agent.concurrency c.git_jobs }
+  runner = crate::proc::live $ crate::proc::default_env ()
+  git = crate::git::live (crate::git::Live {
+    runner = crate::token::authed (runner.clone ()) (source_of c),
+    cache = cache_root c,
+    name = c.git_name.clone (),
+    email = c.git_email.clone (),
+    host = "https://github.com".to_string (),
+  })
+  agent = crate::agent::live (crate::agent::Live {
+    runner = runner.clone (),
+    command = c.agent.command.clone (),
+  })
+  WriteCaps {
+    forge = crate::forge::writer $ forge_of c,
+    git,
+    runner,
+    agent,
+    bounds = bounds c.agent.concurrency c.git_jobs,
+  }
 
 -- The registry tokens publishing needs, read here and nowhere else; they
 -- reach only the publish command that uses each (publish.vlt).
 setup : &Config -> Setup
 setup c =
-  mut s = setup_of c ("#{cache_root c}/work")
-  s.exec.tokens := crate::publish::tokens_from (\v -> std::env::var v |> .ok ())
+  mut s = setup_of c "{cache_root c}/work"
+  s.exec.tokens := crate::publish::tokens_from $ \v -> (std::env::var v).ok ()
   s
 
 -- ------------------------------------------------------------ commands
 
-say : ReadCaps -> String -> Effect<(), Failure, HNil>
-say caps text = caps.out.0.say (text.trim_end ().to_string ()) |> .widen
+say : ReadCaps -> String -> Effect () Failure HNil
+say caps text = (caps.out.0.say (text.trim_end ().to_string ())).widen ()
 
-status_of : Config -> Format -> Effect<(), Failure, HNil>
+status_of : Config -> Format -> Effect () Failure HNil
 status_of c format =
-  reads = reads_of (&c)
-  members = (setup (&c)).members
-  shown = reads.clone ()
-  status reads (setup (&c)) |> .map_err failure |> .flat_map (move \wa -> say shown (status_rendered (&members) (&wa.0) (&wa.1) format))
+  reads   = reads_of $ &c
+  members = (setup $ &c).members
+  shown   = reads.clone ()
+  ((status reads (setup $ &c)).map_err failure).flat_map (move \wa -> say shown $ status_rendered (&members) (&wa.0) (&wa.1) format)
 
 status_rendered : &[crate::planner::Member] -> &crate::model::World -> &crate::planner::Analysis -> Format -> String
 status_rendered members w a format =
   rs = rows members w a
-  notes = (crate::planner::plan members w (&crate::planner::Settings { max_attempts = 1 })).notes
-  case format of
-    Format::Json -> status_json (&rs) (&notes)
-    Format::Dot -> dot_of a
-    Format::Text -> status_text (&rs) (&notes)
+  notes = (crate::planner::plan members w (&crate::planner::Settings {
+    max_attempts = 1,
+  })).notes
+  | format is Format::Json = status_json (&rs) (&notes)
+  | format is Format::Dot  = dot_of a
+  | format is Format::Text = status_text (&rs) (&notes)
 
-plan_of : Config -> Format -> Option<crate::model::RepoId> -> Effect<(), Failure, HNil>
+plan_of : Config -> Format -> Option crate::model::RepoId -> Effect () Failure HNil
 plan_of c format only =
-  reads = reads_of (&c)
+  reads = reads_of $ &c
   shown = reads.clone ()
-  planned reads (setup (&c)) |> .map_err failure |> .flat_map (move \wp -> say shown (plan_rendered (only_for wp.1 only) format))
+  ((planned reads (setup $ &c)).map_err failure).flat_map (move \wp -> say shown $ plan_rendered (only_for wp.1 only) format)
 
 plan_rendered : Plan -> Format -> String
 plan_rendered p format =
-  case format of
-    Format::Json -> plan_json (&p)
-    _ -> plan_text (&p)
+  | format is Format::Json = plan_json $ &p
+  | _                      = plan_text $ &p
 
 -- A pass's ending: its plan and outcomes said; a defect in any dependee is
 -- the pass's defect (exit 101) once every other dependee has run; with
 -- `strict`, a pull request handed to a human fails the pass (exit 1). The
 -- pass's counters close the text; `--json` prints it all as one object.
-ended : ReadCaps -> bool -> bool -> Passed -> Effect<(), Failure, HNil>
+ended : ReadCaps -> bool -> bool -> Passed -> Effect () Failure HNil
 ended caps strict json done =
-  text = passed_text (&done) json
-  p = done.plan
-  outcomes = done.outcomes
-  bugs = bugs_in (&outcomes)
-  handing = p.actions.iter () |> .any is_handing
-  handed_note = p.notes.iter () |> .any is_handed
-  handed = strict && (handing || handed_note)
-  say caps text |> .flat_map (move \_u -> verdict bugs handed)
+  text        = passed_text (&done) json
+  p           = done.plan
+  outcomes    = done.outcomes
+  bugs        = bugs_in $ &outcomes
+  handing     = p.actions.iter ().any is_handing
+  handed_note = p.notes.iter ().any is_handed
+  handed      = strict && (handing || handed_note)
+  (say caps text).flat_map (move \_u -> verdict bugs handed)
 
 -- A pass as text (plan, outcomes, the counters' line) or as JSON.
-export passed_text : &Passed -> bool -> String
+pub passed_text : &Passed -> bool -> String
 passed_text done json =
-  if json
-    pass_json (&done.plan) (&done.outcomes) (&done.metrics)
-  else
-    "#{plan_text (&done.plan)}#{outcomes_text (&done.outcomes)}#{summary_text (&done.metrics)}"
+  | json = pass_json (&done.plan) (&done.outcomes) (&done.metrics)
+  | _    = "{plan_text (&done.plan)}{outcomes_text (&done.outcomes)}{summary_text (&done.metrics)}"
 
-verdict : Vec<Outcome> -> bool -> Effect<(), Failure, HNil>
+verdict : Vec Outcome -> bool -> Effect () Failure HNil
 verdict bugs handed =
-  if !bugs.is_empty ()
-    die (id_effect::Defect::new ("#{bugs.len ()} dependee(s) hit a bug: #{outcomes_text (&bugs)}"))
-  else if handed
-    fail (Failure (.to_string "a pull request needs a human (--fail-on-needs-human)"))
-  else
-    succeed (())
+  | !bugs.is_empty () = die $ id_effect::Defect::new "{bugs.len ()} dependee(s) hit a bug: {outcomes_text (&bugs)}"
+  | handed            = fail $ Failure $ "a pull request needs a human (--fail-on-needs-human)".to_string ()
+  | _                 = succeed (())
 
 is_handing : &Action -> bool
 is_handing a =
-  case a of
-    Action::NeedsHuman { .. } -> true
-    _ -> false
+  | a is Action::NeedsHuman { .. } = true
+  | _                              = false
 
 is_handed : &Note -> bool
 is_handed n =
-  case n of
-    Note::Handed { .. } -> true
-    _ -> false
+  | n is Note::Handed { .. } = true
+  | _                        = false
 
-reconcile_of : Config -> bool -> Option<crate::model::RepoId> -> bool -> bool -> Effect<(), Failure, HNil>
+reconcile_of : Config -> bool -> Option crate::model::RepoId -> bool -> bool -> Effect () Failure HNil
 reconcile_of c dry_run only strict json =
-  if dry_run
-    plan_of c (json_or_text json) only
-  else
-    reads = reads_of (&c)
+  | dry_run = plan_of c (json_or_text json) only
+  | _       =
+    reads = reads_of $ &c
     shown = reads.clone ()
-    reconcile reads (writes_of (&c)) (setup (&c)) only |> .map_err failure |> .flat_map (move \done -> ended shown strict json done)
+    ((reconcile reads (writes_of $ &c) (setup $ &c) only).map_err failure).flat_map (move \done -> ended shown strict json done)
 
 json_or_text : bool -> Format
 json_or_text json =
-  if json
-    Format::Json
-  else
-    Format::Text
+  | json = Format::Json
+  | _    = Format::Text
 
-watch_of : Config -> Option<Duration> -> bool -> Effect<(), Failure, HNil>
+watch_of : Config -> Option Duration -> bool -> Effect () Failure HNil
 watch_of c interval json =
-  every = interval |> .unwrap_or c.interval
-  reads = reads_of (&c)
-  out = reads.out.clone ()
+  every  = interval.unwrap_or c.interval
+  reads  = reads_of $ &c
+  out    = reads.out.clone ()
   report = move \r -> watched (out.clone ()) json r
-  watch reads (writes_of (&c)) (setup (&c)) every report |> .map (\_n -> ()) |> .widen
+  ((watch reads (writes_of $ &c) (setup $ &c) every report).map (\_n -> ())).widen ()
 
 -- One watch tick, said: its text and counters, or with `--json` one line
 -- of JSON per tick.
-watched : crate::caps::OutTool -> bool -> Result<Passed, EqError> -> Effect<(), id_effect::Never, HNil>
+watched : crate::caps::OutTool -> bool -> Result Passed EqError -> Effect () id_effect::Never HNil
 watched out json r =
-  case r of
-    Ok done -> out.0.say (tick_text (&done) json)
-    Err e -> out.0.warn ("pass failed: #{e}")
+  | r is Ok done = out.0.say (tick_text (&done) json)
+  | r is Err e   = out.0.warn "pass failed: {e}"
 
 tick_text : &Passed -> bool -> String
 tick_text done json =
   text = passed_text done json
-  if json
-    compact (&text)
-  else
-    text.trim_end ().to_string ()
+  | json = compact $ &text
+  | _    = text.trim_end ().to_string ()
 
-program : Command -> Config -> Effect<(), Failure, HNil>
+program : Command -> Config -> Effect () Failure HNil
 program cmd c =
-  case cmd of
-    Command::Status { format, .. } -> status_of c format
-    Command::Planned { format, .. } -> plan_of c format None
-    Command::Reconcile { dry_run, only, strict, json, .. } -> reconcile_of c dry_run only strict json
-    Command::Watch { interval, json, .. } -> watch_of c interval json
-    _ -> succeed (())
+  | cmd is Command::Status { format, .. }                         = status_of c format
+  | cmd is Command::Planned { format, .. }                        = plan_of c format None
+  | cmd is Command::Reconcile { dry_run, only, strict, json, .. } = reconcile_of c dry_run only strict json
+  | cmd is Command::Watch { interval, json, .. }                  = watch_of c interval json
+  | _                                                             = succeed (())
 
 -- ------------------------------------------------------------ main
 
-config_path : &Command -> Option<String>
+config_path : &Command -> Option String
 config_path cmd =
-  case cmd of
-    Command::Status { config, .. } -> Some (config.clone ())
-    Command::Planned { config, .. } -> Some (config.clone ())
-    Command::Reconcile { config, .. } -> Some (config.clone ())
-    Command::Watch { config, .. } -> Some (config.clone ())
-    _ -> None
+  | cmd is Command::Status { config, .. }    = Some $ config.clone ()
+  | cmd is Command::Planned { config, .. }   = Some $ config.clone ()
+  | cmd is Command::Reconcile { config, .. } = Some $ config.clone ()
+  | cmd is Command::Watch { config, .. }     = Some $ config.clone ()
+  | _                                        = None
 
-loaded : &str -> Result<Config, String>
+loaded : &str -> Result Config String
 loaded path =
-  text = (std::fs::read_to_string path |> .map_err (\e -> "config: reading #{path}: #{e}"))?
-  crate::config::parse (&text) |> .map_err (\e -> "#{path}: #{e}")
+  text = ((std::fs::read_to_string path).map_err (\e -> "config: reading {path}: {e}"))?
+  (crate::config::parse $ &text).map_err (\e -> "{path}: {e}")
 
 -- What the arguments ask for that needs no configuration, as (text, success).
-export answer : &[String] -> Option<(String, bool)>
+pub answer : &[String] -> Option (String, bool)
 answer args =
-  default_config = std::env::var "EQUILIBRIUM_CONFIG" |> .unwrap_or (.to_string "equilibrium.toml")
-  case parse args default_config of
-    Err e -> Some (("equilibrium: #{e}\n\n#{USAGE}", false))
-    Ok (Command::Help) -> Some ((.to_string USAGE, true))
-    Ok (Command::Version) -> Some (("equilibrium #{VERSION}", true))
-    Ok (Command::Example) -> Some ((EXAMPLE.trim_end () |> .to_string, true))
-    Ok _ -> None
+  default_config = (std::env::var "EQUILIBRIUM_CONFIG").unwrap_or ("equilibrium.toml".to_string ())
+  | parse args default_config is Err e                 = Some ("equilibrium: {e}\n\n{USAGE}", false)
+  | parse args default_config is Ok (Command::Help)    = Some (USAGE.to_string (), true)
+  | parse args default_config is Ok (Command::Version) = Some ("equilibrium {VERSION}", true)
+  | parse args default_config is Ok (Command::Example) = Some (EXAMPLE.trim_end ().to_string (), true)
+  | parse args default_config is Ok _                  = None
 
-export main_code : std::process::ExitCode
+pub main_code : std::process::ExitCode
 main_code =
-  args = std::env::args () |> .skip 1 |> .collect : Vec<String>
-  case answer (&args) of
-    Some r -> printed r
-    None -> configured args
+  args = ((std::env::args ()).skip 1).collect () : Vec String
+  | answer (&args) is Some r = printed r
+  | answer (&args) is None   = configured args
 
 printed : (String, bool) -> std::process::ExitCode
 printed r =
-  if r.1
-    println! \-> "#{r.0}"
+  | r.1 =
+    println! \-> "{r.0}"
     std::process::ExitCode::SUCCESS
-  else
-    eprintln! \-> "#{r.0}"
+  | _   =
+    eprintln! \-> "{r.0}"
     std::process::ExitCode::from 2
 
-configured : Vec<String> -> std::process::ExitCode
+configured : Vec String -> std::process::ExitCode
 configured args =
-  default_config = std::env::var "EQUILIBRIUM_CONFIG" |> .unwrap_or (.to_string "equilibrium.toml")
-  cmd = parse (&args) default_config |> .unwrap_or Command::Help
-  path = config_path (&cmd) |> .unwrap_or_default
-  case loaded (&path) of
-    Err e -> config_error e
-    Ok c -> run_main (terminable (supervised (program cmd c))) HNil (RunMainConfig::default ())
+  default_config = (std::env::var "EQUILIBRIUM_CONFIG").unwrap_or ("equilibrium.toml".to_string ())
+  cmd            = (parse (&args) default_config).unwrap_or Command::Help
+  path           = (config_path $ &cmd).unwrap_or_default ()
+  | loaded (&path) is Err e = config_error e
+  | loaded (&path) is Ok c  = run_main (terminable $ supervised $ program cmd c) HNil (RunMainConfig::default ())
 
 config_error : String -> std::process::ExitCode
 config_error e =
-  eprintln! \-> "error: #{e}"
+  eprintln! \-> "error: {e}"
   std::process::ExitCode::from 1
 
-#[cfg(test)]
-arg : &str -> Vec<String>
-arg a = .to_vec ([a.to_string ()])
+@cfg test
+arg : &str -> Vec String
+arg a = [a.to_string ()].to_vec ()
 
 test "help, version and example-config answer without a configuration"
-  help = answer (&(arg "--help")) |> .expect "an answer"
+  help = (answer $ &(arg "--help")).expect "an answer"
   assert! \-> help.1 && help.0.contains "equilibrium reconcile"
-  version = answer (&(arg "--version")) |> .expect "an answer"
+  version = (answer $ &(arg "--version")).expect "an answer"
   assert! \-> version.0.starts_with "equilibrium "
-  example = answer (&(arg "example-config")) |> .expect "an answer"
-  assert! \-> crate::config::parse (&example.0) |> .is_ok
+  example = (answer $ &(arg "example-config")).expect "an answer"
+  assert! \-> (crate::config::parse $ &example.0).is_ok ()
 
 test "a usage error answers, unsuccessfully, naming the problem"
-  r = answer (&(arg "frobnicate")) |> .expect "an answer"
+  r = (answer $ &(arg "frobnicate")).expect "an answer"
   assert! \-> !r.1 && r.0.contains "frobnicate"
-  assert! \-> answer (&(arg "status")) |> .is_none
+  assert! \-> (answer $ &(arg "status")).is_none ()
 
 test "a failure prints as its message"
-  f = Failure (.to_string "config: x")
-  shown = "#{f:?}"
+  f     = Failure $ "config: x".to_string ()
+  shown = "{f | ?}"
   assert_eq! \-> shown \-> "config: x"

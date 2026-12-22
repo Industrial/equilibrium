@@ -1,73 +1,76 @@
 -- The live `Out` capability (caps.vlt) and a recording double: effect code
 -- never prints, it says.
 
-import crate::caps::{Out, OutTool}
-import id_effect::{Effect, HNil, Never, sync}
 import std::io::Write
 import std::sync::{Arc, Mutex}
 
+import id_effect::{Effect, HNil, Never, sync}
+
+import crate::caps::{Out, OutTool}
+
 -- stdout and stderr, a line at a time, flushed.
-export data Live = Live
+pub data Live = Live
 
 instance Out Live
-  say : &self -> String -> Effect<(), Never, HNil>
-  say self line = sync (move \-> to_stdout (&line))
+  say : &Self -> String -> Effect () Never HNil
+  say it line = sync $ move \-> to_stdout $ &line
 
-  warn : &self -> String -> Effect<(), Never, HNil>
-  warn self line = sync (move \-> to_stderr (&line))
+  warn : &Self -> String -> Effect () Never HNil
+  warn it line = sync $ move \-> to_stderr $ &line
 
 to_stdout : &str -> ()
 to_stdout line =
-  mut out = std::io::stdout () |> .lock
-  out.write_all ("#{line}\n".as_bytes ()) |> .ok ()
-  out.flush () |> .ok ()
+  mut out = (std::io::stdout ()).lock ()
+  (out.write_all ("{line}\n".as_bytes ())).ok ()
+  out.flush ().ok ()
   ()
 
 to_stderr : &str -> ()
 to_stderr line =
-  mut err = std::io::stderr () |> .lock
-  err.write_all ("#{line}\n".as_bytes ()) |> .ok ()
-  err.flush () |> .ok ()
+  mut err = (std::io::stderr ()).lock ()
+  (err.write_all ("{line}\n".as_bytes ())).ok ()
+  err.flush ().ok ()
   ()
 
-export live : OutTool
-live = OutTool (Arc::new Live)
+pub live : OutTool
+live = OutTool $ Arc::new Live
 
 -- For tests: every line said, in order; warnings prefixed `warn: `.
-export data Recording { export lines Arc<Mutex<Vec<String>>> }
-  deriving (Clone, Default)
+@derive Clone Default
+pub data Recording
+  pub lines (Arc (Mutex (Vec String)))
 
 recorded : &Recording -> String -> ()
 recorded r line =
-  if r.lines.lock () is Ok held
+  | r.lines.lock () is Ok held =
     mut g = held
     g.push line
   ()
 
 instance Out Recording
-  say : &self -> String -> Effect<(), Never, HNil>
-  say self line =
-    r = self.clone ()
-    sync (move \-> recorded (&r) line)
+  say : &Self -> String -> Effect () Never HNil
+  say it line =
+    r = it.clone ()
+    sync $ move \-> recorded (&r) line
 
-  warn : &self -> String -> Effect<(), Never, HNil>
-  warn self line =
-    r = self.clone ()
-    sync (move \-> recorded (&r) ("warn: #{line}"))
+  warn : &Self -> String -> Effect () Never HNil
+  warn it line =
+    r = it.clone ()
+    sync $ move \-> recorded (&r) "warn: {line}"
 
-export recording : Recording -> OutTool
-recording r = OutTool (Arc::new r)
+pub recording : Recording -> OutTool
+recording r = OutTool $ Arc::new r
 
 -- The lines recorded so far.
-export said : &Recording -> Vec<String>
-said r = r.lines.lock () |> .map (\v -> v.clone ()) |> .unwrap_or_default
+pub said : &Recording -> Vec String
+said r = (r.lines.lock ().map (\v -> v.clone ())).unwrap_or_default ()
 
 test "a recording keeps lines in order, warnings marked"
-  r = Recording::default ()
-  out = recording (r.clone ())
-  id_effect::testing::expect_exit_success (id_effect::testing::run_test (out.0.say (.to_string "one") |> .flat_map (move \_ -> out.0.warn (.to_string "two"))))
-  assert_eq! \-> said (&r) \-> .to_vec ([.to_string "one", .to_string "warn: two"])
+  r   = Recording::default ()
+  out = recording $ r.clone ()
+  id_effect::testing::expect_exit_success $ id_effect::testing::run_test $ (out.0.say ("one".to_string ())).flat_map (move \_ -> out.0.warn ("two".to_string ()))
+  assert_eq! \-> said $ &r \-> ["one".to_string (), "warn: two".to_string ()].to_vec ()
 
 test "the live output says and warns without failing"
-  id_effect::testing::expect_exit_success (id_effect::testing::run_test (live ().0.say (.to_string "equilibrium out test")))
-  id_effect::testing::expect_exit_success (id_effect::testing::run_test (live ().0.warn (.to_string "equilibrium out test")))
+  id_effect::testing::expect_exit_success $ id_effect::testing::run_test $ (live ()).0.say ("equilibrium out test".to_string ())
+  id_effect::testing::expect_exit_success $ id_effect::testing::run_test $ (live ()).0.warn ("equilibrium out test".to_string ())

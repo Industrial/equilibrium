@@ -38,404 +38,484 @@ import crate::version::{Level, next_version, notes_of, release_level, tag_of}
 -- A configured repository: whether equilibrium may release it, whether it
 -- publishes its packages after a release, and extra
 -- manifest paths beyond the root ones.
-export data Member { export repo RepoId, export release bool, export manifests Vec<String>, export publish bool, export ignore Vec<String> }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Member
+  pub repo      RepoId
+  pub release   bool
+  pub manifests (Vec String)
+  pub publish   bool
+  pub ignore    (Vec String)
 
-export data Settings { export max_attempts u32 }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Settings
+  pub max_attempts u32
 
 -- What the planner derived from the world, for `status` as much as for `plan`.
 --   behind   (dependee, dependency, dep, pinned → newest) for every edge behind;
 --   settled  the members that are settled;
-export data Analysis
-  { export graph Graph
-  , export edges Vec<Edge>
-  , export behind Vec<(Edge, semver::Version)>
-  , export settled Vec<RepoId>
-  , export notes Vec<Note>
-  }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Analysis
+  pub graph   Graph
+  pub edges   (Vec Edge)
+  pub behind  (Vec (Edge, semver::Version))
+  pub settled (Vec RepoId)
+  pub notes   (Vec Note)
 
 -- ------------------------------------------------------------ edges
 
-ids_of : &[Member] -> Vec<RepoId>
-ids_of members = members.iter () |> .map (\m -> m.repo.clone ()) |> .collect
+ids_of : &[Member] -> Vec RepoId
+ids_of members = (members.iter ().map (\m -> m.repo.clone ())).collect ()
 
 is_member : &[Member] -> &RepoId -> bool
-is_member members r = members.iter () |> .any (\m -> &m.repo == r)
+is_member members r = members.iter ().any (\m -> &m.repo == r)
 
 -- What each member publishes to a registry.
-export published_by : &[Member] -> &[Snapshot] -> Vec<(RepoId, Package)>
+pub published_by : &[Member] -> &[Snapshot] -> Vec (RepoId, Package)
 published_by members snapshots =
   mut out = Vec::new ()
-  for s in snapshots
-    if is_member members (&s.repo)
-      for p in packages_of s
-        out.push ((s.repo.clone (), p))
+  mut it = snapshots.into_iter ()
+  loop
+    Some s = it.next () else break
+    | is_member members $ &s.repo =
+      mut it1 = (packages_of s).into_iter ()
+      loop
+        Some p = it1.next () else break
+        out.push (s.repo.clone (), p)
   out
 
 -- The member a dependency points at, other than the dependee itself.
-resolve : &[Member] -> &[(RepoId, Package)] -> &RepoId -> &Dep -> Option<RepoId>
+resolve : &[Member] -> &[(RepoId, Package)] -> &RepoId -> &Dep -> Option RepoId
 resolve members pkgs me d =
-  case &d.source of
-    Source::Git { repo, .. } -> other_member members me repo
-    Source::Registry { registry, package, .. } -> package_owner pkgs me d registry package
+  | &d.source is Source::Git { repo, .. }                   = other_member members me repo
+  | &d.source is Source::Registry { registry, package, .. } = package_owner pkgs me d registry package
 
-other_member : &[Member] -> &RepoId -> &RepoId -> Option<RepoId>
+other_member : &[Member] -> &RepoId -> &RepoId -> Option RepoId
 other_member members me r =
-  if r != me && is_member members r
-    Some (r.clone ())
-  else
-    None
+  | r != me && is_member members r = Some $ r.clone ()
+  | _                              = None
 
-package_owner : &[(RepoId, Package)] -> &RepoId -> &Dep -> &str -> &str -> Option<RepoId>
+package_owner : &[(RepoId, Package)] -> &RepoId -> &Dep -> &str -> &str -> Option RepoId
 package_owner pkgs me d registry package =
   wanted = normalise d.ecosystem package
-  found = pkgs.iter () |> .find (\o -> &o.0 != me && o.1.registry == registry && normalise o.1.ecosystem (&o.1.name) == wanted)
-  found |> .map (\o -> o.0.clone ())
+  found  = pkgs.iter ().find (\o -> &o.0 != me && o.1.registry == registry && normalise o.1.ecosystem (&o.1.name) == wanted)
+  found.map (\o -> o.0.clone ())
 
 -- Every dependency of a member on another member, and the manifests that
 -- could not be read.
-export edges_of : &[Member] -> &[Snapshot] -> (Vec<Edge>, Vec<Note>)
+pub edges_of : &[Member] -> &[Snapshot] -> (Vec Edge, Vec Note)
 edges_of members snapshots =
-  pkgs = published_by members snapshots
+  pkgs      = published_by members snapshots
   mut edges = Vec::new ()
   mut notes = Vec::new ()
-  for s in snapshots
-    if is_member members (&s.repo) && !s.archived
+  mut it = snapshots.into_iter ()
+  loop
+    Some s = it.next () else break
+    | is_member members (&s.repo) && !s.archived =
       found = deps_of s
-      for p in found.1
-        notes.push (Note::Unreadable { repo = s.repo.clone (), why = "#{p.0}: #{p.1}" })
-      for d in found.0
-        if resolve members (&pkgs) (&s.repo) (&d) is Some r
-          if ignores members (&s.repo) (&d.name)
-            notes.push (Note::Ignored { repo = s.repo.clone (), dep = d.name.clone () })
-          else
-            edges.push (Edge { dependee = s.repo.clone (), dependency = r, dep = d })
+      mut it1 = found.1.into_iter ()
+      loop
+        Some p = it1.next () else break
+        notes.push (Note::Unreadable {
+          repo = s.repo.clone (),
+          why = "{p.0}: {p.1}",
+        })
+      mut it1 = found.0.into_iter ()
+      loop
+        Some d = it1.next () else break
+        | resolve members (&pkgs) (&s.repo) (&d) is Some r =
+          | ignores members (&s.repo) $ &d.name = notes.push (Note::Ignored {
+            repo = s.repo.clone (),
+            dep = d.name.clone (),
+          })
+          | _                                   = edges.push (Edge {
+            dependee = s.repo.clone (),
+            dependency = r,
+            dep = d,
+          })
   notes.dedup ()
   (edges, notes)
 
 -- Whether the member's configuration leaves this dependency where it is.
 ignores : &[Member] -> &RepoId -> &str -> bool
-ignores members r name = members.iter () |> .any (\m -> &m.repo == r && (m.ignore.iter () |> .any (\i -> i == name)))
+ignores members r name = members.iter ().any (\m -> &m.repo == r && m.ignore.iter ().any (\i -> i == name))
 
 -- The registry packages whose newest published version the observer must
 -- read: every registry dependency that resolves to a member, and every
 -- package a publishing member publishes (to see whether its release is
 -- published yet).
-export wanted : &[Member] -> &[Snapshot] -> Vec<(String, String)>
+pub wanted : &[Member] -> &[Snapshot] -> Vec (String, String)
 wanted members snapshots =
   found = edges_of members snapshots
-  mut out : Vec<(String, String)> = Vec::new ()
-  for e in found.0
-    if &e.dep.source is Source::Registry { registry, package, .. }
+  mut out : Vec (String, String) = Vec::new ()
+  mut it = found.0.into_iter ()
+  loop
+    Some e = it.next () else break
+    | &e.dep.source is Source::Registry { registry, package, .. } =
       key = (registry.clone (), package.clone ())
-      if !out.contains (&key)
-        out.push key
-  for p in publishing members snapshots
+      | !out.contains (&key) = out.push key
+  mut it = (publishing members snapshots).into_iter ()
+  loop
+    Some p = it.next () else break
     key = (p.package.registry.clone (), p.package.name.clone ())
-    if !out.contains (&key)
-      out.push key
+    | !out.contains (&key) = out.push key
   out.sort ()
   out
 
 -- What the publishing members publish.
-publishing : &[Member] -> &[Snapshot] -> Vec<Publication>
+publishing : &[Member] -> &[Snapshot] -> Vec Publication
 publishing members snapshots =
   mut out = Vec::new ()
-  for s in snapshots
-    if member_of members (&s.repo) is Some m
-      out.extend (publications_of m.publish s)
+  mut it = snapshots.into_iter ()
+  loop
+    Some s = it.next () else break
+    | member_of members (&s.repo) is Some m = out.extend (publications_of m.publish s)
   out
 
 -- ------------------------------------------------------------ behind
 
 -- The dependency's newest release, when the edge's pin is older.
-export behind_of : &World -> &Edge -> Option<semver::Version>
+pub behind_of : &World -> &Edge -> Option semver::Version
 behind_of w e =
-  s = (snapshot_of w (&e.dependency))?
-  rel = (latest (&s))?
-  pinned = (e.dep.pinned.clone ())?
-  if pinned < rel.version
-    Some rel.version
-  else
-    None
+  s      = (snapshot_of w (&e.dependency))?
+  rel    = (latest $ &s)?
+  pinned = e.dep.pinned.clone ()?
+  | pinned < rel.version = Some rel.version
+  | _                    = None
 
 -- Whether `to` can be depended on yet: a registry package must have it
 -- published; a git tag is there once the release is.
 available : &World -> &Dep -> &semver::Version -> bool
 available w d to =
-  case &d.source of
-    Source::Git { .. } -> true
-    Source::Registry { registry, package, .. } -> published_at_least w (&package_key registry package) to
+  | &d.source is Source::Git { .. }                         = true
+  | &d.source is Source::Registry { registry, package, .. } = published_at_least w (&package_key registry package) to
 
 published_at_least : &World -> &str -> &semver::Version -> bool
-published_at_least w key to = w.published.iter () |> .any (\p -> p.0 == key && &p.1 >= to)
+published_at_least w key to = w.published.iter ().any (\p -> p.0 == key && &p.1 >= to)
 
 -- The bump of a behind edge, when its target is available.
-export bump_of : &World -> &Edge -> Option<Bump>
+pub bump_of : &World -> &Edge -> Option Bump
 bump_of w e =
-  s = (snapshot_of w (&e.dependency))?
-  rel = (latest (&s))?
-  if available w (&e.dep) (&rel.version)
-    Some (Bump { dep = e.dep.clone (), dependency = e.dependency.clone (), to = rel.version, tag = rel.tag })
-  else
-    None
+  s   = (snapshot_of w (&e.dependency))?
+  rel = (latest $ &s)?
+  | available w (&e.dep) $ &rel.version = Some (Bump {
+    dep = e.dep.clone (),
+    dependency = e.dependency.clone (),
+    to = rel.version,
+    tag = rel.tag,
+  })
+  | _                                   = None
 
 -- ------------------------------------------------------------ settled
 
 -- Merged equilibrium work on the default branch since the newest release, in
 -- a repository equilibrium may release (one that has released before).
-export release_pending : &Member -> &Snapshot -> bool
-release_pending m s =
-  m.release && can_push s.permission && !s.archived && !s.releases.is_empty () && (s.pulls.iter () |> .any (\p -> merged_in s p))
+pub release_pending : &Member -> &Snapshot -> bool
+release_pending m s = m.release && can_push s.permission && !s.archived && !s.releases.is_empty () && s.pulls.iter ().any (\p -> merged_in s p)
 
 merged_in : &Snapshot -> &Pull -> bool
 merged_in s p =
-  case &p.merge_commit of
-    Some oid -> p.state == PullState::Merged && (s.history.iter () |> .any (\c -> &c.oid == oid))
-    None -> false
+  | &p.merge_commit is Some oid = p.state == PullState::Merged && s.history.iter ().any (\c -> &c.oid == oid)
+  | &p.merge_commit is None     = false
 
-member_of : &[Member] -> &RepoId -> Option<Member>
-member_of members r = members.iter () |> .find (\m -> &m.repo == r) |> .cloned ()
+member_of : &[Member] -> &RepoId -> Option Member
+member_of members r = (members.iter ().find (\m -> &m.repo == r)).cloned ()
 
 is_behind : &World -> &[(Edge, semver::Version)] -> &RepoId -> bool
-is_behind _w behind r = behind.iter () |> .any (\b -> &b.0.dependee == r)
+is_behind _w behind r = behind.iter ().any (\b -> &b.0.dependee == r)
 
 -- One member, given the members settled before it.
 node_settled : &[Member] -> &World -> &Graph -> &[(Edge, semver::Version)] -> &[RepoId] -> &RepoId -> bool
 node_settled members w g behind done r =
   observed = snapshot_of w r
-  pending = case (&observed, member_of members r) of
-    (Some s, Some m) -> release_pending (&m) s
-    _ -> true
-  deps_done = dependencies_of g r |> .iter |> .all (\d -> done.contains d)
+  pending =
+    | (&observed, member_of members r) is (Some s, Some m) = release_pending (&m) s
+    | _                                                    = true
+  deps_done = (dependencies_of g r).iter ().all (\d -> done.contains d)
   observed.is_some () && !pending && !(is_behind w behind r) && deps_done
 
-export settled_of : &[Member] -> &World -> &Graph -> &[(Edge, semver::Version)] -> Vec<RepoId>
+pub settled_of : &[Member] -> &World -> &Graph -> &[(Edge, semver::Version)] -> Vec RepoId
 settled_of members w g behind =
-  mut done : Vec<RepoId> = Vec::new ()
-  for wave in waves g
-    for r in wave
-      if node_settled members w g behind (&done) (&r)
-        done.push r
+  mut done : Vec RepoId = Vec::new ()
+  mut it = (waves g).into_iter ()
+  loop
+    Some wave = it.next () else break
+    mut it1 = wave.into_iter ()
+    loop
+      Some r = it1.next () else break
+      | node_settled members w g behind (&done) $ &r = done.push r
   done.sort ()
   done
 
-unpinned_notes : &[Edge] -> Vec<Note>
-unpinned_notes edges =
-  edges.iter () |> .filter (\e -> e.dep.pinned.is_none ()) |> .map (\e -> Note::Unpinned { repo = e.dependee.clone (), dep = e.dep.name.clone (), why = .to_string "not pinned to a release" }) |> .collect
+unpinned_notes : &[Edge] -> Vec Note
+unpinned_notes edges = ((edges.iter ().filter (\e -> e.dep.pinned.is_none ())).map (\e -> Note::Unpinned {
+  repo = e.dependee.clone (),
+  dep = e.dep.name.clone (),
+  why = "not pinned to a release".to_string (),
+})).collect ()
 
-export analyse : &[Member] -> &World -> Analysis
+pub analyse : &[Member] -> &World -> Analysis
 analyse members w =
-  found = edges_of members (&w.snapshots)
-  g = build (ids_of members) (found.0.clone ())
-  behind = found.0.iter () |> .filter_map (\e -> behind_of w e |> .map (\v -> (e.clone (), v))) |> .collect : Vec<(Edge, semver::Version)>
-  settled = settled_of members w (&g) (&behind)
+  found     = edges_of members $ &w.snapshots
+  g         = build (ids_of members) (found.0.clone ())
+  behind    = (found.0.iter ().filter_map (\e -> (behind_of w e).map (\v -> (e.clone (), v)))).collect () : Vec (Edge, semver::Version)
+  settled   = settled_of members w (&g) $ &behind
   mut notes = found.1
-  notes.extend (unpinned_notes (&found.0))
-  Analysis { graph = g, edges = found.0, behind, settled, notes }
+  notes.extend (unpinned_notes $ &found.0)
+  Analysis {
+    graph = g,
+    edges = found.0,
+    behind,
+    settled,
+    notes,
+  }
 
 -- ------------------------------------------------------------ deciding
 
 -- The action that moves a dependee to `t`.
-update : &Snapshot -> Target -> Option<Pull> -> Action
+update : &Snapshot -> Target -> Option Pull -> Action
 update s t p =
   owned = can_push s.permission
-  issue = if owned
-    s.issue.clone ()
-  else
-    None
-  Action::Update { repo = s.repo.clone (), base = s.default_branch.clone (), head = s.head.clone (), branch = s.branch.clone (), target = t, fork = !owned, pull = p, issue }
+  issue =
+    | owned = s.issue.clone ()
+    | _     = None
+  Action::Update {
+    repo = s.repo.clone (),
+    base = s.default_branch.clone (),
+    head = s.head.clone (),
+    branch = s.branch.clone (),
+    target = t,
+    fork = !owned,
+    pull = p,
+    issue,
+  }
 
 -- The release of merged, unreleased work: the next version by its commits,
 -- and what it publishes when the member publishes (the release is at the
 -- head, so the head's manifests are the release's).
-export publish_of : &Member -> &Snapshot -> Action
+pub publish_of : &Member -> &Snapshot -> Action
 publish_of m s =
-  prev = latest s |> .map (\r -> r.version)
-  level = release_level (&s.history) |> .unwrap_or Level::Patch
-  v = next_version (prev.as_ref ()) level
-  Action::Publish { repo = s.repo.clone (), tag = tag_of (&v), version = v, commit = s.head.clone (), notes = notes_of (&s.history), packages = publications_of m.publish s }
+  prev  = (latest s).map (\r -> r.version)
+  level = (release_level $ &s.history).unwrap_or Level::Patch
+  v     = next_version (prev.as_ref ()) level
+  Action::Publish {
+    repo = s.repo.clone (),
+    tag = tag_of $ &v,
+    version = v,
+    commit = s.head.clone (),
+    notes = notes_of $ &s.history,
+    packages = publications_of m.publish s,
+  }
 
 -- A publishing member whose newest release is its head and names a version
 -- a registry does not have yet (a publish that failed or was interrupted
 -- after its release): those packages, published again under the same
 -- release (the release itself is an ensure, already there).
-export unpublished : &Member -> &World -> &Snapshot -> Vec<Publication>
+pub unpublished : &Member -> &World -> &Snapshot -> Vec Publication
 unpublished m w s =
-  case latest s of
-    None -> Vec::new ()
-    Some r -> unpublished_at m w s (&r)
+  | latest s is None   = Vec::new ()
+  | latest s is Some r = unpublished_at m w s $ &r
 
-unpublished_at : &Member -> &World -> &Snapshot -> &Release -> Vec<Publication>
+unpublished_at : &Member -> &World -> &Snapshot -> &Release -> Vec Publication
 unpublished_at m w s r =
-  if !m.release || s.archived || r.commit != s.head
-    Vec::new ()
-  else
-    publications_of m.publish s |> .into_iter |> .filter (\p -> registry_behind w p) |> .collect
+  | !m.release || s.archived || r.commit != s.head = Vec::new ()
+  | _                                              = ((publications_of m.publish s).into_iter ().filter (\p -> registry_behind w p)).collect ()
 
 registry_behind : &World -> &Publication -> bool
 registry_behind w p =
-  if p.version.is_none ()
-    false
-  else
-    key = package_key (&p.package.registry) (&p.package.name)
-    newest = w.published.iter () |> .filter (\x -> x.0 == key) |> .map (\x -> x.1.clone ()) |> .max ()
+  | p.version.is_none () = false
+  | _                    =
+    key    = package_key (&p.package.registry) (&p.package.name)
+    newest = ((w.published.iter ().filter (\x -> x.0 == key)).map (\x -> x.1.clone ())).max ()
     !(already_there p newest)
 
-republish_of : &Snapshot -> Vec<Publication> -> Option<Action>
+republish_of : &Snapshot -> Vec Publication -> Option Action
 republish_of s packages =
   r = (latest s)?
-  Some (Action::Publish { repo = s.repo.clone (), tag = r.tag, version = r.version, commit = r.commit, notes = String::new (), packages })
+  Some (Action::Publish {
+    repo = s.repo.clone (),
+    tag = r.tag,
+    version = r.version,
+    commit = r.commit,
+    notes = String::new (),
+    packages,
+  })
 
-none : (Vec<Action>, Vec<Note>)
+none : (Vec Action, Vec Note)
 none = (Vec::new (), Vec::new ())
 
-act : Action -> (Vec<Action>, Vec<Note>)
-act a = (.to_vec ([a]), Vec::new ())
+act : Action -> (Vec Action, Vec Note)
+act a = ([a].to_vec (), Vec::new ())
 
-note : Note -> (Vec<Action>, Vec<Note>)
-note n = (Vec::new (), .to_vec ([n]))
+note : Note -> (Vec Action, Vec Note)
+note n = (Vec::new (), [n].to_vec ())
 
 -- A red pull request on the current target in an owned repository.
-on_red : &Snapshot -> &Settings -> Target -> Pull -> (Vec<Action>, Vec<Note>)
+on_red : &Snapshot -> &Settings -> Target -> Pull -> (Vec Action, Vec Note)
 on_red s st t p =
-  m = parse (&p.body) |> .unwrap_or_default
-  if m.human
-    note (Note::Handed { repo = s.repo.clone (), pull = p.number })
-  else if m.attempt < st.max_attempts
-    act (Action::Fix { repo = s.repo.clone (), target = t, attempt = m.attempt + 1, pull = p })
-  else
-    act (Action::NeedsHuman { repo = s.repo.clone (), why = "CI is still red after #{m.attempt} agent attempt(s)", pull = p })
+  m = (parse $ &p.body).unwrap_or_default ()
+  | m.human                     = note (Note::Handed {
+    repo = s.repo.clone (),
+    pull = p.number,
+  })
+  | m.attempt < st.max_attempts = act (Action::Fix {
+    repo = s.repo.clone (),
+    target = t,
+    attempt = m.attempt + 1,
+    pull = p,
+  })
+  | _                           = act (Action::NeedsHuman {
+    repo = s.repo.clone (),
+    why = "CI is still red after {m.attempt} agent attempt(s)",
+    pull = p,
+  })
 
 -- An open pull request already on the current target.
-on_open : &Snapshot -> &Settings -> Target -> Pull -> (Vec<Action>, Vec<Note>)
+on_open : &Snapshot -> &Settings -> Target -> Pull -> (Vec Action, Vec Note)
 on_open s st t p =
-  if !(can_push s.permission)
-    note (Note::TheirTurn { repo = s.repo.clone (), pull = p.number })
-  else
-    case p.ci of
-      Ci::Failing -> on_red s st t p
-      Ci::Running -> note (Note::CiRunning { repo = s.repo.clone (), pull = p.number })
-      _ -> on_green s p
+  | !(can_push s.permission) = note (Note::TheirTurn {
+    repo = s.repo.clone (),
+    pull = p.number,
+  })
+  | _                        =
+    | p.ci is Ci::Failing = on_red s st t p
+    | p.ci is Ci::Running = note (Note::CiRunning {
+      repo = s.repo.clone (),
+      pull = p.number,
+    })
+    | _                   = on_green s p
 
-on_green : &Snapshot -> Pull -> (Vec<Action>, Vec<Note>)
+on_green : &Snapshot -> Pull -> (Vec Action, Vec Note)
 on_green s p =
-  if p.auto_merge
-    note (Note::CiRunning { repo = s.repo.clone (), pull = p.number })
-  else
-    act (Action::ArmMerge { repo = s.repo.clone (), pull = p })
+  | p.auto_merge = note (Note::CiRunning {
+    repo = s.repo.clone (),
+    pull = p.number,
+  })
+  | _            = act (Action::ArmMerge {
+    repo = s.repo.clone (),
+    pull = p,
+  })
 
 same_target : &Pull -> &Target -> bool
-same_target p t = parse (&p.body) |> .map (\m -> m.target == t.hash) |> .unwrap_or false
+same_target p t = ((parse $ &p.body).map (\m -> m.target == t.hash)).unwrap_or false
 
 -- A dependee behind, its dependencies settled: by its newest pull request.
-by_pull : &Snapshot -> &Settings -> Target -> (Vec<Action>, Vec<Note>)
+by_pull : &Snapshot -> &Settings -> Target -> (Vec Action, Vec Note)
 by_pull s st t =
-  case newest_pull s of
-    None -> act (update s t None)
-    Some p -> by_state s st t p
+  | newest_pull s is None   = act $ update s t None
+  | newest_pull s is Some p = by_state s st t p
 
-by_state : &Snapshot -> &Settings -> Target -> Pull -> (Vec<Action>, Vec<Note>)
+by_state : &Snapshot -> &Settings -> Target -> Pull -> (Vec Action, Vec Note)
 by_state s st t p =
-  same = same_target (&p) (&t)
-  case p.state of
-    PullState::Open -> open_pull s st t p same
-    PullState::Closed -> closed_pull s t p same
-    PullState::Merged -> merged_pull s t p same
+  same = same_target (&p) $ &t
+  | p.state is PullState::Open   = open_pull s st t p same
+  | p.state is PullState::Closed = closed_pull s t p same
+  | p.state is PullState::Merged = merged_pull s t p same
 
-open_pull : &Snapshot -> &Settings -> Target -> Pull -> bool -> (Vec<Action>, Vec<Note>)
+open_pull : &Snapshot -> &Settings -> Target -> Pull -> bool -> (Vec Action, Vec Note)
 open_pull s st t p same =
-  if same
-    on_open s st t p
-  else
-    act (update s t (Some p))
+  | same = on_open s st t p
+  | _    = act $ update s t $ Some p
 
-closed_pull : &Snapshot -> Target -> Pull -> bool -> (Vec<Action>, Vec<Note>)
+closed_pull : &Snapshot -> Target -> Pull -> bool -> (Vec Action, Vec Note)
 closed_pull s t p same =
-  if same
-    note (Note::Declined { repo = s.repo.clone (), pull = p.number })
-  else
-    act (update s t None)
+  | same = note (Note::Declined {
+    repo = s.repo.clone (),
+    pull = p.number,
+  })
+  | _    = act $ update s t None
 
 -- Merged on this very target and still behind: the merge did not move the
 -- pins (a human changed the branch); a human looks, equilibrium does not
 -- open the same pull request again.
-merged_pull : &Snapshot -> Target -> Pull -> bool -> (Vec<Action>, Vec<Note>)
+merged_pull : &Snapshot -> Target -> Pull -> bool -> (Vec Action, Vec Note)
 merged_pull s t p same =
-  if same
-    note (Note::Handed { repo = s.repo.clone (), pull = p.number })
-  else
-    act (update s t None)
+  | same = note (Note::Handed {
+    repo = s.repo.clone (),
+    pull = p.number,
+  })
+  | _    = act $ update s t None
 
 -- The dependencies a member waits on: any that is not settled.
-waiting_on : &Analysis -> &RepoId -> Vec<RepoId>
-waiting_on a r = dependencies_of (&a.graph) r |> .into_iter |> .filter (\d -> !(a.settled.contains d)) |> .collect
+waiting_on : &Analysis -> &RepoId -> Vec RepoId
+waiting_on a r = ((dependencies_of (&a.graph) r).into_iter ().filter (\d -> !(a.settled.contains d))).collect ()
 
-behind_edges : &Analysis -> &RepoId -> Vec<Edge>
-behind_edges a r = a.behind.iter () |> .filter (\b -> &b.0.dependee == r) |> .map (\b -> b.0.clone ()) |> .collect
+behind_edges : &Analysis -> &RepoId -> Vec Edge
+behind_edges a r = ((a.behind.iter ().filter (\b -> &b.0.dependee == r)).map (\b -> b.0.clone ())).collect ()
 
 -- One observed, unarchived member outside any cycle.
-decide_member : &Analysis -> &World -> &Settings -> &Member -> &Snapshot -> (Vec<Action>, Vec<Note>)
+decide_member : &Analysis -> &World -> &Settings -> &Member -> &Snapshot -> (Vec Action, Vec Note)
 decide_member a w st m s =
-  edges = behind_edges a (&m.repo)
-  waiting = waiting_on a (&m.repo)
-  if release_pending m s
-    act (publish_of m s)
-  else if edges.is_empty ()
-    republished s (unpublished m w s)
-  else if !waiting.is_empty ()
-    note (Note::Waiting { repo = m.repo.clone (), on = waiting })
-  else
-    bumps = edges.iter () |> .filter_map (\e -> bump_of w e) |> .collect : Vec<Bump>
+  edges   = behind_edges a $ &m.repo
+  waiting = waiting_on a $ &m.repo
+  | release_pending m s  = act $ publish_of m s
+  | edges.is_empty ()    = republished s $ unpublished m w s
+  | !waiting.is_empty () = note (Note::Waiting {
+    repo = m.repo.clone (),
+    on = waiting,
+  })
+  | _                    =
+    bumps = (edges.iter ().filter_map (\e -> bump_of w e)).collect () : Vec Bump
     on_bumps a st s edges bumps
 
-republished : &Snapshot -> Vec<Publication> -> (Vec<Action>, Vec<Note>)
+republished : &Snapshot -> Vec Publication -> (Vec Action, Vec Note)
 republished s stale =
-  if stale.is_empty ()
+  | stale.is_empty () =
     return none ()
-  case republish_of s stale of
-    Some a -> act a
-    None -> none ()
 
-on_bumps : &Analysis -> &Settings -> &Snapshot -> Vec<Edge> -> Vec<Bump> -> (Vec<Action>, Vec<Note>)
+  | republish_of s stale is Some a = act a
+  | republish_of s stale is None   = none ()
+
+on_bumps : &Analysis -> &Settings -> &Snapshot -> Vec Edge -> Vec Bump -> (Vec Action, Vec Note)
 on_bumps _a st s edges bumps =
-  if bumps.is_empty ()
-    on = edges.iter () |> .map (\e -> e.dependency.clone ()) |> .collect : Vec<RepoId>
-    note (Note::Waiting { repo = s.repo.clone (), on })
-  else
-    by_pull s st (target_of bumps)
+  | bumps.is_empty () =
+    on = (edges.iter ().map (\e -> e.dependency.clone ())).collect () : Vec RepoId
+    note (Note::Waiting {
+      repo = s.repo.clone (),
+      on,
+    })
+  | _                 = by_pull s st $ target_of bumps
 
-decide : &Analysis -> &World -> &Settings -> &[RepoId] -> &Member -> (Vec<Action>, Vec<Note>)
+decide : &Analysis -> &World -> &Settings -> &[RepoId] -> &Member -> (Vec Action, Vec Note)
 decide a w st stuck m =
-  case snapshot_of w (&m.repo) of
-    None -> none ()
-    Some s -> decide_observed a w st stuck m s
+  | snapshot_of w (&m.repo) is None   = none ()
+  | snapshot_of w (&m.repo) is Some s = decide_observed a w st stuck m s
 
-decide_observed : &Analysis -> &World -> &Settings -> &[RepoId] -> &Member -> Snapshot -> (Vec<Action>, Vec<Note>)
+decide_observed : &Analysis -> &World -> &Settings -> &[RepoId] -> &Member -> Snapshot -> (Vec Action, Vec Note)
 decide_observed a w st stuck m s =
-  if s.archived
-    note (Note::Archived { repo = (m.repo.clone ()) })
-  else if stuck.contains (&m.repo)
-    none ()
-  else
-    decide_member a w st m (&s)
+  | s.archived               = note (Note::Archived {
+    repo = m.repo.clone (),
+  })
+  | stuck.contains (&m.repo) = none ()
+  | _                        = decide_member a w st m $ &s
 
 -- One pass's plan.
-export plan : &[Member] -> &World -> &Settings -> Plan
+pub plan : &[Member] -> &World -> &Settings -> Plan
 plan members w st =
-  a = analyse members w
-  mut stuck = in_cycle (&a.graph)
-  stuck.extend (blocked (&a.graph))
+  a         = analyse members w
+  mut stuck = in_cycle $ &a.graph
+  stuck.extend (blocked $ &a.graph)
   mut actions = Vec::new ()
-  mut notes = a.notes.clone ()
-  for path in cycles (&a.graph)
-    notes.push (Note::Cycle { path })
-  for m in members
+  mut notes   = a.notes.clone ()
+  mut it = (cycles $ &a.graph).into_iter ()
+  loop
+    Some path = it.next () else break
+    notes.push (Note::Cycle {
+      path,
+    })
+  mut it = members.into_iter ()
+  loop
+    Some m = it.next () else break
     decided = decide (&a) w st (&stuck) m
     actions.extend decided.0
     notes.extend decided.1
-  for u in w.unobserved.iter ()
-    notes.push (Note::Unreadable { repo = u.0.clone (), why = (u.1.clone ()) })
-  Plan { actions, notes }
+  mut it = w.unobserved.iter ().into_iter ()
+  loop
+    Some u = it.next () else break
+    notes.push (Note::Unreadable {
+      repo = u.0.clone (),
+      why = u.1.clone (),
+    })
+  Plan {
+    actions,
+    notes,
+  }
