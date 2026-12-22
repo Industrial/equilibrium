@@ -249,6 +249,21 @@ test "relock: cargo update -p per changed package, only with a lock"
   bare = files_of (.to_vec ([("Cargo.toml", MANIFEST)]))
   assert_eq! \-> crate::eco::relock (&find (&deps) "serde") (&bare) (.to_vec ([.to_string "serde"])) \-> None
 
+test "an exact build-dependency pin moves to the exact new version, and both crates relock"
+  manifest = "[package]\nname = \"tool\"\n\n[build-dependencies]\n# pinned exactly\nvoltaic-driver = \"=2.0.0\"\nvoltaic-diag = { version = \"=2.0.0\" }\n"
+  lock = "version = 4\n\n[[package]]\nname = \"voltaic-driver\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"voltaic-diag\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+  files = files_of (.to_vec ([("Cargo.toml", manifest), ("Cargo.lock", lock)]))
+  parsed = crate::eco::deps_in (&files)
+  deps = parsed.0
+  assert_eq! \-> pin (&deps) "voltaic-driver" \-> Some (Version::new 2 0 0)
+  to = Version::new 3 0 0
+  once = crate::eco::edit (&find (&deps) "voltaic-driver") manifest (&to) "v3.0.0" |> .expect "edited"
+  assert_eq! \-> once \-> manifest.replace "voltaic-driver = \"=2.0.0\"" "voltaic-driver = \"=3.0.0\""
+  twice = crate::eco::edit (&find (&deps) "voltaic-diag") (&once) (&to) "v3.0.0" |> .expect "edited"
+  assert_eq! \-> twice \-> manifest.replace "\"=2.0.0\"" "\"=3.0.0\""
+  c = crate::eco::relock (&find (&deps) "voltaic-driver") (&files) (.to_vec ([.to_string "voltaic-driver", .to_string "voltaic-diag"])) |> .expect "a command"
+  assert_eq! \-> crate::run::shown (&c) \-> "cargo update -p voltaic-diag -p voltaic-driver"
+
 test "the crate a manifest publishes"
   assert_eq! \-> package_name MANIFEST \-> Some (.to_string "my_crate")
   assert_eq! \-> package_name "[package]\nname = \"x\"\npublish = false\n" \-> None

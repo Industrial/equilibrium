@@ -227,6 +227,15 @@ head_file sim name path =
   head = (st.repos[i].commits.last ())?
   head.files.iter () |> .find (\f -> f.0 == path) |> .map (\f -> f.1.clone ())
 
+-- The text of `path` at the head of equilibrium's branch (the pull
+-- request's head, in the repository itself).
+export branch_file : &Sim -> &str -> &str -> Option<String>
+branch_file sim name path =
+  st = state_of sim
+  i = (repo_index (&st) (&id_of name))?
+  head = (branch_of (&st.repos[i]) BRANCH)?
+  head.files.iter () |> .find (\f -> f.0 == path) |> .map (\f -> f.1.clone ())
+
 -- Every mutation performed, in order ("op owner/name detail").
 export log_of : &Sim -> Vec<String>
 log_of sim = (state_of sim).log
