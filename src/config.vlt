@@ -9,12 +9,15 @@ import std::time::Duration
 import toml_edit::{DocumentMut, Item, Table, TableLike}
 
 -- The LLM CLI: the command (`{brief}` / `{brief_file}` are filled in per
--- session), attempts per target, sessions at once, and each session's limit.
+-- session), attempts per target, sessions at once, each session's limit, and
+-- what the diff guard accepts from one session (files, lines added + removed).
 export data AgentConfig
   { export command Vec<String>
   , export max_attempts u32
   , export concurrency usize
   , export timeout Duration
+  , export max_files usize
+  , export max_lines u64
   }
   deriving (Debug, Clone, PartialEq, Eq)
 
@@ -82,6 +85,10 @@ command = ["claude", "-p", "{brief}"]
 max_attempts = 3
 concurrency = 2
 timeout = "45m"
+# The most one session may change (files; lines added + removed). Raise them
+# for ports to a new major version that touch most of a repository.
+max_files = 50
+max_lines = 2000
 
 [[repo]]
 github = "Industrial/id_effect"
@@ -239,7 +246,7 @@ default_command : Vec<String>
 default_command = .to_vec ([.to_string "claude", .to_string "-p", .to_string "{brief}"])
 
 export default_agent : AgentConfig
-default_agent = AgentConfig { command = default_command (), max_attempts = 3, concurrency = 2, timeout = Duration::from_secs 2700 }
+default_agent = AgentConfig { command = default_command (), max_attempts = 3, concurrency = 2, timeout = Duration::from_secs 2700, max_files = crate::fix::MAX_FILES, max_lines = crate::fix::MAX_LINES }
 
 agent_of : Option<&Item> -> Result<AgentConfig, EqError>
 agent_of item =
@@ -251,7 +258,7 @@ agent_of item =
 
 agent_table : &dyn TableLike -> Result<AgentConfig, EqError>
 agent_table t =
-  known = ["command", "max_attempts", "concurrency", "timeout"]
+  known = ["command", "max_attempts", "concurrency", "timeout", "max_files", "max_lines"]
   (closed t "agent." (&known))?
   command = (strings_or t "agent." "command" (default_command ()))?
   (check_command (&command))?
@@ -259,7 +266,9 @@ agent_table t =
   max_attempts = (u32::try_from attempts |> .map_err (\_ -> problem (.to_string "`agent.max_attempts`")))?
   concurrency = (size_or t "agent." "concurrency" 2 64)?
   timeout = (duration_or t "agent." "timeout" "45m")?
-  Ok (AgentConfig { command, max_attempts, concurrency, timeout })
+  max_files = (size_or t "agent." "max_files" 50 100000)?
+  max_lines = (count_or t "agent." "max_lines" crate::fix::MAX_LINES 1 10000000)?
+  Ok (AgentConfig { command, max_attempts, concurrency, timeout, max_files, max_lines })
 
 -- The command runs something and is handed the brief.
 check_command : &[String] -> Result<(), EqError>
@@ -445,6 +454,8 @@ command = ["llm", "--brief-file", "{brief_file}"]
 max_attempts = 10
 concurrency = 1
 timeout = "1h30m"
+max_files = 300
+max_lines = 60000
 
 [[repo]]
 github = "Owner/Name.git"
@@ -461,6 +472,7 @@ release = false
   assert_eq! \-> c.agent.command.len () \-> 3
   assert_eq! \-> (c.agent.max_attempts, c.agent.concurrency) \-> (10, 1)
   assert_eq! \-> c.agent.timeout \-> Duration::from_secs 5400
+  assert_eq! \-> (c.agent.max_files, c.agent.max_lines) \-> (300, 60000)
   assert_eq! \-> c.repos \-> .to_vec ([RepoConfig { repo = repo_id "owner" "name", manifests = .to_vec ([.to_string "a/Cargo.toml", .to_string "b/package.json"]), release = false, publish = false, ignore = Vec::new () }])
 
 test "inline and dotted tables read like sections"
@@ -496,6 +508,8 @@ test "numbers in range"
   assert! \-> config_error (&"[agent]\nmax_attempts = 0\n#{ONE}") |> .contains "`agent.max_attempts` must be between 1 and 10, not 0"
   assert! \-> config_error (&"[agent]\nmax_attempts = 11\n#{ONE}") |> .contains "between 1 and 10"
   assert! \-> config_error (&"[agent]\nconcurrency = 0\n#{ONE}") |> .contains "`agent.concurrency`"
+  assert! \-> config_error (&"[agent]\nmax_files = 0\n#{ONE}") |> .contains "`agent.max_files` must be between 1 and 100000, not 0"
+  assert! \-> config_error (&"[agent]\nmax_lines = 0\n#{ONE}") |> .contains "`agent.max_lines` must be between 1 and 10000000, not 0"
   assert! \-> config_error (&"[limits]\nobserve = 0\n#{ONE}") |> .contains "`limits.observe`"
   assert! \-> config_error (&"[limits]\njobs = -1\n#{ONE}") |> .contains "`limits.jobs`"
   assert! \-> config_error (&"[limits]\ngit = \"4\"\n#{ONE}") |> .contains "whole number"

@@ -9,9 +9,12 @@
 
 [agent]
 command = ["claude", "-p", "{brief}"]
-max_attempts = 2
+max_attempts = 4
 concurrency = 1
-timeout = "45m"
+timeout = "90m"
+# A port to a new major version touches most of a repository (fix.vlt).
+max_files = 200
+max_lines = 40000
 
 [[repo]]
 github = "Industrial/id_effect"
@@ -24,5 +27,3 @@ github = "Industrial/assay"
 
 [[repo]]
 github = "Industrial/equilibrium"
-# Voltaic 2.0.0 cannot be migrated to mechanically yet (#5): stay on 0.3.0.
-ignore = ["voltaic-driver", "voltaic-diag"]

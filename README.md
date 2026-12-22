@@ -73,6 +73,8 @@ command      = ["claude", "-p", "{brief}"]
 max_attempts = 3
 concurrency  = 2
 timeout      = "45m"
+max_files    = 50          # the diff guard: the most one session may change
+max_lines    = 2000        # (lines added + removed); raise both for major-version ports
 
 [[repo]]
 github = "Industrial/assay"
@@ -89,7 +91,7 @@ publish = true             # after each release, publish to its registries
 github = "someone/their-app"   # not ours: fork + pull request, wait for them
 
 [[repo]]
-github = "Industrial/equilibrium"
+github = "someone/pinned"
 ignore = ["voltaic-driver"]   # dependencies to leave where they are (noted in status/plan)
 ```
 
@@ -103,6 +105,43 @@ package and version. Tokens come from equilibrium's environment —
 to the one command that uploads; a missing token fails the release before
 anything is tagged. A version the registry already has counts as published.
 Repositories equilibrium cannot push to never publish.
+
+### The agent
+
+On a red pull request in a repository it owns, equilibrium checks out the pull
+request's head in a throwaway work tree beside its cache, writes a brief beside
+it (never inside), and runs `agent.command` there with its environment
+allowlist and no GitHub token. The brief names the failing checks and the end
+of their logs, the update (a semver-breaking one is marked), and for each
+upstream release its notes and source at the tag, with the instruction to read
+the CHANGELOG and migration guide and to use a migration tool when the guide
+describes one, installing tools under `$TMPDIR`. It points the agent at the
+repository's own AGENTS.md / CLAUDE.md, the session's time limit and the diff
+guard's limits.
+
+Then the diff guard: nothing under `.github/`, nothing secret-shaped, no
+binaries, at most `max_files` files and `max_lines` lines. What passes,
+equilibrium commits and pushes; the agent never does. Every attempt is counted
+in the pull request's marker. A session cut off by `timeout` keeps its work:
+what it changed by then goes through the same guard and is pushed as
+unfinished, so the next attempt starts from it rather than from scratch. A
+session that fails any other way keeps nothing.
+
+The agent CLI should run with a configuration of its own, not the operator's
+interactive one. For Claude Code, for example:
+
+```toml
+command = ["claude", "-p", "--setting-sources", "", "--settings", "/path/to/agent-settings.json",
+           "--strict-mcp-config", "--permission-mode", "dontAsk", "--no-session-persistence",
+           "Your task is in the file {brief_file}. Read it first and follow it."]
+```
+
+`--setting-sources ""` loads no user, project or local settings (so none of
+their hooks, plugins or permission rules), `--strict-mcp-config` no MCP servers,
+and `dontAsk` denies whatever the settings file does not allow: allow `Read`,
+`Edit`, `Write`, `Glob`, `Grep` and `Bash`, and deny `git push`, `git commit`
+and `gh` writes there. `{brief_file}` rather than `{brief}` keeps a long brief
+out of argv (Linux caps one argument at 128 KiB).
 
 After each pass (`reconcile`, every `watch` tick) a summary line counts the
 actions by kind, failures, GitHub calls, rate-limited calls, agent attempts

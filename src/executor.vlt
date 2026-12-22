@@ -17,7 +17,7 @@
 import crate::caps::{ForgeReader, Lease, Opened, PullDraft, RegistryTool, WriteCaps}
 import crate::eco::{edit, lock_files_for, relock}
 import crate::error::{EqError, lifted}
-import crate::fix::{brief, refusal}
+import crate::fix::{Briefing, Limits, brief, refusal}
 import crate::marker::{BRANCH, issue_body, issue_title, message_of, parse, pull_body, title_of, with_marker}
 import crate::metrics::{Metrics, action_done}
 import crate::model::Ecosystem
@@ -33,6 +33,7 @@ import std::time::Duration
 --   work          the root of its work trees;
 --   label         the label on its issues and pull requests;
 --   viewer        the login pushing to forks;
+--   guard_limits  what the diff guard accepts from one agent session;
 --   pause         after each GitHub mutation (GitHub asks for ≥ 1 s);
 --   relock        the limit on one relock command;
 --   tokens        the registry tokens (publish.vlt; never shown by Debug);
@@ -44,6 +45,7 @@ export data Exec
   , export jobs usize
   , export max_attempts u32
   , export agent_timeout Duration
+  , export guard_limits Limits
   , export max_wait Duration
   , export pause Duration
   , export relock Duration
@@ -467,7 +469,8 @@ fixed : WriteCaps -> ForgeReader -> Exec -> RepoId -> Pull -> Target -> u32 -> E
 fixed caps reader ex repo p t attempt =
   effect!
     let logs = ~logs_of(reader.clone(), repo.clone(), p.clone()).widen::<EqError>();
-    let text = brief(&repo, &t, &p, attempt, ex.max_attempts, &logs);
+    let briefing = Briefing { attempt, max: ex.max_attempts, limit: ex.agent_timeout, limits: ex.guard_limits };
+    let text = brief(&repo, &t, &p, &briefing, &logs);
     let dir = work_dir(&ex.work, &repo, &format!("fix-{attempt}"));
     let (c, e, r, pp) = (caps.clone(), ex.clone(), repo.clone(), p.clone());
     let verdict = ~in_worktree(caps.clone(), ex.clone(), repo.clone(), p.head_sha.clone(), dir, move |d| attempted(c, e, r, pp, attempt, text, d));
@@ -478,24 +481,56 @@ fixed caps reader ex repo p t attempt =
 
 -- The session and what comes of it, as a result (so the attempt is always
 -- recorded by the caller).
+--
+-- A session that runs out of time keeps its work: what it changed by then
+-- goes through the same diff guard and, when it passes, is committed and
+-- pushed as unfinished, so the next attempt starts from it (its work tree is
+-- the pull request's new head) instead of from nothing. A port to a new major
+-- version can outlast one session; without this, every attempt of it would
+-- redo the same first stretch and be cut off at the same place. CI judges
+-- the pushed head like any other, and auto-merge never merges it red. A
+-- session that fails any other way keeps nothing.
 attempted : WriteCaps -> Exec -> RepoId -> Pull -> u32 -> String -> String -> Effect<Result<String, EqError>, EqError, HNil>
 attempted caps ex repo p attempt text dir =
   effect!
     let session = ~caps.bounds.agent.with_permit(caps.agent.0.session(text, dir.clone(), ex.agent_timeout)).exit::<EqError>();
-    match session.into_result() {
-      Err(cause) => Err(EqError::Agent(cause.fail_option().map(|e| e.to_string()).unwrap_or_else(|| "the session died".to_string()))),
-      Ok(()) => {
+    let ended = match session.into_result() {
+      Ok(()) => None,
+      Err(cause) => Some(EqError::Agent(cause.fail_option().map(|e| agent_reason(&e)).unwrap_or_else(|| "the session died".to_string()))),
+    };
+    match ended {
+      Some(e) if !crate::agent::timed_out(&e) => Err(e),
+      _ => {
         let changes = ~caps.git.0.changes(dir.clone());
-        match refusal(&changes) {
-          Some(why) => Err(EqError::Agent(format!("refused: {why}"))),
-          None => {
-            let message = format!("fix: make CI pass with the updated dependencies\n\nequilibrium agent attempt {attempt}\n");
-            ~caps.git.0.commit(dir.clone(), message);
+        match (refusal(&changes, &ex.guard_limits), ended) {
+          (Some(why), None) => Err(EqError::Agent(format!("refused: {why}"))),
+          (Some(why), Some(e)) => Err(EqError::Agent(format!("{}; nothing kept: {why}", agent_reason(&e)))),
+          (None, ended) => {
+            let unfinished = ended.as_ref().map(agent_reason);
+            ~caps.git.0.commit(dir.clone(), fix_message(attempt, unfinished.as_deref()));
             let g = caps.git.clone();
             let (d, r, sha) = (dir.clone(), repo.clone(), p.head_sha.clone());
             ~networked(caps.clone(), ex.clone(), Arc::new(move || g.0.push(d.clone(), r.clone(), BRANCH.to_string(), Lease::At(sha.clone()))));
-            Ok(format!("{} file(s) changed and pushed", changes.len()))
+            match unfinished {
+              None => Ok(format!("{} file(s) changed and pushed", changes.len())),
+              Some(why) => Ok(format!("{why}; its unfinished work ({} file(s)) pushed for the next attempt", changes.len())),
+            }
           }
         }
       }
     }
+
+-- An agent error's reason, without the "agent: " its Display adds.
+agent_reason : &EqError -> String
+agent_reason e =
+  case e of
+    EqError::Agent why -> why.clone ()
+    other -> other.to_string ()
+
+-- The commit message of an attempt's work: a fix, or the unfinished work of a
+-- session cut off (`why`).
+export fix_message : u32 -> Option<&str> -> String
+fix_message attempt why =
+  case why of
+    None -> "fix: make CI pass with the updated dependencies\n\nequilibrium agent attempt #{attempt}\n"
+    Some w -> "fix: unfinished work towards CI passing with the updated dependencies\n\nequilibrium agent attempt #{attempt} (#{w}); the next attempt continues from here.\n"

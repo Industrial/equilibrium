@@ -47,12 +47,23 @@ verdict r =
   else
     Err (EqError::Agent ("exited #{r.code}: #{tail_lines (&r.stderr) 20}"))
 
+-- How a session cut off by its limit is reported.
+export const TIMED_OUT : &str = "timed out after"
+
 -- The runner's failures, as the agent's: running out of time spends the attempt.
 export as_agent : EqError -> Duration -> EqError
 as_agent e limit =
   case e of
-    EqError::Transient _ -> EqError::Agent ("timed out after #{crate::proc::seconds limit}")
+    EqError::Transient _ -> EqError::Agent ("#{TIMED_OUT} #{crate::proc::seconds limit}")
     other -> other
+
+-- Whether a session ended by running out of time (its work may be kept), not
+-- by failing.
+export timed_out : &EqError -> bool
+timed_out e =
+  case e of
+    EqError::Agent why -> why.starts_with TIMED_OUT
+    _ -> false
 
 written : String -> String -> Effect<(), EqError, HNil>
 written file brief =
@@ -143,6 +154,9 @@ test "a session past its limit is killed with its group and fails as Agent"
   e = id_effect::testing::expect_exit_failure (id_effect::Runtime::global () |> .block_on (a.0.session (.to_string "b") (dir.clone ()) (Duration::from_millis 500)))
   assert! \-> started.elapsed () < Duration::from_secs 10
   assert_eq! \-> e.to_string () \-> "agent: timed out after 0.5s"
+  assert! \-> timed_out (&e)
+  assert! \-> !(timed_out (&EqError::Agent (.to_string "exited 4: nope")))
+  assert! \-> !(timed_out (&EqError::Transient (.to_string "timed out after 1s")))
   pid = std::fs::read_to_string ("#{root}/grandchild.pid") |> .expect "pid" |> .trim |> .to_string
   mut tries = 0
   while alive (&pid) && tries < 50

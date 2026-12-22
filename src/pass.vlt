@@ -34,7 +34,7 @@ members_of c = c.repos.iter () |> .map (\r -> Member { repo = r.repo.clone (), r
 -- The setup of a configuration; `viewer` is filled in by the first observe.
 export setup_of : &Config -> String -> Setup
 setup_of c work =
-  exec = Exec { work, label = c.label.clone (), viewer = String::new (), jobs = c.jobs, max_attempts = c.agent.max_attempts, agent_timeout = c.agent.timeout, max_wait = c.max_wait, pause = Duration::from_secs 1, relock = Duration::from_secs 600, breaker = crate::policy::github_breaker (), tokens = Tokens::default (), metrics = crate::metrics::fresh () }
+  exec = Exec { work, label = c.label.clone (), viewer = String::new (), jobs = c.jobs, max_attempts = c.agent.max_attempts, agent_timeout = c.agent.timeout, guard_limits = crate::fix::Limits { files = c.agent.max_files, lines = c.agent.max_lines }, max_wait = c.max_wait, pause = Duration::from_secs 1, relock = Duration::from_secs 600, breaker = crate::policy::github_breaker (), tokens = Tokens::default (), metrics = crate::metrics::fresh () }
   Setup { members = members_of c, settings = Settings { max_attempts = c.agent.max_attempts }, exec, observe = c.observe, max_wait = c.max_wait }
 
 export world_of : ReadCaps -> Setup -> Effect<World, EqError, HNil>
@@ -136,6 +136,34 @@ instance crate::caps::Agent Fixer
     std::fs::write (&path) ("#{before}fixed\n") |> .ok ()
     id_effect::succeed (())
 
+-- An agent that makes one step of progress, then runs out of time.
+#[cfg(test)]
+export data CutOff = CutOff
+
+#[cfg(test)]
+instance crate::caps::Agent CutOff
+  session : &self -> String -> String -> Duration -> Effect<(), EqError, HNil>
+  session self _brief dir limit =
+    path = "#{dir}/PROGRESS"
+    before = std::fs::read_to_string (&path) |> .unwrap_or_default
+    std::fs::write (&path) ("#{before}step\n") |> .ok ()
+    id_effect::fail (crate::agent::as_agent (EqError::Transient (.to_string "deadline")) limit)
+
+-- An agent that runs out of time having changed nothing.
+#[cfg(test)]
+export data Stalled = Stalled
+
+#[cfg(test)]
+instance crate::caps::Agent Stalled
+  session : &self -> String -> String -> Duration -> Effect<(), EqError, HNil>
+  session self _brief _dir limit = id_effect::fail (crate::agent::as_agent (EqError::Transient (.to_string "deadline")) limit)
+
+#[cfg(test)]
+with_agent : Sim -> crate::caps::AgentTool -> WriteCaps
+with_agent sim agent =
+  base = writes_of sim
+  WriteCaps { agent, ...base }
+
 #[cfg(test)]
 export reads_of : Sim -> ReadCaps
 reads_of sim = ReadCaps { forge = crate::sim::reader (sim.clone ()), registry = crate::sim::registry sim, out = crate::out::recording (crate::out::Recording::default ()) }
@@ -152,7 +180,7 @@ writes_with sim runner = WriteCaps { forge = crate::sim::writer (sim.clone ()), 
 export setup : &[&str] -> &str -> Setup
 setup repos name =
   members = repos.iter () |> .map (\r -> Member { repo = crate::model::parse_repo_id r |> .expect "a repository", release = true, manifests = Vec::new (), publish = false, ignore = Vec::new () }) |> .collect : Vec<Member>
-  exec = Exec { work = scratch name, label = .to_string "equilibrium", viewer = String::new (), jobs = 4, max_attempts = 2, agent_timeout = Duration::from_secs 600, max_wait = Duration::from_secs 900, pause = Duration::from_secs 1, relock = Duration::from_secs 600, breaker = crate::policy::github_breaker (), tokens = Tokens::default (), metrics = crate::metrics::fresh () }
+  exec = Exec { work = scratch name, label = .to_string "equilibrium", viewer = String::new (), jobs = 4, max_attempts = 2, agent_timeout = Duration::from_secs 600, guard_limits = crate::fix::default_limits (), max_wait = Duration::from_secs 900, pause = Duration::from_secs 1, relock = Duration::from_secs 600, breaker = crate::policy::github_breaker (), tokens = Tokens::default (), metrics = crate::metrics::fresh () }
   Setup { members, settings = Settings { max_attempts = 2 }, exec, observe = 4, max_wait = Duration::from_secs 900 }
 
 #[cfg(test)]
@@ -294,6 +322,48 @@ test "AC5: red CI gets bounded agent attempts, then a human, once"
   assert! \-> log.iter () |> .any (\l -> l.starts_with "arm o/mid")
   assert! \-> !(log.iter () |> .any (\l -> l.starts_with "merge o/mid"))
   assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some (.to_string "v1.0.0")
+
+-- One reconcile pass with this agent, then GitHub's turn.
+#[cfg(test)]
+pass_with_agent : &Sim -> &Setup -> crate::caps::AgentTool -> ()
+pass_with_agent sim s agent =
+  done = ok (reconcile (reads_of (sim.clone ())) (with_agent (sim.clone ()) agent) (s.clone ()) None)
+  assert! \-> bugs_in (&done.outcomes) |> .is_empty
+  tick sim
+  ()
+
+test "AC5: a session cut off by its limit keeps its work, and the next attempt continues from it"
+  sim = chain ()
+  set_red (&sim) "o/mid" 9
+  s = setup (&chain_members ()) "cut-off"
+  add_release (&sim) "o/lib" "v1.1.0"
+  for _i in 0 .. 8
+    pass_with_agent (&sim) (&s) (crate::caps::AgentTool (std::sync::Arc::new CutOff))
+  log = log_of (&sim)
+  -- the update, then each attempt's unfinished work
+  assert_eq! \-> log.iter () |> .filter (\l -> l.starts_with "push o/mid") |> .count \-> 3
+  -- the second attempt's work tree held the first one's step
+  assert_eq! \-> crate::sim::branch_file (&sim) "o/mid" "PROGRESS" \-> Some (.to_string "step\nstep\n")
+  -- still bounded: the attempts spent, a human once, nothing merged red
+  assert_eq! \-> log.iter () |> .filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human") |> .count \-> 1
+  assert! \-> !(log.iter () |> .any (\l -> l.starts_with "merge o/mid"))
+
+test "AC5: a session cut off having changed nothing pushes nothing, and its attempt is spent"
+  sim = chain ()
+  set_red (&sim) "o/mid" 9
+  s = setup (&chain_members ()) "stalled"
+  add_release (&sim) "o/lib" "v1.1.0"
+  for _i in 0 .. 8
+    pass_with_agent (&sim) (&s) (crate::caps::AgentTool (std::sync::Arc::new Stalled))
+  log = log_of (&sim)
+  assert_eq! \-> log.iter () |> .filter (\l -> l.starts_with "push o/mid") |> .count \-> 1
+  assert_eq! \-> log.iter () |> .filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human") |> .count \-> 1
+
+test "the commit message says whether an attempt's work is finished"
+  assert! \-> crate::executor::fix_message 1 None |> .starts_with "fix: make CI pass"
+  m = crate::executor::fix_message 2 (Some "timed out after 600s")
+  assert! \-> m.contains "unfinished"
+  assert! \-> m.contains "attempt 2 (timed out after 600s)"
 
 test "AC5: a fix that turns CI green is merged and the cascade goes on"
   sim = chain ()
