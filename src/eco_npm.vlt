@@ -5,12 +5,13 @@
 -- an edit splices one string value and leaves the formatting as it was.
 -- Lock files and the package name are read with serde_json.
 
+import semver::Version
+import serde_json::Value
+
 import crate::eco::{Site, github_repo, has_file, loose}
 import crate::model::Source::{Git, Registry}
 import crate::model::{Dep, Ecosystem, parse_repo_id}
 import crate::run::{Cmd, cmd}
-import semver::Version
-import serde_json::Value
 
 -- ------------------------------------------------------------ scanner
 
@@ -23,180 +24,217 @@ const CLOSE_ARRAY : u8 = 93
 const COMMA : u8 = 44
 const COLON : u8 = 58
 
-data Cursor { bytes Vec<u8>, pos usize }
+data Cursor
+  bytes (Vec u8)
+  pos   usize
 
 -- A member of an object: its key, and the bytes of its value.
-data Member { key String, start usize, end usize }
+data Member
+  key   String
+  start usize
+  end   usize
 
-peek : &Cursor -> Option<u8>
-peek c = c.bytes.get c.pos |> .copied
+peek : &Cursor -> Option u8
+peek c = (c.bytes.get c.pos).copied ()
 
 blank : &mut Cursor -> ()
 blank c =
-  while peek c |> .is_some_and (\b -> b.is_ascii_whitespace ())
+  loop
+    | !((peek c).is_some_and (\b -> b.is_ascii_whitespace ())) =
+      break
     c.pos += 1
   ()
 
-expect : &mut Cursor -> u8 -> Result<(), String>
+expect : &mut Cursor -> u8 -> Result () String
 expect c b =
   blank c
-  if peek c == Some b
+  | peek c == Some b =
     c.pos += 1
     Ok ()
-  else
-    Err ("not JSON: expected `#{char::from b}` at byte #{c.pos}")
+  | _                = Err "not JSON: expected `{char::from b}` at byte {c.pos}"
 
 -- A string's raw contents (escapes left as written).
-string : &mut Cursor -> Result<String, String>
+string : &mut Cursor -> Result String String
 string c =
   (expect c QUOTE)?
-  start = c.pos
+  start    = c.pos
   mut open = true
-  while open
-    b = (peek c |> .ok_or (.to_string "not JSON: unterminated string"))?
-    if b == BACKSLASH
+  loop
+    | !(open) =
+      break
+    b = ((peek c).ok_or ("not JSON: unterminated string".to_string ()))?
+    | b == BACKSLASH =
       c.pos += 2
-    else
+    | _              =
       c.pos += 1
       open := b != QUOTE
-  raw = &c.bytes[start .. c.pos - 1]
-  Ok (String::from_utf8_lossy raw |> .to_string)
+  raw = &c.bytes[start..c.pos - 1]
+  Ok $ (String::from_utf8_lossy raw).to_string ()
 
 -- Inside an object or array: whether another element follows (consuming
 -- the comma before it, or the closing bracket after the last one).
-another : &mut Cursor -> u8 -> bool -> Result<bool, String>
+another : &mut Cursor -> u8 -> bool -> Result bool String
 another c close first =
   blank c
-  if peek c == Some close
+  | peek c == Some close =
     c.pos += 1
     Ok false
-  else if first
-    Ok true
-  else if peek c == Some COMMA
+  | first                = Ok true
+  | peek c == Some COMMA =
     c.pos += 1
     Ok true
-  else
-    Err ("not JSON: expected `,` at byte #{c.pos}")
+  | _                    = Err "not JSON: expected `,` at byte {c.pos}"
 
 -- Past one value of any kind.
-skip_value : &mut Cursor -> Result<(), String>
+skip_value : &mut Cursor -> Result () String
 skip_value c =
   blank c
-  case peek c of
-    Some 34 -> string c |> .map drop
-    Some 123 -> members c |> .map drop
-    Some 91 -> skip_array c
-    Some _ -> skip_literal c
-    None -> Err (.to_string "not JSON: a value is missing")
+  | peek c is Some 34  = (string c).map drop
+  | peek c is Some 123 = (members c).map drop
+  | peek c is Some 91  = skip_array c
+  | peek c is Some _   = skip_literal c
+  | peek c is None     = Err $ "not JSON: a value is missing".to_string ()
 
-skip_literal : &mut Cursor -> Result<(), String>
+skip_literal : &mut Cursor -> Result () String
 skip_literal c =
-  while peek c |> .is_some_and (\b -> b != COMMA && b != CLOSE_OBJECT && b != CLOSE_ARRAY && !(b.is_ascii_whitespace ()))
+  loop
+    | !((peek c).is_some_and (\b -> b != COMMA && b != CLOSE_OBJECT && b != CLOSE_ARRAY && !(b.is_ascii_whitespace ()))) =
+      break
     c.pos += 1
   Ok ()
 
-skip_array : &mut Cursor -> Result<(), String>
+skip_array : &mut Cursor -> Result () String
 skip_array c =
   (expect c OPEN_ARRAY)?
   mut first = true
-  while (another c CLOSE_ARRAY first)?
+  loop
+    | !((another c CLOSE_ARRAY first)?) =
+      break
     first := false
     (skip_value c)?
   Ok ()
 
 -- The members of the object at the cursor.
-members : &mut Cursor -> Result<Vec<Member>, String>
+members : &mut Cursor -> Result (Vec Member) String
 members c =
   (expect c OPEN_OBJECT)?
-  mut out = Vec::new () : Vec<Member>
+  mut out   = Vec::new () : Vec Member
   mut first = true
-  while (another c CLOSE_OBJECT first)?
+  loop
+    | !((another c CLOSE_OBJECT first)?) =
+      break
     first := false
     key = (string c)?
     (expect c COLON)?
     blank c
     start = c.pos
     (skip_value c)?
-    out.push (Member { key, start, end = c.pos })
+    out.push (Member {
+      key,
+      start,
+      end = c.pos,
+    })
   Ok out
 
 -- ------------------------------------------------------------ specs
 
 const SECTIONS : [&str; 4] = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
-
 const LOCAL : [&str; 7] = ["workspace:", "file:", "link:", "portal:", "patch:", "npm:", "catalog:"]
 
 dep_named : &str -> &str -> crate::model::Source -> Dep
-dep_named path name source = Dep { ecosystem = Ecosystem::Npm, manifest = path.to_string (), name = name.to_string (), source, pinned = None }
+dep_named path name source = Dep {
+  ecosystem = Ecosystem::Npm,
+  manifest = path.to_string (),
+  name = name.to_string (),
+  source,
+  pinned = None,
+}
 
 -- A git dependency on GitHub with a `#ref`: `github:o/r#v1`, `o/r#v1`,
 -- `git+https://github.com/o/r.git#v1`, `git+ssh://git@github.com/o/r.git#v1`,
 -- `https://github.com/o/r#v1`. The site is the ref.
-git_site : &str -> &str -> &str -> usize -> Option<Site>
+git_site : &str -> &str -> &str -> usize -> Option Site
 git_site path name spec at =
-  hash = (spec.find '#')?
-  tag = spec.get (hash + 1 .. spec.len ()) |> .unwrap_or ""
+  hash      = (spec.find '#')?
+  tag       = (spec.get (hash + 1..spec.len ())).unwrap_or ""
   shorthand = !(spec.contains ':') && !(spec.starts_with '@')
-  repo = if shorthand
-    parse_repo_id (spec.get (0 .. hash) |> .unwrap_or "")
-  else
-    github_repo spec
-  if tag.is_empty () || tag.starts_with "semver:"
-    None
-  else
-    r = (repo)?
-    Some (Site { dep = dep_named path name (Git { repo = r, tag = tag.to_string () }), start = at + hash + 1, end = at + spec.len () })
+  repo =
+    | shorthand = parse_repo_id $ (spec.get (0..hash)).unwrap_or ""
+    | _         = github_repo spec
+  | tag.is_empty () || tag.starts_with "semver:" = None
+  | _                                            =
+    r = repo?
+    Some (Site {
+      dep = dep_named path name (Git {
+        repo = r,
+        tag = tag.to_string (),
+      }),
+      start = at + hash + 1,
+      end = at + spec.len (),
+    })
 
 -- One `"name": "spec"` of a dependency section, the spec's contents at `at`.
-spec_site : &str -> &str -> &str -> usize -> Option<Site>
+spec_site : &str -> &str -> &str -> usize -> Option Site
 spec_site path name spec at =
-  local = LOCAL.iter () |> .any (\p -> spec.starts_with p)
+  local  = LOCAL.iter ().any (\p -> spec.starts_with p)
   remote = spec.contains '/' || spec.contains ':'
-  if local || spec.contains '\\'
-    None
-  else if remote
-    git_site path name spec at
-  else
-    source = Registry { registry = .to_string "npm", package = name.to_string (), requirement = spec.to_string () }
-    Some (Site { dep = dep_named path name source, start = at, end = at + spec.len () })
+  | local || spec.contains '\\' = None
+  | remote                      = git_site path name spec at
+  | _                           =
+    source = Registry {
+      registry = "npm".to_string (),
+      package = name.to_string (),
+      requirement = spec.to_string (),
+    }
+    Some (Site {
+      dep = dep_named path name source,
+      start = at,
+      end = at + spec.len (),
+    })
 
 -- The sites of one dependency section's object.
-section_sites : &mut Cursor -> &str -> Result<Vec<Site>, String>
+section_sites : &mut Cursor -> &str -> Result (Vec Site) String
 section_sites c path =
-  mut out = Vec::new () : Vec<Site>
-  for m in (members c)?
-    if c.bytes.get m.start == Some (&QUOTE)
-      spec = String::from_utf8_lossy (&c.bytes[m.start + 1 .. m.end - 1]) |> .to_string
-      if spec_site path (&m.key) (&spec) (m.start + 1) is Some s
-        out.push s
+  mut out = Vec::new () : Vec Site
+  mut it = (members c)? .into_iter ()
+  loop
+    Some m = it.next () else break
+    | c.bytes.get m.start == Some (&QUOTE) =
+      spec = (String::from_utf8_lossy $ &c.bytes[m.start + 1..m.end - 1]).to_string ()
+      | spec_site path (&m.key) (&spec) (m.start + 1) is Some s = out.push s
   Ok out
 
 -- Every dependency of a package.json, with the bytes an edit rewrites.
-export sites : &str -> &str -> Result<Vec<Site>, String>
+pub sites : &str -> &str -> Result (Vec Site) String
 sites path text =
-  mut c = Cursor { bytes = text.as_bytes ().to_vec (), pos = 0 }
-  top = (members (&mut c))?
-  mut out = Vec::new () : Vec<Site>
-  for m in top
+  mut c = Cursor {
+    bytes = text.as_bytes ().to_vec (),
+    pos = 0,
+  }
+  top     = (members $ &mut c)?
+  mut out = Vec::new () : Vec Site
+  mut it = top.into_iter ()
+  loop
+    Some m = it.next () else break
     is_section = SECTIONS.contains (&m.key.as_str ())
-    if is_section && c.bytes.get m.start == Some (&OPEN_OBJECT)
+    | is_section && c.bytes.get m.start == Some (&OPEN_OBJECT) =
       c.pos := m.start
-      out.extend ((section_sites (&mut c) path)?)
+      out.extend (section_sites (&mut c) path)?
   Ok out
 
 -- ------------------------------------------------------------ locks
 
-json : &str -> Option<Value>
-json text = serde_json::from_str text |> .ok
+json : &str -> Option Value
+json text = (serde_json::from_str text).ok ()
 
 -- What package-lock.json (beside the manifest, else at the root) locks
 -- `package` to: `packages["node_modules/<name>"]`, or lockfile v1's
 -- `dependencies[<name>]`.
-export locked : &[(String, String)] -> &str -> &str -> &str -> Option<Version>
+pub locked : &[(String, String)] -> &str -> &str -> &str -> Option Version
 locked files manifest package _requirement =
-  text = (crate::eco::lock_text files manifest "package-lock.json")?
-  versions = npm_versions (&text)
-  version = (versions.get package)?
+  text     = (crate::eco::lock_text files manifest "package-lock.json")?
+  versions = npm_versions $ &text
+  version  = (versions.get package)?
   loose version
 
 rust """
@@ -204,172 +242,174 @@ rust """
   /// v1 `dependencies`), parsed once per lock text (memoised by its hash, at
   /// most 64 texts): a monorepo's one big lock is consulted for every
   /// dependency of every member.
-  fn npm_versions(text: &str) -> std::sync::Arc<std::collections::HashMap<String, String>> {
+  fn npm_versions(text: &str) -> std::sync::Arc<std::collections::HashMap<String, String>> {{
       use std::collections::HashMap;
-      use std::hash::{Hash, Hasher};
-      use std::sync::{Arc, Mutex, OnceLock};
+      use std::hash::{{Hash, Hasher}};
+      use std::sync::{{Arc, Mutex, OnceLock}};
       type Versions = Arc<HashMap<String, String>>;
       static CACHE: OnceLock<Mutex<HashMap<(u64, usize), Versions>>> = OnceLock::new();
       let mut h = std::collections::hash_map::DefaultHasher::new();
       text.hash(&mut h);
       let key = (h.finish(), text.len());
       let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-      if let Some(found) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+      if let Some(found) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {{
           return found.clone();
-      }
+      }}
       let mut out = HashMap::new();
-      if let Ok(doc) = serde_json::from_str::<serde_json::Value>(text) {
-          if let Some(deps) = doc.get("dependencies").and_then(|d| d.as_object()) {
-              for (name, entry) in deps {
-                  if let Some(v) = entry.get("version").and_then(|v| v.as_str()) {
+      if let Ok(doc) = serde_json::from_str::<serde_json::Value>(text) {{
+          if let Some(deps) = doc.get("dependencies").and_then(|d| d.as_object()) {{
+              for (name, entry) in deps {{
+                  if let Some(v) = entry.get("version").and_then(|v| v.as_str()) {{
                       out.insert(name.clone(), v.to_string());
-                  }
-              }
-          }
-          if let Some(pkgs) = doc.get("packages").and_then(|p| p.as_object()) {
-              for (path, entry) in pkgs {
-                  if let (Some(name), Some(v)) = (path.strip_prefix("node_modules/"), entry.get("version").and_then(|v| v.as_str())) {
-                      if !name.contains("/node_modules/") {
+                  }}
+              }}
+          }}
+          if let Some(pkgs) = doc.get("packages").and_then(|p| p.as_object()) {{
+              for (path, entry) in pkgs {{
+                  if let (Some(name), Some(v)) = (path.strip_prefix("node_modules/"), entry.get("version").and_then(|v| v.as_str())) {{
+                      if !name.contains("/node_modules/") {{
                           out.insert(name.to_string(), v.to_string());
-                      }
-                  }
-              }
-          }
-      }
+                      }}
+                  }}
+              }}
+          }}
+      }}
       let found = Arc::new(out);
       let mut held = cache.lock().unwrap_or_else(|p| p.into_inner());
-      if held.len() >= 64 {
+      if held.len() >= 64 {{
           held.clear();
-      }
+      }}
       held.insert(key, found.clone());
       found
-  }
+  }}
 """
 
 -- `npm install --package-lock-only --ignore-scripts` beside a
 -- package-lock.json, `bun install --lockfile-only --ignore-scripts` beside a
 -- bun.lock; None with neither.
-export relock : &[(String, String)] -> &str -> Vec<String> -> Option<Cmd>
+pub relock : &[(String, String)] -> &str -> Vec String -> Option Cmd
 relock files manifest _names =
-  if has_file files manifest "package-lock.json" false
-    Some (cmd "npm" (&["install", "--package-lock-only", "--ignore-scripts"]))
-  else if has_file files manifest "bun.lock" false
-    Some (cmd "bun" (&["install", "--lockfile-only", "--ignore-scripts"]))
-  else
-    None
+  | has_file files manifest "package-lock.json" false = Some $ cmd "npm" (&["install", "--package-lock-only", "--ignore-scripts"])
+  | has_file files manifest "bun.lock" false          = Some $ cmd "bun" (&["install", "--lockfile-only", "--ignore-scripts"])
+  | _                                                 = None
 
 -- The package a package.json publishes: `name`, unless `private: true`.
-export package_name : &str -> Option<String>
+pub package_name : &str -> Option String
 package_name text =
-  doc = (json text)?
-  private = doc.get "private" |> .and_then (\p -> p.as_bool ())
-  if private == Some true
-    None
-  else
-    doc.get "name" |> .and_then (\n -> n.as_str ()) |> .map (\n -> n.to_string ())
+  doc     = (json text)?
+  private = (doc.get "private").and_then (\p -> p.as_bool ())
+  | private == Some true = None
+  | _                    = ((doc.get "name").and_then (\n -> n.as_str ())).map (\n -> n.to_string ())
 
 rust """
-  #[cfg(test)]
-  pub const PACKAGE: &str = r#"{
-  "name": "@me/app",
-  "version": "1.0.0",
-  "scripts": { "build": "tsc", "odd": ["a", {"b": null}] },
-  "dependencies": {
-    "react":   "^18.2.0",
-    "lodash": "~4.17",
-    "assay": "github:Industrial/assay#v1.2.0",
-    "short": "o/short#v0.3.0",
-    "plus": "git+https://github.com/o/plus.git#v2.0.0",
-    "ssh": "git+ssh://git@github.com/o/ssh.git#v3.0.0",
-    "web": "https://github.com/o/web#main",
-    "unpinned": "github:o/unpinned",
-    "tarball": "https://example.com/x.tgz",
-    "mine": "workspace:*",
-    "alias": "npm:other@^1"
-  },
-  "devDependencies": {"typescript": ">=5.0.0 <6", "react": "^18.2.0"},
-  "peerDependencies": {}
-}
-"#;
+    #[cfg(test)]
+    pub const PACKAGE: &str = r#"{{
+    "name": "@me/app",
+    "version": "1.0.0",
+    "scripts": {{ "build": "tsc", "odd": ["a", {{"b": null}}] }},
+    "dependencies": {{
+      "react":   "^18.2.0",
+      "lodash": "~4.17",
+      "assay": "github:Industrial/assay#v1.2.0",
+      "short": "o/short#v0.3.0",
+      "plus": "git+https://github.com/o/plus.git#v2.0.0",
+      "ssh": "git+ssh://git@github.com/o/ssh.git#v3.0.0",
+      "web": "https://github.com/o/web#main",
+      "unpinned": "github:o/unpinned",
+      "tarball": "https://example.com/x.tgz",
+      "mine": "workspace:*",
+      "alias": "npm:other@^1"
+    }},
+    "devDependencies": {{"typescript": ">=5.0.0 <6", "react": "^18.2.0"}},
+    "peerDependencies": {{}}
+  }}
+  "#;
 
-  #[cfg(test)]
-  pub const NPM_LOCK: &str = r#"{
-  "lockfileVersion": 3,
-  "packages": {
-    "": {"name": "@me/app"},
-    "node_modules/react": {"version": "18.3.1"},
-    "node_modules/typescript": {"version": "5.4.5"}
-  }
-}
-"#;
+    #[cfg(test)]
+    pub const NPM_LOCK: &str = r#"{{
+    "lockfileVersion": 3,
+    "packages": {{
+      "": {{"name": "@me/app"}},
+      "node_modules/react": {{"version": "18.3.1"}},
+      "node_modules/typescript": {{"version": "5.4.5"}}
+    }}
+  }}
+  "#;
 """
 
-#[cfg(test)]
-files_of : Vec<(&str, &str)> -> Vec<(String, String)>
-files_of fs = fs.iter () |> .map (\f -> (f.0.to_string (), f.1.to_string ())) |> .collect
+@cfg test
+files_of : Vec (&str, &str) -> Vec (String, String)
+files_of fs = (fs.iter ().map (\f -> (f.0.to_string (), f.1.to_string ()))).collect ()
 
-#[cfg(test)]
+@cfg test
 find : &[Dep] -> &str -> Dep
-find deps name = deps.iter () |> .find (\d -> d.name == name) |> .cloned () |> .expect name
+find deps name = (deps.iter ().find (\d -> d.name == name)).cloned ().expect name
 
-#[cfg(test)]
-pin : &[Dep] -> &str -> Option<Version>
+@cfg test
+pin : &[Dep] -> &str -> Option Version
 pin deps name =
   d = find deps name
   d.pinned
 
-#[cfg(test)]
+@cfg test
 source_named : &[Dep] -> &str -> crate::model::Source
 source_named deps name =
   d = find deps name
   d.source
 
-#[cfg(test)]
+@cfg test
 git_of : &str -> &str -> crate::model::Source
-git_of repo tag = Git { repo = parse_repo_id repo |> .expect repo, tag = tag.to_string () }
+git_of repo tag = Git {
+  repo = (parse_repo_id repo).expect repo,
+  tag = tag.to_string (),
+}
 
 test "every package.json dependency form, and the ones skipped"
-  files = files_of (.to_vec ([("package.json", PACKAGE), ("package-lock.json", NPM_LOCK)]))
-  parsed = crate::eco::deps_in (&files)
-  deps = parsed.0
-  names = deps.iter () |> .map (\d -> d.name.clone ()) |> .collect : Vec<String>
-  assert_eq! \-> names \-> .to_vec ([.to_string "react", .to_string "lodash", .to_string "assay", .to_string "short", .to_string "plus", .to_string "ssh", .to_string "web", .to_string "typescript"])
+  files  = files_of $ [("package.json", PACKAGE), ("package-lock.json", NPM_LOCK)].to_vec ()
+  parsed = crate::eco::deps_in $ &files
+  deps   = parsed.0
+  names  = (deps.iter ().map (\d -> d.name.clone ())).collect () : Vec String
+  assert_eq! \-> names \-> ["react".to_string (), "lodash".to_string (), "assay".to_string (), "short".to_string (), "plus".to_string (), "ssh".to_string (), "web".to_string (), "typescript".to_string ()].to_vec ()
   assert_eq! \-> source_named (&deps) "assay" \-> git_of "industrial/assay" "v1.2.0"
   assert_eq! \-> source_named (&deps) "short" \-> git_of "o/short" "v0.3.0"
   assert_eq! \-> source_named (&deps) "plus" \-> git_of "o/plus" "v2.0.0"
   assert_eq! \-> source_named (&deps) "ssh" \-> git_of "o/ssh" "v3.0.0"
-  assert_eq! \-> source_named (&deps) "lodash" \-> Registry { registry = .to_string "npm", package = .to_string "lodash", requirement = .to_string "~4.17" }
-  assert_eq! \-> pin (&deps) "react" \-> Some (Version::new 18 3 1)
-  assert_eq! \-> pin (&deps) "typescript" \-> Some (Version::new 5 4 5)
-  assert_eq! \-> pin (&deps) "lodash" \-> Some (Version::new 4 17 0)
+  assert_eq! \-> source_named (&deps) "lodash" \-> Registry {
+    registry = "npm".to_string (),
+    package = "lodash".to_string (),
+    requirement = "~4.17".to_string (),
+  }
+  assert_eq! \-> pin (&deps) "react" \-> Some $ Version::new 18 3 1
+  assert_eq! \-> pin (&deps) "typescript" \-> Some $ Version::new 5 4 5
+  assert_eq! \-> pin (&deps) "lodash" \-> Some $ Version::new 4 17 0
   assert_eq! \-> pin (&deps) "web" \-> None
-  assert! \-> sites "package.json" "{\"dependencies\": {\"a\": }" |> .is_err
+  assert! \-> (sites "package.json" "{{\"dependencies\": {{\"a\": }}").is_err ()
 
 test "package.json edits change the one value and nothing else"
-  files = files_of (.to_vec ([("package.json", PACKAGE)]))
-  parsed = crate::eco::deps_in (&files)
-  deps = parsed.0
-  to = Version::new 19 0 0
-  out = crate::eco::edit (&find (&deps) "react") PACKAGE (&to) "v19.0.0" |> .expect "edited"
+  files  = files_of $ [("package.json", PACKAGE)].to_vec ()
+  parsed = crate::eco::deps_in $ &files
+  deps   = parsed.0
+  to     = Version::new 19 0 0
+  out    = (crate::eco::edit (&find (&deps) "react") PACKAGE (&to) "v19.0.0").expect "edited"
   assert_eq! \-> out \-> PACKAGE.replace "\"^18.2.0\"" "\"^19.0.0\""
-  out2 = crate::eco::edit (&find (&deps) "plus") PACKAGE (&to) "v19.0.0" |> .expect "edited"
+  out2 = (crate::eco::edit (&find (&deps) "plus") PACKAGE (&to) "v19.0.0").expect "edited"
   assert_eq! \-> out2 \-> PACKAGE.replace "plus.git#v2.0.0" "plus.git#v19.0.0"
-  out3 = crate::eco::edit (&find (&deps) "typescript") PACKAGE (&to) "v19.0.0" |> .expect "edited"
+  out3 = (crate::eco::edit (&find (&deps) "typescript") PACKAGE (&to) "v19.0.0").expect "edited"
   assert_eq! \-> out3 \-> PACKAGE.replace ">=5.0.0 <6" ">=19.0.0"
 
 test "relock: npm beside package-lock.json, bun beside bun.lock, else nothing"
-  npm = files_of (.to_vec ([("web/package.json", PACKAGE), ("web/package-lock.json", NPM_LOCK)]))
-  parsed = crate::eco::deps_in (&npm)
-  dep = find (&parsed.0) "react"
-  c = crate::eco::relock (&dep) (&npm) (.to_vec ([.to_string "react"])) |> .expect "a command"
-  assert_eq! \-> crate::run::shown (&c) \-> "npm install --package-lock-only --ignore-scripts"
-  assert_eq! \-> c.cwd \-> Some (.to_string "web")
-  bun = files_of (.to_vec ([("web/package.json", PACKAGE), ("web/bun.lock", "{}")]))
-  b = crate::eco::relock (&dep) (&bun) (Vec::new ()) |> .expect "a command"
-  assert_eq! \-> crate::run::shown (&b) \-> "bun install --lockfile-only --ignore-scripts"
-  root_only = files_of (.to_vec ([("web/package.json", PACKAGE), ("package-lock.json", NPM_LOCK)]))
+  npm    = files_of $ [("web/package.json", PACKAGE), ("web/package-lock.json", NPM_LOCK)].to_vec ()
+  parsed = crate::eco::deps_in $ &npm
+  dep    = find (&parsed.0) "react"
+  c      = (crate::eco::relock (&dep) (&npm) (["react".to_string ()].to_vec ())).expect "a command"
+  assert_eq! \-> crate::run::shown $ &c \-> "npm install --package-lock-only --ignore-scripts"
+  assert_eq! \-> c.cwd \-> Some $ "web".to_string ()
+  bun = files_of $ [("web/package.json", PACKAGE), ("web/bun.lock", "{{}}")].to_vec ()
+  b   = (crate::eco::relock (&dep) (&bun) (Vec::new ())).expect "a command"
+  assert_eq! \-> crate::run::shown $ &b \-> "bun install --lockfile-only --ignore-scripts"
+  root_only = files_of $ [("web/package.json", PACKAGE), ("package-lock.json", NPM_LOCK)].to_vec ()
   assert_eq! \-> crate::eco::relock (&dep) (&root_only) (Vec::new ()) \-> None
 
 test "the package a package.json publishes"
-  assert_eq! \-> package_name PACKAGE \-> Some (.to_string "@me/app")
-  assert_eq! \-> package_name "{\"name\": \"x\", \"private\": true}" \-> None
+  assert_eq! \-> package_name PACKAGE \-> Some $ "@me/app".to_string ()
+  assert_eq! \-> package_name "{{\"name\": \"x\", \"private\": true}}" \-> None

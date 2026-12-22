@@ -25,20 +25,20 @@ export const DEFAULT_WAIT : u64 = 60
 
 -- ------------------------------------------------------------ queries
 
-export const VIEWER : &str = "query { viewer { login } }"
+export const VIEWER : &str = "query {{ viewer {{ login }} }}"
 
 -- GitHub's auto-merge, armed by GraphQL: squash. Never `gh pr merge`: on a
 -- pull request that is mergeable already (CLEAN) that merges on the spot.
 -- This mutation refuses a clean pull request instead (vbump GH-314).
-export const ARM : &str = "mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) { clientMutationId } }"
+export const ARM : &str = "mutation($id: ID!) {{ enablePullRequestAutoMerge(input: {{pullRequestId: $id, mergeMethod: SQUASH}}) {{ clientMutationId }} }}"
 
-const HISTORY : &str = "defaultBranchRef { name target { oid ... on Commit { history(first: 50) { nodes { oid messageHeadline messageBody } } } } }"
+const HISTORY : &str = "defaultBranchRef {{ name target {{ oid ... on Commit {{ history(first: 50) {{ nodes {{ oid messageHeadline messageBody }} }} }} }} }}"
 
-const RELEASES : &str = "releases(first: 30, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { tagName isDraft isPrerelease tagCommit { oid } } }"
+const RELEASES : &str = "releases(first: 30, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ tagName isDraft isPrerelease tagCommit {{ oid }} }} }}"
 
-const BRANCH_REF : &str = "branch: ref(qualifiedName: \"refs/heads/equilibrium/update\") { target { oid } }"
+const BRANCH_REF : &str = "branch: ref(qualifiedName: \"refs/heads/equilibrium/update\") {{ target {{ oid }} }}"
 
-const PULLS : &str = "pullRequests(headRefName: \"equilibrium/update\", first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number id url state body headRepositoryOwner { login } headRefOid autoMergeRequest { enabledAt } labels(first: 20) { nodes { name } } mergeCommit { oid } commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 50) { nodes { __typename ... on CheckRun { name conclusion detailsUrl databaseId } ... on StatusContext { context state targetUrl } } } } } } } } }"
+const PULLS : &str = "pullRequests(headRefName: \"equilibrium/update\", first: 10, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ number id url state body headRepositoryOwner {{ login }} headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }} }} }}"
 
 -- The paths a snapshot reads: the root files, then `paths`, each once.
 export snapshot_paths : &[String] -> Vec<String>
@@ -54,11 +54,10 @@ export quoted : &str -> String
 quoted s =
   mut out = String::from "\""
   for c in s.chars ()
-    case c of
-      '"' -> out.push_str "\\\""
-      '\\' -> out.push_str "\\\\"
-      '\n' -> out.push_str "\\n"
-      _ -> out.push c
+    | c is '"' = out.push_str "\\\""
+    | c is '\\' = out.push_str "\\\\"
+    | c is '\n' = out.push_str "\\n"
+    | _ = out.push c
   out.push '"'
   out
 
@@ -69,9 +68,9 @@ file_fields paths =
   mut out = String::new ()
   mut i = 0 : usize
   for p in paths
-    spec = "HEAD:#{p}"
+    spec = "HEAD:{p}"
     expr = quoted (&spec)
-    field = "f#{i}: object(expression: #{expr}) { ... on Blob { text } } "
+    field = "f{i}: object(expression: {expr}) {{ ... on Blob {{ text }} }} "
     out.push_str (&field)
     i := i + 1
   out
@@ -82,8 +81,8 @@ export snapshot_query : &[String] -> &str -> String
 snapshot_query paths label =
   files = file_fields paths
   wanted = quoted label
-  issues = "issues(labels: [#{wanted}], states: OPEN, first: 1, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number url body } }"
-  "query($owner: String!, $name: String!) { rateLimit { cost remaining } repository(owner: $owner, name: $name) { viewerPermission isArchived #{HISTORY} #{files}#{RELEASES} #{BRANCH_REF} #{PULLS} #{issues} } }"
+  issues = "issues(labels: [{wanted}], states: OPEN, first: 1, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ number url body }} }}"
+  "query($owner: String!, $name: String!) {{ rateLimit {{ cost remaining }} repository(owner: $owner, name: $name) {{ viewerPermission isArchived {HISTORY} {files}{RELEASES} {BRANCH_REF} {PULLS} {issues} }} }}"
 
 -- ------------------------------------------------------------ answers
 
@@ -131,28 +130,26 @@ header r name =
   r.headers.iter () |> .find (\h -> h.0 == wanted) |> .map (\h -> h.1.clone ())
 
 json_of : &str -> Result<Value, EqError>
-json_of body = serde_json::from_str body |> .map_err (\e -> Repo ("GitHub answered something that is not JSON: #{e}"))
+json_of body = serde_json::from_str body |> .map_err (\e -> Repo ("GitHub answered something that is not JSON: {e}"))
 
 -- The `message` of a JSON error body, or the start of the body.
 said : &Response -> u16 -> String
 said r code =
   parsed = serde_json::from_str (&r.body) : Result<Value, serde_json::Error>
   message = parsed |> .ok () |> .and_then (\v -> v.get "message" |> .and_then (\m -> m.as_str ()) |> .map (\m -> m.to_string ()))
-  case message of
-    Some m -> "HTTP #{code}: #{m}"
-    None ->
-      start = r.body.chars () |> .take 300 |> .collect : String
-      "HTTP #{code}: #{start}"
+  | message is Some m = "HTTP {code}: {m}"
+  | message is None =
+    start = r.body.chars () |> .take 300 |> .collect : String
+    "HTTP {code}: {start}"
 
 -- The GraphQL errors in a body: (type, message) each.
 gql_errors : &str -> Vec<(String, String)>
 gql_errors body =
   parsed = serde_json::from_str body : Result<Value, serde_json::Error>
-  case parsed of
-    Err _ -> Vec::new ()
-    Ok v ->
-      listed = v.get "errors" |> .and_then (\e -> e.as_array ()) |> .cloned |> .unwrap_or_default
-      listed.iter () |> .map (\e -> (text_of e "type", text_of e "message")) |> .collect
+  | parsed is Err _ = Vec::new ()
+  | parsed is Ok v =
+    listed = v.get "errors" |> .and_then (\e -> e.as_array ()) |> .cloned |> .unwrap_or_default
+    listed.iter () |> .map (\e -> (text_of e "type", text_of e "message")) |> .collect
 
 -- Seconds until the primary limit resets (at least 1), when the headers say
 -- it is spent.
@@ -177,9 +174,9 @@ succeeded r now =
     why = messages.join "; "
     if errs.iter () |> .any (\e -> e.0 == "RATE_LIMITED")
       wait = spent_for r now |> .unwrap_or DEFAULT_WAIT
-      Err (RateLimited wait ("GraphQL: #{why}"))
+      Err (RateLimited wait ("GraphQL: {why}"))
     else
-      Err (Repo ("GraphQL: #{why}"))
+      Err (Repo ("GraphQL: {why}"))
 
 -- A 403 or 429: rate limited (primary, Retry-After, or secondary), else
 -- forbidden.
@@ -195,7 +192,7 @@ limited r code now =
   else if secondary || code == 429
     Err (RateLimited DEFAULT_WAIT why)
   else
-    Err (Repo ("forbidden: #{why}"))
+    Err (Repo ("forbidden: {why}"))
 
 -- A 422: "already exists" is someone (or an earlier pass) having made it.
 unprocessable : &Response -> Result<String, EqError>
@@ -215,7 +212,7 @@ answered r code now =
   else if code == 403 || code == 429
     limited r code now
   else if code == 404
-    Err (Repo ("not found: #{said r code}"))
+    Err (Repo ("not found: {said r code}"))
   else if code == 409
     Err (Conflict (said r code))
   else if code == 422
@@ -233,7 +230,7 @@ unanswered ran =
     Ok (ran.stdout.clone ())
   else
     tail = tail_lines (&ran.stderr) 5
-    Err (Transient ("gh exited #{ran.code} with no answer from GitHub: #{tail}"))
+    Err (Transient ("gh exited {ran.code} with no answer from GitHub: {tail}"))
 
 -- What one `gh api --include` run means (S5): the body, or the error by what
 -- the caller does next (error.vlt). `now` is Unix seconds, for the wait until
@@ -241,9 +238,8 @@ unanswered ran =
 export classify : &Ran -> u64 -> Result<String, EqError>
 classify ran now =
   r = response_of (&ran.stdout)
-  case r.status of
-    None -> unanswered ran
-    Some code -> answered (&r) code now
+  | r.status is None = unanswered ran
+  | r.status is Some code = answered (&r) code now
 
 -- Like classify, but a 404 is an answer: None.
 export found : &Ran -> u64 -> Result<Option<String>, EqError>
@@ -257,35 +253,32 @@ found ran now =
 -- `e`, its message prefixed with what was being done.
 export within : &str -> EqError -> EqError
 within what e =
-  case e of
-    EqError::Transient m -> Transient ("#{what}: #{m}")
-    EqError::RateLimited s m -> RateLimited s ("#{what}: #{m}")
-    EqError::Auth m -> Auth ("#{what}: #{m}")
-    EqError::Repo m -> Repo ("#{what}: #{m}")
-    EqError::Conflict m -> Conflict ("#{what}: #{m}")
-    other -> other
+  | e is EqError::Transient m = Transient ("{what}: {m}")
+  | e is EqError::RateLimited s m = RateLimited s ("{what}: {m}")
+  | e is EqError::Auth m = Auth ("{what}: {m}")
+  | e is EqError::Repo m = Repo ("{what}: {m}")
+  | e is EqError::Conflict m = Conflict ("{what}: {m}")
+  | e is other = other
 
 -- An error's kind, with the wait of a rate limit: `Repo`, `RateLimited 60`.
 -- For tests and doubles that compare dispositions, not messages.
 export kind_of : &EqError -> String
 kind_of e =
-  case e of
-    EqError::Usage _ -> .to_string "Usage"
-    EqError::Config _ -> .to_string "Config"
-    EqError::Auth _ -> .to_string "Auth"
-    EqError::Transient _ -> .to_string "Transient"
-    EqError::RateLimited s _ -> "RateLimited #{s}"
-    EqError::Repo _ -> .to_string "Repo"
-    EqError::Conflict _ -> .to_string "Conflict"
-    EqError::Agent _ -> .to_string "Agent"
-    EqError::Command _ -> .to_string "Command"
+  | e is EqError::Usage _ = .to_string "Usage"
+  | e is EqError::Config _ = .to_string "Config"
+  | e is EqError::Auth _ = .to_string "Auth"
+  | e is EqError::Transient _ = .to_string "Transient"
+  | e is EqError::RateLimited s _ = "RateLimited {s}"
+  | e is EqError::Repo _ = .to_string "Repo"
+  | e is EqError::Conflict _ = .to_string "Conflict"
+  | e is EqError::Agent _ = .to_string "Agent"
+  | e is EqError::Command _ = .to_string "Command"
 
-#[cfg(test)]
+@cfg test
 failed_as : Result<String, EqError> -> String
 failed_as r =
-  case r of
-    Ok body -> "Ok #{body}"
-    Err e -> kind_of (&e)
+  | r is Ok body = "Ok {body}"
+  | r is Err e = kind_of (&e)
 
 -- ------------------------------------------------------------ decoding
 
@@ -317,13 +310,12 @@ version_of_tag tag =
 
 export permission_of : &str -> Permission
 permission_of p =
-  case p of
-    "ADMIN" -> Permission::Admin
-    "MAINTAIN" -> Permission::Maintain
-    "WRITE" -> Permission::Write
-    "TRIAGE" -> Permission::Triage
-    "READ" -> Permission::Read
-    _ -> Permission::NoAccess
+  | p is "ADMIN" = Permission::Admin
+  | p is "MAINTAIN" = Permission::Maintain
+  | p is "WRITE" = Permission::Write
+  | p is "TRIAGE" = Permission::Triage
+  | p is "READ" = Permission::Read
+  | _ = Permission::NoAccess
 
 release_of : &Value -> Option<Release>
 release_of n =
@@ -348,7 +340,7 @@ commit_of n =
     parts = rest.split_once '\n' |> .unwrap_or ((rest, ""))
     start = head.trim_end_matches '…'
     tail = parts.1.trim_start_matches '\n'
-    Commit { oid, headline = "#{start}#{parts.0}", body = tail.to_string () }
+    Commit { oid, headline = "{start}{parts.0}", body = tail.to_string () }
   else
     Commit { oid, headline = head, body }
 
@@ -363,7 +355,7 @@ files_of r paths =
   mut out = Vec::new () : Vec<(String, String)>
   mut i = 0 : usize
   for p in paths
-    ptr = "/f#{i}/text"
+    ptr = "/f{i}/text"
     text = some_text_at r (&ptr)
     if text is Some t
       out.push ((p.clone (), t))
@@ -372,13 +364,12 @@ files_of r paths =
 
 export ci_of : &str -> Ci
 ci_of state =
-  case state of
-    "SUCCESS" -> Ci::Passing
-    "FAILURE" -> Ci::Failing
-    "ERROR" -> Ci::Failing
-    "PENDING" -> Ci::Running
-    "EXPECTED" -> Ci::Running
-    _ -> Ci::Unchecked
+  | state is "SUCCESS" = Ci::Passing
+  | state is "FAILURE" = Ci::Failing
+  | state is "ERROR" = Ci::Failing
+  | state is "PENDING" = Ci::Running
+  | state is "EXPECTED" = Ci::Running
+  | _ = Ci::Unchecked
 
 failed_run : &str -> bool
 failed_run conclusion = matches!(conclusion, "FAILURE" | "TIMED_OUT" | "CANCELLED" | "STARTUP_FAILURE")
@@ -396,10 +387,9 @@ check_of n =
 
 pull_state : &str -> PullState
 pull_state s =
-  case s of
-    "MERGED" -> PullState::Merged
-    "CLOSED" -> PullState::Closed
-    _ -> PullState::Open
+  | s is "MERGED" = PullState::Merged
+  | s is "CLOSED" = PullState::Closed
+  | _ = PullState::Open
 
 -- A pull request from the snapshot query (`marker` is the planner's to read
 -- from `body`).
@@ -419,7 +409,7 @@ issue_of n = Issue { number = number_of n "number", url = text_of n "url", body 
 export decode_snapshot : &RepoId -> &[String] -> &str -> Result<Snapshot, EqError>
 decode_snapshot repo paths body =
   doc = (json_of body)?
-  r = (doc.pointer "/data/repository" |> .filter (\x -> !(x.is_null ())) |> .ok_or (Repo ("#{shown repo}: no such repository")))?
+  r = (doc.pointer "/data/repository" |> .filter (\x -> !(x.is_null ())) |> .ok_or (Repo ("{shown repo}: no such repository")))?
   releases = nodes_at r "/releases/nodes" |> .iter |> .filter_map (\n -> release_of n) |> .collect : Vec<Release>
   newest = releases.iter () |> .max_by (\a b -> a.version.cmp (&b.version)) |> .map (\x -> x.commit.clone ())
   pulls = nodes_at r "/pullRequests/nodes" |> .iter |> .map (\n -> pull_of n) |> .collect
@@ -435,32 +425,31 @@ contents_query dirs files =
   mut fields = String::new ()
   mut i = 0 : usize
   for d in dirs
-    spec = "HEAD:#{d}"
+    spec = "HEAD:{d}"
     expr = quoted (&spec)
-    field = "d#{i}: object(expression: #{expr}) { ... on Tree { entries { name type } } } "
+    field = "d{i}: object(expression: {expr}) {{ ... on Tree {{ entries {{ name type }} }} }} "
     fields.push_str (&field)
     i := i + 1
   fields.push_str (&file_fields files)
-  "query($owner: String!, $name: String!) { rateLimit { cost remaining } repository(owner: $owner, name: $name) { #{fields}} }"
+  "query($owner: String!, $name: String!) {{ rateLimit {{ cost remaining }} repository(owner: $owner, name: $name) {{ {fields}}} }}"
 
 -- The subdirectories of each listed directory, and the files that exist.
 export decode_contents : &RepoId -> &[String] -> &[String] -> &str -> Result<crate::caps::Contents, EqError>
 decode_contents repo dirs files body =
   doc = (json_of body)?
-  r = (doc.pointer "/data/repository" |> .filter (\x -> !(x.is_null ())) |> .ok_or (Repo ("#{shown repo}: no such repository")))?
+  r = (doc.pointer "/data/repository" |> .filter (\x -> !(x.is_null ())) |> .ok_or (Repo ("{shown repo}: no such repository")))?
   mut listed = Vec::new ()
   mut i = 0 : usize
   for d in dirs
-    ptr = "/d#{i}/entries"
+    ptr = "/d{i}/entries"
     listed.push ((d.clone (), subdirs (r.pointer (&ptr))))
     i := i + 1
   Ok (crate::caps::Contents { dirs = listed, files = files_of r files })
 
 subdirs : Option<&Value> -> Vec<String>
 subdirs entries =
-  case entries |> .and_then (\e -> e.as_array ()) of
-    None -> Vec::new ()
-    Some list -> list.iter () |> .filter (\e -> text_of e "type" == "tree") |> .map (\e -> text_of e "name") |> .collect
+  | (entries |> .and_then (\e -> e.as_array ())) is None = Vec::new ()
+  | (entries |> .and_then (\e -> e.as_array ())) is Some list = list.iter () |> .filter (\e -> text_of e "type" == "tree") |> .map (\e -> text_of e "name") |> .collect
 
 -- The GraphQL query's cost, when it asked for `rateLimit` (for reports).
 export cost_of : &str -> Option<u64>
@@ -491,7 +480,7 @@ export installation_page : &str -> &RepoId -> Result<Listed, EqError>
 installation_page body repo =
   doc = (json_of body)?
   repos = nodes_at (&doc) "/repositories"
-  want = "#{repo.owner}/#{repo.name}"
+  want = "{repo.owner}/{repo.name}"
   if repos.iter () |> .any (\r -> pushable r (&want))
     Ok Listed::Pushable
   else
@@ -538,7 +527,7 @@ export repo_of : &str -> Result<RepoId, EqError>
 repo_of body =
   doc = (json_of body)?
   name = text_of (&doc) "full_name"
-  parse_repo_id (&name) |> .ok_or (Repo ("GitHub answered a repository named #{name:?}"))
+  parse_repo_id (&name) |> .ok_or (Repo ("GitHub answered a repository named {name | ?}"))
 
 -- `text` without terminal escape sequences: CSI (`ESC [ … final byte`),
 -- charset designations (`ESC ( B`), and any other ESC with the character
@@ -548,61 +537,62 @@ plain text = strip_escapes text
 
 rust """
   /// The text with every escape sequence left out.
-  fn strip_escapes(text: &str) -> String {
+  fn strip_escapes(text: &str) -> String {{
       let mut out = String::with_capacity(text.len());
       let mut chars = text.chars();
-      while let Some(c) = chars.next() {
-          if c != '\u{1b}' {
+      while let Some(c) = chars.next() {{
+          if c != '\u{{1b}}' {{
               out.push(c);
               continue;
-          }
-          match chars.next() {
-              Some('[') => {
-                  for c in chars.by_ref() {
-                      if ('@'..='~').contains(&c) {
+          }}
+          match chars.next() {{
+              Some('[') => {{
+                  for c in chars.by_ref() {{
+                      if ('@'..='~').contains(&c) {{
                           break;
-                      }
-                  }
-              }
-              Some('(') | Some(')') => {
+                      }}
+                  }}
+              }}
+              Some('(') | Some(')') => {{
                   chars.next();
-              }
-              _ => {}
-          }
-      }
+              }}
+              _ => {{}}
+          }}
+      }}
       out
-  }
+  }}
 """
 
 -- ------------------------------------------------------------ tests
 
-#[cfg(test)]
+@cfg test
 fixture : &str -> String
-fixture name = std::fs::read_to_string ("tests/fixtures/github/#{name}") |> .expect "a fixture under tests/fixtures/github"
+fixture name = std::fs::read_to_string ("tests/fixtures/github/{name}") |> .expect "a fixture under tests/fixtures/github"
 
-#[cfg(test)]
+@cfg test
 ran : i32 -> &str -> Ran
 ran code stdout = Ran { code, stdout = stdout.to_string (), stderr = .to_string "gh: failed" }
 
-#[cfg(test)]
+@cfg test
 http : u16 -> &str -> &str -> Ran
 http code headers body =
-  exit = if code / 100 == 2
-    0
-  else
-    1
-  ran exit (&"HTTP/2.0 #{code} Whatever\r\nContent-Type: application/json; charset=utf-8\r\n#{headers}\r\n#{body}")
+  exit =
+    | code / 100 == 2 =
+      0
+    | _ =
+      1
+  ran exit (&"HTTP/2.0 {code} Whatever\r\nContent-Type: application/json; charset=utf-8\r\n{headers}\r\n{body}")
 
-#[cfg(test)]
+@cfg test
 err_of : Result<String, EqError> -> EqError
 err_of r = r.expect_err "an error"
 
 test "the answer is split into status, headers (any case) and body"
-  r = response_of "HTTP/2.0 403 Forbidden\nX-Ratelimit-Remaining: 0\nRetry-After: 7\n\n{\"a\":1}\n\nmore"
+  r = response_of "HTTP/2.0 403 Forbidden\nX-Ratelimit-Remaining: 0\nRetry-After: 7\n\n{{\"a\":1}}\n\nmore"
   assert_eq! \-> r.status \-> Some 403
   assert_eq! \-> header (&r) "x-ratelimit-remaining" \-> Some (.to_string "0")
   assert_eq! \-> header (&r) "Retry-After" \-> Some (.to_string "7")
-  expected = "{\"a\":1}\n\nmore"
+  expected = "{{\"a\":1}}\n\nmore"
   assert_eq! \-> r.body \-> expected
   crlf = response_of "HTTP/1.1 200 OK\r\nA: b\r\n\r\nbody"
   assert_eq! \-> crlf.body \-> "body"
@@ -610,30 +600,30 @@ test "the answer is split into status, headers (any case) and body"
   assert_eq! \-> bare.status \-> None
 
 test "2xx is the body; 401 is auth; 404 is the repository's; 409 a conflict; 5xx transient"
-  one = "{\"x\":1}"
+  one = "{{\"x\":1}}"
   assert_eq! \-> classify (&http 200 "" one) 0 |> .expect "ok" \-> one
-  empty = "{}"
+  empty = "{{}}"
   assert_eq! \-> classify (&http 201 "" empty) 0 |> .expect "ok" \-> empty
-  assert_eq! \-> failed_as (classify (&http 401 "" "{\"message\":\"Bad credentials\"}") 0) \-> "Auth"
-  e404 = err_of (classify (&http 404 "" "{\"message\":\"Not Found\"}") 0)
+  assert_eq! \-> failed_as (classify (&http 401 "" "{{\"message\":\"Bad credentials\"}}") 0) \-> "Auth"
+  e404 = err_of (classify (&http 404 "" "{{\"message\":\"Not Found\"}}") 0)
   assert_eq! \-> kind_of (&e404) \-> "Repo"
   assert! \-> e404.to_string () |> .contains "Not Found"
-  assert_eq! \-> failed_as (classify (&http 409 "" "{\"message\":\"Git Repository is empty.\"}") 0) \-> "Conflict"
+  assert_eq! \-> failed_as (classify (&http 409 "" "{{\"message\":\"Git Repository is empty.\"}}") 0) \-> "Conflict"
   assert_eq! \-> failed_as (classify (&http 502 "" "<html>bad gateway</html>") 0) \-> "Transient"
   assert_eq! \-> failed_as (classify (&http 503 "" "") 0) \-> "Transient"
   assert_eq! \-> failed_as (classify (&http 301 "" "") 0) \-> "Repo"
 
 test "422 is the repository's, unless it already exists"
-  label = "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"Label\",\"code\":\"already_exists\",\"field\":\"name\"}]}"
-  pull = "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"PullRequest\",\"code\":\"custom\",\"message\":\"A pull request already exists for o:equilibrium/update.\"}]}"
-  bad = "{\"message\":\"Validation Failed\",\"errors\":[{\"resource\":\"Issue\",\"code\":\"missing_field\",\"field\":\"title\"}]}"
+  label = "{{\"message\":\"Validation Failed\",\"errors\":[{{\"resource\":\"Label\",\"code\":\"already_exists\",\"field\":\"name\"}}]}}"
+  pull = "{{\"message\":\"Validation Failed\",\"errors\":[{{\"resource\":\"PullRequest\",\"code\":\"custom\",\"message\":\"A pull request already exists for o:equilibrium/update.\"}}]}}"
+  bad = "{{\"message\":\"Validation Failed\",\"errors\":[{{\"resource\":\"Issue\",\"code\":\"missing_field\",\"field\":\"title\"}}]}}"
   assert_eq! \-> failed_as (classify (&http 422 "" label) 0) \-> "Conflict"
   assert_eq! \-> failed_as (classify (&http 422 "" pull) 0) \-> "Conflict"
   assert_eq! \-> failed_as (classify (&http 422 "" bad) 0) \-> "Repo"
 
 test "a spent primary limit waits until its reset, at least a second"
   spent = "X-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: 1000\r\n"
-  body = "{\"message\":\"API rate limit exceeded for user ID 1.\"}"
+  body = "{{\"message\":\"API rate limit exceeded for user ID 1.\"}}"
   e = err_of (classify (&http 403 spent body) 900)
   assert_eq! \-> kind_of (&e) \-> "RateLimited 100"
   assert! \-> e.to_string () |> .contains "API rate limit exceeded"
@@ -641,24 +631,24 @@ test "a spent primary limit waits until its reset, at least a second"
   assert_eq! \-> failed_as (classify (&http 429 spent body) 990) \-> "RateLimited 10"
 
 test "Retry-After, the secondary limit and a bare 429 are rate limits; any other 403 is forbidden"
-  secondary = "{\"message\":\"You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\"}"
+  secondary = "{{\"message\":\"You have exceeded a secondary rate limit. Please wait a few minutes before you try again.\"}}"
   assert_eq! \-> failed_as (classify (&http 403 "Retry-After: 30\r\nX-Ratelimit-Remaining: 4999\r\n" secondary) 0) \-> "RateLimited 30"
-  assert_eq! \-> failed_as (classify (&http 429 "retry-after: 5\r\n" "{}") 0) \-> "RateLimited 5"
+  assert_eq! \-> failed_as (classify (&http 429 "retry-after: 5\r\n" "{{}}") 0) \-> "RateLimited 5"
   assert_eq! \-> failed_as (classify (&http 403 "X-Ratelimit-Remaining: 4999\r\n" secondary) 0) \-> "RateLimited 60"
-  assert_eq! \-> failed_as (classify (&http 429 "" "{}") 0) \-> "RateLimited 60"
-  e = err_of (classify (&http 403 "X-Ratelimit-Remaining: 4999\r\n" "{\"message\":\"Resource not accessible by integration\"}") 0)
+  assert_eq! \-> failed_as (classify (&http 429 "" "{{}}") 0) \-> "RateLimited 60"
+  e = err_of (classify (&http 403 "X-Ratelimit-Remaining: 4999\r\n" "{{\"message\":\"Resource not accessible by integration\"}}") 0)
   assert_eq! \-> kind_of (&e) \-> "Repo"
   assert! \-> e.to_string () |> .contains "forbidden: HTTP 403: Resource not accessible by integration"
 
 test "GraphQL errors in a 200: rate limited, not found, anything else"
-  limited = "{\"errors\":[{\"type\":\"RATE_LIMITED\",\"message\":\"API rate limit exceeded\"}]}"
+  limited = "{{\"errors\":[{{\"type\":\"RATE_LIMITED\",\"message\":\"API rate limit exceeded\"}}]}}"
   assert_eq! \-> failed_as (classify (&http 200 "" limited) 0) \-> "RateLimited 60"
   assert_eq! \-> failed_as (classify (&http 200 "X-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: 130\r\n" limited) 100) \-> "RateLimited 30"
   recorded = fixture "graphql-not-found.txt"
   e = err_of (classify (&ran 1 (&recorded)) 0)
   assert_eq! \-> kind_of (&e) \-> "Repo"
   assert! \-> e.to_string () |> .contains "Could not resolve to a Repository"
-  other = "{\"data\":null,\"errors\":[{\"type\":\"UNPROCESSABLE\",\"message\":\"Pull request is in clean status\"},{\"message\":\"second\"}]}"
+  other = "{{\"data\":null,\"errors\":[{{\"type\":\"UNPROCESSABLE\",\"message\":\"Pull request is in clean status\"}},{{\"message\":\"second\"}}]}}"
   e2 = err_of (classify (&http 200 "" other) 0)
   assert_eq! \-> e2.to_string () \-> "GraphQL: Pull request is in clean status; second"
 
@@ -674,8 +664,8 @@ test "a recorded REST 404, and found() making a 404 an answer"
   e = err_of (classify (&ran 1 (&recorded)) 0)
   assert_eq! \-> kind_of (&e) \-> "Repo"
   assert_eq! \-> found (&ran 1 (&recorded)) 0 |> .expect "a 404 is an answer" \-> None
-  assert_eq! \-> found (&http 200 "" "{}") 0 |> .expect "ok" \-> Some (.to_string "{}")
-  assert! \-> found (&http 500 "" "{}") 0 |> .is_err
+  assert_eq! \-> found (&http 200 "" "{{}}") 0 |> .expect "ok" \-> Some (.to_string "{{}}")
+  assert! \-> found (&http 500 "" "{{}}") 0 |> .is_err
 
 test "an error is prefixed with what was being done, its kind kept"
   e = within "POST repos/o/r/labels" (RateLimited 5 (.to_string "slow down"))
@@ -691,7 +681,7 @@ test "the snapshot query: aliases by index, literals escaped, one label"
   f9 = "f9: object(expression: \"HEAD:crates/a/Cargo.toml\")"
   assert! \-> q.contains (f9)
   assert! \-> q.contains "issues(labels: [\"equilibrium\"]"
-  assert! \-> q.contains "rateLimit { cost remaining }"
+  assert! \-> q.contains "rateLimit {{ cost remaining }}"
   assert! \-> q.starts_with "query($owner: String!, $name: String!)"
   assert_eq! \-> quoted "a\"b\\c\nd" \-> "\"a\\\"b\\\\c\\nd\""
   opens = q.matches '{' |> .count
@@ -717,11 +707,11 @@ test "the recorded snapshot of Industrial/equilibrium decodes (S3, cost 1)"
   assert! \-> s.history[0].body.starts_with "run.vlt is the shared Runner interface"
   assert! \-> s.releases.is_empty () && s.pulls.is_empty () && s.issue.is_none () && s.branch.is_none ()
 
-#[cfg(test)]
+@cfg test
 synthetic : String
 synthetic = fixture "snapshot-synthetic.json"
 
-#[cfg(test)]
+@cfg test
 decoded : Snapshot
 decoded =
   repo = crate::model::repo_id "o" "r"
@@ -747,7 +737,7 @@ test "files: missing ones are absent, extra paths map back by index"
   s = decoded ()
   names = s.files.iter () |> .map (\f -> f.0.as_str ()) |> .collect : Vec<&str>
   assert_eq! \-> names \-> .to_vec (["Cargo.toml", "sub/package.json"])
-  assert_eq! \-> crate::model::file_of (&s) "sub/package.json" \-> Some (.to_string "{}\n")
+  assert_eq! \-> crate::model::file_of (&s) "sub/package.json" \-> Some (.to_string "{{}}\n")
 
 test "pull requests: state, checks, labels, auto-merge, the fork owner"
   s = decoded ()
@@ -777,38 +767,38 @@ test "rollup states map to Ci"
 
 test "a missing repository is the repository's error"
   repo = crate::model::repo_id "o" "gone"
-  e = decode_snapshot (&repo) (&[]) "{\"data\":{\"repository\":null}}" |> .expect_err "missing"
+  e = decode_snapshot (&repo) (&[]) "{{\"data\":{{\"repository\":null}}}}" |> .expect_err "missing"
   assert! \-> e.to_string () |> .contains "o/gone"
   assert! \-> decode_snapshot (&repo) (&[]) "<html>" |> .is_err
 
 test "REST answers: a pull request, a list of them, an issue, a fork, the viewer"
-  assert_eq! \-> opened_of "{\"number\":5,\"node_id\":\"PR_5\",\"html_url\":\"https://github.com/o/r/pull/5\"}" |> .expect "pull" \-> Opened { number = 5, node = .to_string "PR_5", url = .to_string "https://github.com/o/r/pull/5" }
+  assert_eq! \-> opened_of "{{\"number\":5,\"node_id\":\"PR_5\",\"html_url\":\"https://github.com/o/r/pull/5\"}}" |> .expect "pull" \-> Opened { number = 5, node = .to_string "PR_5", url = .to_string "https://github.com/o/r/pull/5" }
   assert_eq! \-> first_opened "[]" |> .expect "list" \-> None
-  assert_eq! \-> first_opened "[{\"number\":6,\"node_id\":\"PR_6\",\"html_url\":\"u\"}]" |> .expect "list" |> .map (\o -> o.number) \-> Some 6
-  assert_eq! \-> rest_issue_of "{\"number\":2,\"html_url\":\"u\",\"body\":null}" |> .expect "issue" \-> Issue { number = 2, url = .to_string "u", body = String::new () }
-  assert! \-> rest_issue_of "{}" |> .is_err
-  assert_eq! \-> repo_of "{\"full_name\":\"Me/R\"}" |> .expect "fork" \-> crate::model::repo_id "me" "r"
-  assert_eq! \-> viewer_of "{\"data\":{\"viewer\":{\"login\":\"Industrial\"}}}" |> .expect "viewer" \-> "industrial"
+  assert_eq! \-> first_opened "[{{\"number\":6,\"node_id\":\"PR_6\",\"html_url\":\"u\"}}]" |> .expect "list" |> .map (\o -> o.number) \-> Some 6
+  assert_eq! \-> rest_issue_of "{{\"number\":2,\"html_url\":\"u\",\"body\":null}}" |> .expect "issue" \-> Issue { number = 2, url = .to_string "u", body = String::new () }
+  assert! \-> rest_issue_of "{{}}" |> .is_err
+  assert_eq! \-> repo_of "{{\"full_name\":\"Me/R\"}}" |> .expect "fork" \-> crate::model::repo_id "me" "r"
+  assert_eq! \-> viewer_of "{{\"data\":{{\"viewer\":{{\"login\":\"Industrial\"}}}}}}" |> .expect "viewer" \-> "industrial"
 
 test "an installation's repositories: pushable, absent, or more pages to read"
   repo = crate::model::repo_id "industrial" "nixos-dotfiles"
-  page = "{\"total_count\":2,\"repositories\":[{\"full_name\":\"Industrial/id_effect\",\"permissions\":{\"push\":true}},{\"full_name\":\"Industrial/nixos-dotfiles\",\"permissions\":{\"admin\":false,\"push\":true,\"pull\":true}}]}"
+  page = "{{\"total_count\":2,\"repositories\":[{{\"full_name\":\"Industrial/id_effect\",\"permissions\":{{\"push\":true}}}},{{\"full_name\":\"Industrial/nixos-dotfiles\",\"permissions\":{{\"admin\":false,\"push\":true,\"pull\":true}}}}]}}"
   assert_eq! \-> installation_page page (&repo) |> .expect "page" \-> Listed::Pushable
-  bare = "{\"repositories\":[{\"full_name\":\"Industrial/nixos-dotfiles\"}]}"
+  bare = "{{\"repositories\":[{{\"full_name\":\"Industrial/nixos-dotfiles\"}}]}}"
   assert_eq! \-> installation_page bare (&repo) |> .expect "bare" \-> Listed::Pushable
-  collaborator_view = "{\"repositories\":[{\"full_name\":\"Industrial/nixos-dotfiles\",\"permissions\":{\"push\":false}}]}"
+  collaborator_view = "{{\"repositories\":[{{\"full_name\":\"Industrial/nixos-dotfiles\",\"permissions\":{{\"push\":false}}}}]}}"
   assert_eq! \-> installation_page collaborator_view (&repo) |> .expect "listed" \-> Listed::Pushable
-  other = "{\"repositories\":[{\"full_name\":\"Industrial/other\"}]}"
+  other = "{{\"repositories\":[{{\"full_name\":\"Industrial/other\"}}]}}"
   assert_eq! \-> installation_page other (&repo) |> .expect "other" \-> Listed::Absent
-  entries = (0 .. 100) |> .map (\i -> "{\"full_name\":\"Industrial/r#{i}\"}") |> .collect : Vec<String>
+  entries = (0 .. 100) |> .map (\i -> "{{\"full_name\":\"Industrial/r{i}\"}}") |> .collect : Vec<String>
   joined = entries.join ","
-  full = "{\"repositories\":[#{joined}]}"
+  full = "{{\"repositories\":[{joined}]}}"
   assert_eq! \-> installation_page (&full) (&repo) |> .expect "full" \-> Listed::Further
-  assert! \-> installation_page "{" (&repo) |> .is_err
+  assert! \-> installation_page "{{" (&repo) |> .is_err
 
 test "versions of tags, and logs without escape sequences"
   assert_eq! \-> version_of_tag "v1.2.3" \-> Some (Version::new 1 2 3)
   assert_eq! \-> version_of_tag "1.2.3" \-> Some (Version::new 1 2 3)
   assert_eq! \-> version_of_tag "v2.0.0-rc.1" \-> None
   assert_eq! \-> version_of_tag "nightly" \-> None
-  assert_eq! \-> plain "\u{1b}[36;1mrun\u{1b}[0m ok\u{1b}(B!" \-> "run ok!"
+  assert_eq! \-> plain "\u{{1b}}[36;1mrun\u{{1b}}[0m ok\u{{1b}}(B!" \-> "run ok!"

@@ -17,177 +17,206 @@
 -- real one, so caps.vlt and every live and simulated implementation stay
 -- as they are.
 
+import std::time::Duration
+
+import id_effect::{Effect, HNil, Never}
+
 import crate::caps::{Agent, AgentTool, Change, ForgeRead, ForgeReader, ForgeWrite, ForgeWriter, Git, GitTool, Lease, Opened, PullDraft, ReadCaps, WriteCaps}
 import crate::error::EqError
 import crate::model::{Issue, RepoId, Snapshot}
-import id_effect::{Effect, HNil, Never}
-import std::time::Duration
 
 -- One pass, counted.
-export data PassMetrics
-  { export actions Vec<(String, u64)>
-  , export failed u64
-  , export gh_calls u64
-  , export rate_limited u64
-  , export agent_attempts u64
-  , export seconds f64
-  }
-  deriving (Debug, Clone, PartialEq, Default)
+@derive Debug Clone PartialEq Default
+pub data PassMetrics
+  pub actions        (Vec (String, u64))
+  pub failed         u64
+  pub gh_calls       u64
+  pub rate_limited   u64
+  pub agent_attempts u64
+  pub seconds        f64
 
 rust """
   /// The counters of one pass, in a registry of their own (so a `watch`
   /// tick starts from zero). Cloning shares the counters.
   #[derive(Clone, Debug, Default)]
-  pub struct Metrics {
+  pub struct Metrics {{
       registry: id_effect::MetricRegistry,
-  }
+  }}
 
-  impl Metrics {
-      fn gh(&self) -> id_effect::Counter {
+  impl Metrics {{
+      fn gh(&self) -> id_effect::Counter {{
           self.registry.counter("equilibrium_gh_calls")
-      }
-      fn limited(&self) -> id_effect::Counter {
+      }}
+      fn limited(&self) -> id_effect::Counter {{
           self.registry.counter("equilibrium_rate_limited")
-      }
-      fn attempts(&self) -> id_effect::Counter {
+      }}
+      fn attempts(&self) -> id_effect::Counter {{
           self.registry.counter("equilibrium_agent_attempts")
-      }
-      fn failed(&self) -> id_effect::Counter {
+      }}
+      fn failed(&self) -> id_effect::Counter {{
           self.registry.counter("equilibrium_actions_failed")
-      }
-      fn actions(&self) -> id_effect::Frequency {
+      }}
+      fn actions(&self) -> id_effect::Frequency {{
           self.registry.frequency("equilibrium_actions")
-      }
-      fn seconds(&self) -> id_effect::Histogram {
+      }}
+      fn seconds(&self) -> id_effect::Histogram {{
           self.registry.histogram("equilibrium_pass_seconds", id_effect::Boundaries::exponential(1.0, 2.0, 12))
-      }
-  }
+      }}
+  }}
 
   /// Fresh counters, all zero.
-  pub fn fresh() -> Metrics {
+  pub fn fresh() -> Metrics {{
       Metrics::default()
-  }
+  }}
 
   /// `eff`, with a rate-limited failure counted.
-  pub fn limits_counted<A: Send + 'static>(m: &Metrics, eff: id_effect::Effect<A, EqError, id_effect::HNil>) -> id_effect::Effect<A, EqError, id_effect::HNil> {
+  pub fn limits_counted<A: Send + 'static>(m: &Metrics, eff: id_effect::Effect<A, EqError, id_effect::HNil>) -> id_effect::Effect<A, EqError, id_effect::HNil> {{
       let limited = m.limited();
-      eff.catch(move |e| {
+      eff.catch(move |e| {{
           let hit = matches!(e, EqError::RateLimited(..));
-          let count: id_effect::Effect<(), EqError, id_effect::HNil> = if hit { limited.increment() } else { id_effect::succeed(()) };
+          let count: id_effect::Effect<(), EqError, id_effect::HNil> = if hit {{ limited.increment() }} else {{ id_effect::succeed(()) }};
           count.flat_map(move |_| id_effect::fail(e))
-      })
-  }
+      }})
+  }}
 
   /// One GitHub call: counted, and its rate limit counted.
-  pub fn gh_call<A: Send + 'static>(m: &Metrics, eff: id_effect::Effect<A, EqError, id_effect::HNil>) -> id_effect::Effect<A, EqError, id_effect::HNil> {
+  pub fn gh_call<A: Send + 'static>(m: &Metrics, eff: id_effect::Effect<A, EqError, id_effect::HNil>) -> id_effect::Effect<A, EqError, id_effect::HNil> {{
       let counted = m.gh().increment::<EqError, id_effect::HNil>().flat_map(move |_| eff);
       limits_counted(m, counted)
-  }
+  }}
 
   /// One agent session: counted.
-  pub fn attempt<A: Send + 'static>(m: &Metrics, eff: id_effect::Effect<A, EqError, id_effect::HNil>) -> id_effect::Effect<A, EqError, id_effect::HNil> {
+  pub fn attempt<A: Send + 'static>(m: &Metrics, eff: id_effect::Effect<A, EqError, id_effect::HNil>) -> id_effect::Effect<A, EqError, id_effect::HNil> {{
       m.attempts().increment::<EqError, id_effect::HNil>().flat_map(move |_| eff)
-  }
+  }}
 
   /// One action of `kind` done, failed or not.
-  pub fn action_done(m: &Metrics, kind: String, failed: bool) -> id_effect::Effect<(), id_effect::Never, id_effect::HNil> {
+  pub fn action_done(m: &Metrics, kind: String, failed: bool) -> id_effect::Effect<(), id_effect::Never, id_effect::HNil> {{
       let f = m.failed();
-      m.actions().occur::<id_effect::Never, id_effect::HNil>(kind).flat_map(move |_| {
-          if failed { f.increment() } else { id_effect::succeed(()) }
-      })
-  }
+      m.actions().occur::<id_effect::Never, id_effect::HNil>(kind).flat_map(move |_| {{
+          if failed {{ f.increment() }} else {{ id_effect::succeed(()) }}
+      }})
+  }}
 
   /// `eff`, its duration recorded however it ends.
-  pub fn timed<A: Send + 'static, E: Send + 'static>(m: &Metrics, eff: id_effect::Effect<A, E, id_effect::HNil>) -> id_effect::Effect<A, E, id_effect::HNil> {
+  pub fn timed<A: Send + 'static, E: Send + 'static>(m: &Metrics, eff: id_effect::Effect<A, E, id_effect::HNil>) -> id_effect::Effect<A, E, id_effect::HNil> {{
       m.seconds().track_duration(eff)
-  }
+  }}
 
   /// What the counters say now.
-  pub fn read(m: &Metrics) -> PassMetrics {
-      PassMetrics {
+  pub fn read(m: &Metrics) -> PassMetrics {{
+      PassMetrics {{
           actions: m.actions().occurrences(),
           failed: m.failed().count(),
           gh_calls: m.gh().count(),
           rate_limited: m.limited().count(),
           agent_attempts: m.attempts().count(),
           seconds: m.seconds().snapshot().sum,
-      }
-  }
+      }}
+  }}
 """
 
 -- ------------------------------------------------------------ counting wrappers
 
-export data CountedRead { inner ForgeReader, metrics Metrics }
+pub data CountedRead
+  inner   ForgeReader
+  metrics Metrics
 
 instance ForgeRead CountedRead
-  viewer : &self -> Effect<String, EqError, HNil>
-  viewer self = gh_call (&self.metrics) (self.inner.0.viewer ())
+  viewer : &Self -> Effect String EqError HNil
+  viewer it = gh_call (&it.metrics) (it.inner.0.viewer ())
 
-  snapshot : &self -> RepoId -> Vec<String> -> Effect<Snapshot, EqError, HNil>
-  snapshot self r paths = gh_call (&self.metrics) (self.inner.0.snapshot r paths)
+  snapshot : &Self -> RepoId -> Vec String -> Effect Snapshot EqError HNil
+  snapshot it r paths = gh_call (&it.metrics) (it.inner.0.snapshot r paths)
 
-  log_tail : &self -> RepoId -> u64 -> Effect<String, EqError, HNil>
-  log_tail self r job = gh_call (&self.metrics) (self.inner.0.log_tail r job)
+  log_tail : &Self -> RepoId -> u64 -> Effect String EqError HNil
+  log_tail it r job = gh_call (&it.metrics) (it.inner.0.log_tail r job)
 
-  contents : &self -> RepoId -> Vec<String> -> Vec<String> -> Effect<crate::caps::Contents, EqError, HNil>
-  contents self r dirs files = gh_call (&self.metrics) (self.inner.0.contents r dirs files)
+  contents : &Self -> RepoId -> Vec String -> Vec String -> Effect crate::caps::Contents EqError HNil
+  contents it r dirs files = gh_call (&it.metrics) (it.inner.0.contents r dirs files)
 
-export data CountedWrite { inner ForgeWriter, metrics Metrics }
+pub data CountedWrite
+  inner   ForgeWriter
+  metrics Metrics
 
 instance ForgeWrite CountedWrite
-  ensure_label : &self -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
-  ensure_label self r name colour description = gh_call (&self.metrics) (self.inner.0.ensure_label r name colour description)
+  ensure_label : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  ensure_label it r name colour description = gh_call (&it.metrics) (it.inner.0.ensure_label r name colour description)
 
-  ensure_issue : &self -> RepoId -> Option<u64> -> String -> String -> Effect<Issue, EqError, HNil>
-  ensure_issue self r existing title body = gh_call (&self.metrics) (self.inner.0.ensure_issue r existing title body)
+  ensure_issue : &Self -> RepoId -> Option u64 -> String -> String -> Effect Issue EqError HNil
+  ensure_issue it r existing title body = gh_call (&it.metrics) (it.inner.0.ensure_issue r existing title body)
 
-  ensure_pull : &self -> RepoId -> PullDraft -> Effect<Opened, EqError, HNil>
-  ensure_pull self r draft = gh_call (&self.metrics) (self.inner.0.ensure_pull r draft)
+  ensure_pull : &Self -> RepoId -> PullDraft -> Effect Opened EqError HNil
+  ensure_pull it r draft = gh_call (&it.metrics) (it.inner.0.ensure_pull r draft)
 
-  add_labels : &self -> RepoId -> u64 -> Vec<String> -> Effect<(), EqError, HNil>
-  add_labels self r n labels = gh_call (&self.metrics) (self.inner.0.add_labels r n labels)
+  add_labels : &Self -> RepoId -> u64 -> Vec String -> Effect () EqError HNil
+  add_labels it r n labels = gh_call (&it.metrics) (it.inner.0.add_labels r n labels)
 
-  edit_body : &self -> RepoId -> u64 -> String -> Effect<(), EqError, HNil>
-  edit_body self r n body = gh_call (&self.metrics) (self.inner.0.edit_body r n body)
+  edit_body : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
+  edit_body it r n body = gh_call (&it.metrics) (it.inner.0.edit_body r n body)
 
-  arm_merge : &self -> RepoId -> String -> Effect<(), EqError, HNil>
-  arm_merge self r node = gh_call (&self.metrics) (self.inner.0.arm_merge r node)
+  arm_merge : &Self -> RepoId -> String -> Effect () EqError HNil
+  arm_merge it r node = gh_call (&it.metrics) (it.inner.0.arm_merge r node)
 
-  fork : &self -> RepoId -> Effect<RepoId, EqError, HNil>
-  fork self r = gh_call (&self.metrics) (self.inner.0.fork r)
+  fork : &Self -> RepoId -> Effect RepoId EqError HNil
+  fork it r = gh_call (&it.metrics) (it.inner.0.fork r)
 
-  release : &self -> RepoId -> String -> String -> String -> Effect<(), EqError, HNil>
-  release self r tag commit notes = gh_call (&self.metrics) (self.inner.0.release r tag commit notes)
+  release : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
+  release it r tag commit notes = gh_call (&it.metrics) (it.inner.0.release r tag commit notes)
 
 -- git: not GitHub's API, but a push or fetch GitHub rate-limits is counted.
-export data CountedGit { inner GitTool, metrics Metrics }
+pub data CountedGit
+  inner   GitTool
+  metrics Metrics
 
 instance Git CountedGit
-  checkout : &self -> RepoId -> String -> String -> Effect<(), EqError, HNil>
-  checkout self r rev dir = limits_counted (&self.metrics) (self.inner.0.checkout r rev dir)
+  checkout : &Self -> RepoId -> String -> String -> Effect () EqError HNil
+  checkout it r rev dir = limits_counted (&it.metrics) (it.inner.0.checkout r rev dir)
 
-  changes : &self -> String -> Effect<Vec<Change>, EqError, HNil>
-  changes self dir = self.inner.0.changes dir
+  changes : &Self -> String -> Effect (Vec Change) EqError HNil
+  changes it dir = it.inner.0.changes dir
 
-  commit : &self -> String -> String -> Effect<Option<String>, EqError, HNil>
-  commit self dir message = self.inner.0.commit dir message
+  commit : &Self -> String -> String -> Effect (Option String) EqError HNil
+  commit it dir message = it.inner.0.commit dir message
 
-  push : &self -> String -> RepoId -> String -> Lease -> Effect<(), EqError, HNil>
-  push self dir remote branch lease = limits_counted (&self.metrics) (self.inner.0.push dir remote branch lease)
+  push : &Self -> String -> RepoId -> String -> Lease -> Effect () EqError HNil
+  push it dir remote branch lease = limits_counted (&it.metrics) (it.inner.0.push dir remote branch lease)
 
-  discard : &self -> String -> Effect<(), Never, HNil>
-  discard self dir = self.inner.0.discard dir
+  discard : &Self -> String -> Effect () Never HNil
+  discard it dir = it.inner.0.discard dir
 
-export data CountedAgent { inner AgentTool, metrics Metrics }
+pub data CountedAgent
+  inner   AgentTool
+  metrics Metrics
 
 instance Agent CountedAgent
-  session : &self -> String -> String -> Duration -> Effect<(), EqError, HNil>
-  session self brief dir limit = attempt (&self.metrics) (self.inner.0.session brief dir limit)
+  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session it brief dir limit = attempt (&it.metrics) (it.inner.0.session brief dir limit)
 
 -- The capabilities of one pass, each counted into `m`.
-export counted : &Metrics -> ReadCaps -> WriteCaps -> (ReadCaps, WriteCaps)
+pub counted : &Metrics -> ReadCaps -> WriteCaps -> (ReadCaps, WriteCaps)
 counted m reads writes =
-  forge = ForgeReader (std::sync::Arc::new (CountedRead { inner = reads.forge.clone (), metrics = m.clone () }))
-  r = ReadCaps { forge, ...reads }
-  w = WriteCaps { forge = ForgeWriter (std::sync::Arc::new (CountedWrite { inner = writes.forge.clone (), metrics = m.clone () })), git = GitTool (std::sync::Arc::new (CountedGit { inner = writes.git.clone (), metrics = m.clone () })), agent = AgentTool (std::sync::Arc::new (CountedAgent { inner = writes.agent.clone (), metrics = m.clone () })), ...writes }
+  forge = ForgeReader $ std::sync::Arc::new (CountedRead {
+    inner = reads.forge.clone (),
+    metrics = m.clone (),
+  })
+  r = ReadCaps {
+    forge,
+    ...reads
+  }
+  w = WriteCaps {
+    forge = ForgeWriter $ std::sync::Arc::new (CountedWrite {
+      inner = writes.forge.clone (),
+      metrics = m.clone (),
+    }),
+    git = GitTool $ std::sync::Arc::new (CountedGit {
+      inner = writes.git.clone (),
+      metrics = m.clone (),
+    }),
+    agent = AgentTool $ std::sync::Arc::new (CountedAgent {
+      inner = writes.agent.clone (),
+      metrics = m.clone (),
+    }),
+    ...writes
+  }
   (r, w)

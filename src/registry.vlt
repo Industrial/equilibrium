@@ -4,233 +4,242 @@
 --
 -- Registry names: `crates.io`, `npm`, `pypi` (model.vlt's `Source::Registry`).
 
+import std::sync::Arc
+import std::time::Duration
+
+import id_effect::{Effect, HNil, succeed}
+import semver::Version
+import serde_json::Value
+
 import crate::caps::{Registry, RegistryTool}
 import crate::error::EqError::{Repo, Transient}
 import crate::error::{EqError, lifted}
 import crate::model::package_key
 import crate::run::{Cmd, Ran, Runners, tail_lines}
-import id_effect::{Effect, HNil, succeed}
-import semver::Version
-import serde_json::Value
-import std::sync::Arc
-import std::time::Duration
 
-export data Live { export runner Runners, export curl String }
-  deriving (Clone)
+@derive Clone
+pub data Live
+  pub runner Runners
+  pub curl   String
 
-export const USER_AGENT : &str = "equilibrium (https://github.com/Industrial/equilibrium)"
+pub const USER_AGENT : &str = "equilibrium (https://github.com/Industrial/equilibrium)"
 
 -- How long one registry request may take (curl's own limit; the command's
 -- is a little longer, so curl reports it).
-export const CURL_LIMIT : u64 = 30
+pub const CURL_LIMIT : u64 = 30
 
 -- A package name as it may appear in a URL path: letters, digits, `._-~`,
 -- and for npm one scope (`@scope/name`, the `/` encoded as `%2f`).
-export path_name : &str -> &str -> Option<String>
+pub path_name : &str -> &str -> Option String
 path_name registry package =
   plain_char = \c : char -> c.is_ascii_alphanumeric () || c == '.' || c == '_' || c == '-' || c == '~'
-  if package.is_empty () || package.starts_with '.'
-    None
-  else if registry == "npm" && package.starts_with '@'
-    (scope, name) = (package[1 .. package.len ()].split_once '/')?
-    if scope.is_empty () || name.is_empty () || !(scope.chars () |> .all plain_char) || !(name.chars () |> .all plain_char)
-      None
-    else
-      Some "@#{scope}%2f#{name}"
-  else if package.chars () |> .all plain_char
-    Some (package.to_string ())
-  else
-    None
+  | package.is_empty () || package.starts_with '.' = None
+  | registry == "npm" && package.starts_with '@'   =
+    (scope, name) = (package[1..package.len ()].split_once '/')?
+    | scope.is_empty () || name.is_empty () || !(scope.chars ().all plain_char) || !(name.chars ().all plain_char) = None
+    | _                                                                                                            = Some "@{scope}%2f{name}"
+  | package.chars ().all plain_char                = Some $ package.to_string ()
+  | _                                              = None
 
 -- The URL that names a package's versions.
-export url_of : &str -> &str -> Result<String, EqError>
+pub url_of : &str -> &str -> Result String EqError
 url_of registry package =
-  name = (path_name registry package |> .ok_or (Repo ("not a package name on #{registry}: #{package:?}")))?
-  case registry of
-    "crates.io" -> Ok "https://crates.io/api/v1/crates/#{name}"
-    "npm" -> Ok "https://registry.npmjs.org/#{name}"
-    "pypi" -> Ok "https://pypi.org/pypi/#{name}/json"
-    _ -> Err (Repo ("unknown registry #{registry:?} (crates.io, npm, pypi)"))
+  name = ((path_name registry package).ok_or (Repo "not a package name on {registry}: {package | ?}"))?
+  | registry is "crates.io" = Ok "https://crates.io/api/v1/crates/{name}"
+  | registry is "npm"       = Ok "https://registry.npmjs.org/{name}"
+  | registry is "pypi"      = Ok "https://pypi.org/pypi/{name}/json"
+  | _                       = Err $ Repo "unknown registry {registry | ?} (crates.io, npm, pypi)"
 
 -- `curl … url`, the status code on a last line of its own.
-export curl_cmd : &Live -> &str -> Cmd
+pub curl_cmd : &Live -> &str -> Cmd
 curl_cmd l url =
-  args = .to_vec (["-sS", "-L", "--max-time", "30", "-A", USER_AGENT, "-w", "\n%{http_code}", url]) |> .into_iter |> .map (\s -> s.to_string ()) |> .collect
-  Cmd { program = l.curl.clone (), args, cwd = None, env = Vec::new (), timeout = Some (Duration::from_secs (CURL_LIMIT + 10)) }
+  args = (["-sS", "-L", "--max-time", "30", "-A", USER_AGENT, "-w", "\n%{{http_code}}", url].to_vec ().into_iter ().map (\s -> s.to_string ())).collect ()
+  Cmd {
+    program = l.curl.clone (),
+    args,
+    cwd = None,
+    env = Vec::new (),
+    timeout = Some $ Duration::from_secs $ CURL_LIMIT + 10,
+  }
 
 -- What curl's run means: the body, None for a 404, else an error by what
 -- the caller does next.
-export answer_of : &Ran -> Result<Option<String>, EqError>
+pub answer_of : &Ran -> Result (Option String) EqError
 answer_of ran =
-  if ran.code != 0
+  | ran.code != 0 =
     tail = tail_lines (&ran.stderr) 5
-    Err (Transient ("curl exited #{ran.code}: #{tail}"))
-  else
-    (body, last) = ran.stdout.rsplit_once '\n' |> .unwrap_or (("", ran.stdout.as_str ()))
-    code = last.trim ().parse () |> .unwrap_or 0 : u16
-    if code / 100 == 2
-      Ok (Some (body.to_string ()))
-    else if code == 404
-      Ok None
-    else if code == 429 || code >= 500
-      Err (Transient ("the registry answered HTTP #{code}"))
-    else
-      Err (Repo ("the registry answered HTTP #{code}"))
+    Err $ Transient "curl exited {ran.code}: {tail}"
+  | _             =
+    (body, last) = (ran.stdout.rsplit_once '\n').unwrap_or ("", ran.stdout.as_str ())
+    code         = last.trim ().parse ().unwrap_or 0 : u16
+    | code / 100 == 2            = Ok $ Some $ body.to_string ()
+    | code == 404                = Ok None
+    | code == 429 || code >= 500 = Err $ Transient "the registry answered HTTP {code}"
+    | _                          = Err $ Repo "the registry answered HTTP {code}"
 
-json_of : &str -> Result<Value, EqError>
-json_of body = serde_json::from_str body |> .map_err (\e -> Repo ("the registry answered something that is not JSON: #{e}"))
+json_of : &str -> Result Value EqError
+json_of body = (serde_json::from_str body).map_err (\e -> Repo "the registry answered something that is not JSON: {e}")
 
 -- A published version, lenient where registries are: `2.1` is 2.1.0; a
 -- pre-release is not a release.
-export release_of : &str -> Option<Version>
+pub release_of : &str -> Option Version
 release_of text =
-  t = text.trim ()
-  parsed = Version::parse t |> .ok () |> .or_else (\-> padded t)
-  parsed |> .filter (\v -> v.pre.is_empty ())
+  t      = text.trim ()
+  parsed = (Version::parse t).ok ().or_else (\-> padded t)
+  parsed.filter (\v -> v.pre.is_empty ())
 
 digits : &str -> bool
 digits p = !(p.is_empty ()) && p.bytes ().all (\b -> b.is_ascii_digit ())
 
-padded : &str -> Option<Version>
+padded : &str -> Option Version
 padded t =
-  parts = t.split '.' |> .collect : Vec<&str>
-  if parts.is_empty () || parts.len () > 3 || !(parts.iter () |> .all (\p -> digits p))
-    None
-  else
-    nums = parts.iter () |> .filter_map (\p -> p.parse () |> .ok ()) |> .collect : Vec<u64>
-    Some (Version::new (nums.first () |> .copied |> .unwrap_or 0) (nums.get 1 |> .copied |> .unwrap_or 0) (nums.get 2 |> .copied |> .unwrap_or 0))
+  parts = (t.split '.').collect () : Vec (&str)
+  | parts.is_empty () || parts.len () > 3 || !(parts.iter ().all (\p -> digits p)) = None
+  | _                                                                              =
+    nums = (parts.iter ().filter_map (\p -> p.parse ().ok ())).collect () : Vec u64
+    Some $ Version::new (nums.first ().copied ().unwrap_or 0) ((nums.get 1).copied ().unwrap_or 0) ((nums.get 2).copied ().unwrap_or 0)
 
 -- crates.io: `crate.max_stable_version`, else the newest version that is
 -- neither yanked nor a pre-release.
-export crates_newest : &str -> Result<Option<Version>, EqError>
+pub crates_newest : &str -> Result (Option Version) EqError
 crates_newest body =
-  doc = (json_of body)?
-  stable = doc.pointer "/crate/max_stable_version" |> .and_then (\v -> v.as_str ()) |> .and_then (\v -> release_of v)
-  if stable.is_some ()
-    Ok stable
-  else
-    listed = doc.get "versions" |> .and_then (\v -> v.as_array ()) |> .cloned |> .unwrap_or_default
-    Ok (listed.iter () |> .filter (\v -> !(v.get "yanked" |> .and_then (\y -> y.as_bool ()) |> .unwrap_or false)) |> .filter_map (\v -> v.get "num" |> .and_then (\n -> n.as_str ()) |> .and_then (\n -> release_of n)) |> .max)
+  doc    = (json_of body)?
+  stable = ((doc.pointer "/crate/max_stable_version").and_then (\v -> v.as_str ())).and_then (\v -> release_of v)
+  | stable.is_some () = Ok stable
+  | _                 =
+    listed = ((doc.get "versions").and_then (\v -> v.as_array ())).cloned ().unwrap_or_default ()
+    Ok $ ((listed.iter ().filter (\v -> !(((v.get "yanked").and_then (\y -> y.as_bool ())).unwrap_or false))).filter_map (\v -> ((v.get "num").and_then (\n -> n.as_str ())).and_then (\n -> release_of n))).max ()
 
 -- npm: `dist-tags.latest`.
-export npm_newest : &str -> Result<Option<Version>, EqError>
+pub npm_newest : &str -> Result (Option Version) EqError
 npm_newest body =
   doc = (json_of body)?
-  Ok (doc.pointer "/dist-tags/latest" |> .and_then (\v -> v.as_str ()) |> .and_then (\v -> release_of v))
+  Ok $ ((doc.pointer "/dist-tags/latest").and_then (\v -> v.as_str ())).and_then (\v -> release_of v)
 
 -- PyPI: `info.version`.
-export pypi_newest : &str -> Result<Option<Version>, EqError>
+pub pypi_newest : &str -> Result (Option Version) EqError
 pypi_newest body =
   doc = (json_of body)?
-  Ok (doc.pointer "/info/version" |> .and_then (\v -> v.as_str ()) |> .and_then (\v -> release_of v))
+  Ok $ ((doc.pointer "/info/version").and_then (\v -> v.as_str ())).and_then (\v -> release_of v)
 
 -- The newest version in a registry's answer (None: not there).
-export newest_in : &str -> Option<String> -> Result<Option<Version>, EqError>
+pub newest_in : &str -> Option String -> Result (Option Version) EqError
 newest_in registry body =
-  case body of
-    None -> Ok None
-    Some b ->
-      case registry of
-        "crates.io" -> crates_newest (&b)
-        "npm" -> npm_newest (&b)
-        _ -> pypi_newest (&b)
+  | body is None   = Ok None
+  | body is Some b =
+    | registry is "crates.io" = crates_newest $ &b
+    | registry is "npm"       = npm_newest $ &b
+    | _                       = pypi_newest $ &b
 
-newest_live : &Live -> String -> String -> Effect<Option<Version>, EqError, HNil>
+newest_live : &Live -> String -> String -> Effect (Option Version) EqError HNil
 newest_live l registry package =
-  case url_of (&registry) (&package) of
-    Err e -> lifted (Err e)
-    Ok url ->
-      what = package_key (&registry) (&package)
-      l.runner.0.run (curl_cmd l (&url)) |> .flat_map (move \ran -> lifted (answer_of (&ran) |> .and_then (\b -> newest_in (&registry) b) |> .map_err (\e -> crate::github::within (&what) e)))
+  | url_of (&registry) (&package) is Err e  = lifted $ Err e
+  | url_of (&registry) (&package) is Ok url =
+    what = package_key (&registry) (&package)
+    (l.runner.0.run (curl_cmd l $ &url)).flat_map (move \ran -> lifted $ ((answer_of $ &ran).and_then (\b -> newest_in (&registry) b)).map_err (\e -> crate::github::within (&what) e))
 
 instance Registry Live
-  newest : &self -> String -> String -> Effect<Option<Version>, EqError, HNil>
-  newest self registry package = newest_live self registry package
+  newest : &Self -> String -> String -> Effect (Option Version) EqError HNil
+  newest it registry package = newest_live it registry package
 
-export live : Live -> RegistryTool
-live l = RegistryTool (Arc::new l)
+pub live : Live -> RegistryTool
+live l = RegistryTool $ Arc::new l
 
 -- The double: versions by `package_key registry package`; anything else is
 -- not published.
-export data Canned { export versions Vec<(String, Version)> }
-  deriving (Debug, Clone, Default)
+@derive Debug Clone Default
+pub data Canned
+  pub versions (Vec (String, Version))
 
 instance Registry Canned
-  newest : &self -> String -> String -> Effect<Option<Version>, EqError, HNil>
-  newest self registry package =
+  newest : &Self -> String -> String -> Effect (Option Version) EqError HNil
+  newest it registry package =
     key = package_key (&registry) (&package)
-    succeed (self.versions.iter () |> .find (\v -> v.0 == key) |> .map (\v -> v.1.clone ()))
+    succeed $ (it.versions.iter ().find (\v -> v.0 == key)).map (\v -> v.1.clone ())
 
-export canned : Canned -> RegistryTool
-canned c = RegistryTool (Arc::new c)
+pub canned : Canned -> RegistryTool
+canned c = RegistryTool $ Arc::new c
 
 -- ------------------------------------------------------------ tests
 
-#[cfg(test)]
+@cfg test
 curled : &str -> Ran
-curled out = Ran { code = 0, stdout = out.to_string (), stderr = String::new () }
+curled out = Ran {
+  code = 0,
+  stdout = out.to_string (),
+  stderr = String::new (),
+}
 
-#[cfg(test)]
-newest_of : RegistryTool -> &str -> &str -> Result<Option<Version>, String>
+@cfg test
+newest_of : RegistryTool -> &str -> &str -> Result (Option Version) String
 newest_of tool registry package =
   eff = tool.0.newest (registry.to_string ()) (package.to_string ())
-  id_effect::testing::run_test eff |> .into_result |> .map_err (\c -> c.fail_option () |> .map (\e -> crate::github::kind_of (&e)) |> .unwrap_or (.to_string "defect"))
+  (id_effect::testing::run_test eff).into_result ().map_err (\c -> (c.fail_option ().map (\e -> crate::github::kind_of $ &e)).unwrap_or ("defect".to_string ()))
 
 test "package names become URL paths; anything else is refused"
-  assert_eq! \-> url_of "crates.io" "serde_json" |> .expect "crate" \-> "https://crates.io/api/v1/crates/serde_json"
-  assert_eq! \-> url_of "npm" "@types/node" |> .expect "npm" \-> "https://registry.npmjs.org/@types%2fnode"
-  assert_eq! \-> url_of "npm" "left-pad" |> .expect "npm" \-> "https://registry.npmjs.org/left-pad"
-  assert_eq! \-> url_of "pypi" "requests" |> .expect "pypi" \-> "https://pypi.org/pypi/requests/json"
-  assert! \-> url_of "crates.io" "../etc" |> .is_err
-  assert! \-> url_of "crates.io" "a/b" |> .is_err
-  assert! \-> url_of "npm" "a?b" |> .is_err
-  assert! \-> url_of "npm" "@scope" |> .is_err
-  assert! \-> url_of "maven" "x" |> .is_err
+  assert_eq! \-> (url_of "crates.io" "serde_json").expect "crate" \-> "https://crates.io/api/v1/crates/serde_json"
+  assert_eq! \-> (url_of "npm" "@types/node").expect "npm" \-> "https://registry.npmjs.org/@types%2fnode"
+  assert_eq! \-> (url_of "npm" "left-pad").expect "npm" \-> "https://registry.npmjs.org/left-pad"
+  assert_eq! \-> (url_of "pypi" "requests").expect "pypi" \-> "https://pypi.org/pypi/requests/json"
+  assert! \-> (url_of "crates.io" "../etc").is_err ()
+  assert! \-> (url_of "crates.io" "a/b").is_err ()
+  assert! \-> (url_of "npm" "a?b").is_err ()
+  assert! \-> (url_of "npm" "@scope").is_err ()
+  assert! \-> (url_of "maven" "x").is_err ()
 
 test "curl's answer: a body, a 404 as None, 429 and 5xx transient, the rest the repository's"
-  assert_eq! \-> answer_of (&curled "body\n200") |> .expect "ok" \-> Some (.to_string "body")
-  assert_eq! \-> answer_of (&curled "a\nb\n200") |> .expect "ok" \-> Some (.to_string "a\nb")
-  assert_eq! \-> answer_of (&curled "nope\n404") |> .expect "ok" \-> None
-  assert_eq! \-> answer_of (&curled "\n429") |> .map_err (\e -> crate::github::kind_of (&e)) \-> Err (.to_string "Transient")
-  assert_eq! \-> answer_of (&curled "\n503") |> .map_err (\e -> crate::github::kind_of (&e)) \-> Err (.to_string "Transient")
-  assert_eq! \-> answer_of (&curled "\n403") |> .map_err (\e -> crate::github::kind_of (&e)) \-> Err (.to_string "Repo")
-  failed = Ran { code = 6, stdout = String::new (), stderr = .to_string "curl: (6) Could not resolve host: crates.io" }
-  e = answer_of (&failed) |> .expect_err "curl failed"
-  assert_eq! \-> crate::github::kind_of (&e) \-> "Transient"
-  assert! \-> e.to_string () |> .contains "Could not resolve host"
+  assert_eq! \-> (answer_of $ &curled "body\n200").expect "ok" \-> Some $ "body".to_string ()
+  assert_eq! \-> (answer_of $ &curled "a\nb\n200").expect "ok" \-> Some $ "a\nb".to_string ()
+  assert_eq! \-> (answer_of $ &curled "nope\n404").expect "ok" \-> None
+  assert_eq! \-> (answer_of $ &curled "\n429").map_err (\e -> crate::github::kind_of $ &e) \-> Err $ "Transient".to_string ()
+  assert_eq! \-> (answer_of $ &curled "\n503").map_err (\e -> crate::github::kind_of $ &e) \-> Err $ "Transient".to_string ()
+  assert_eq! \-> (answer_of $ &curled "\n403").map_err (\e -> crate::github::kind_of $ &e) \-> Err $ "Repo".to_string ()
+  failed = Ran {
+    code = 6,
+    stdout = String::new (),
+    stderr = "curl: (6) Could not resolve host: crates.io".to_string (),
+  }
+  e = (answer_of $ &failed).expect_err "curl failed"
+  assert_eq! \-> crate::github::kind_of $ &e \-> "Transient"
+  assert! \-> e.to_string ().contains "Could not resolve host"
 
 test "crates.io: max_stable_version, else the newest unyanked release"
-  stable = "{\"crate\":{\"max_stable_version\":\"1.0.140\",\"max_version\":\"1.1.0-rc.1\"},\"versions\":[]}"
-  assert_eq! \-> crates_newest stable |> .expect "decoded" \-> Some (Version::new 1 0 140)
-  listed = "{\"crate\":{\"max_stable_version\":null},\"versions\":[{\"num\":\"2.0.0\",\"yanked\":true},{\"num\":\"1.5.0-beta.1\",\"yanked\":false},{\"num\":\"1.4.2\",\"yanked\":false},{\"num\":\"1.10.0\",\"yanked\":false}]}"
-  assert_eq! \-> crates_newest listed |> .expect "decoded" \-> Some (Version::new 1 10 0)
-  assert! \-> crates_newest "not json" |> .is_err
+  stable = "{{\"crate\":{{\"max_stable_version\":\"1.0.140\",\"max_version\":\"1.1.0-rc.1\"}},\"versions\":[]}}"
+  assert_eq! \-> (crates_newest stable).expect "decoded" \-> Some $ Version::new 1 0 140
+  listed = "{{\"crate\":{{\"max_stable_version\":null}},\"versions\":[{{\"num\":\"2.0.0\",\"yanked\":true}},{{\"num\":\"1.5.0-beta.1\",\"yanked\":false}},{{\"num\":\"1.4.2\",\"yanked\":false}},{{\"num\":\"1.10.0\",\"yanked\":false}}]}}"
+  assert_eq! \-> (crates_newest listed).expect "decoded" \-> Some $ Version::new 1 10 0
+  assert! \-> (crates_newest "not json").is_err ()
 
 test "npm: dist-tags.latest; PyPI: info.version, lenient"
-  npm = "{\"name\":\"left-pad\",\"dist-tags\":{\"latest\":\"1.3.0\",\"next\":\"2.0.0-rc.1\"}}"
-  assert_eq! \-> npm_newest npm |> .expect "decoded" \-> Some (Version::new 1 3 0)
-  pypi = "{\"info\":{\"name\":\"requests\",\"version\":\"2.32\"}}"
-  assert_eq! \-> pypi_newest pypi |> .expect "decoded" \-> Some (Version::new 2 32 0)
+  npm = "{{\"name\":\"left-pad\",\"dist-tags\":{{\"latest\":\"1.3.0\",\"next\":\"2.0.0-rc.1\"}}}}"
+  assert_eq! \-> (npm_newest npm).expect "decoded" \-> Some $ Version::new 1 3 0
+  pypi = "{{\"info\":{{\"name\":\"requests\",\"version\":\"2.32\"}}}}"
+  assert_eq! \-> (pypi_newest pypi).expect "decoded" \-> Some $ Version::new 2 32 0
   assert_eq! \-> release_of "1.0.0.post1" \-> None
-  assert_eq! \-> release_of "3" \-> Some (Version::new 3 0 0)
+  assert_eq! \-> release_of "3" \-> Some $ Version::new 3 0 0
   assert_eq! \-> release_of "1.2.3rc1" \-> None
 
 test "live: curl through the runner, its arguments, a missing package"
-  body = "{\"dist-tags\":{\"latest\":\"4.17.21\"}}\n200"
-  s = crate::forge::scripted (.to_vec ([("registry.npmjs.org/lodash", curled body), ("registry.npmjs.org/nope", curled "{}\n404")]))
-  tool = live (Live { runner = Runners (Arc::new (s.clone ())), curl = .to_string "curl" })
-  assert_eq! \-> newest_of (tool.clone ()) "npm" "lodash" \-> Ok (Some (Version::new 4 17 21))
+  body = "{{\"dist-tags\":{{\"latest\":\"4.17.21\"}}}}\n200"
+  s    = crate::forge::scripted $ [("registry.npmjs.org/lodash", curled body), ("registry.npmjs.org/nope", curled "{{}}\n404")].to_vec ()
+  tool = live (Live {
+    runner = Runners $ Arc::new $ s.clone (),
+    curl = "curl".to_string (),
+  })
+  assert_eq! \-> newest_of (tool.clone ()) "npm" "lodash" \-> Ok $ Some $ Version::new 4 17 21
   assert_eq! \-> newest_of (tool.clone ()) "npm" "nope" \-> Ok None
-  assert_eq! \-> newest_of (tool.clone ()) "npm" "bad name" \-> Err (.to_string "Repo")
-  calls = crate::forge::calls_of (&s)
+  assert_eq! \-> newest_of (tool.clone ()) "npm" "bad name" \-> Err $ "Repo".to_string ()
+  calls = crate::forge::calls_of $ &s
   assert_eq! \-> calls.len () \-> 2
   c = &calls[0]
   assert_eq! \-> c.program \-> "curl"
-  assert_eq! \-> c.args.last () |> .map (\a -> a.as_str ()) \-> Some "https://registry.npmjs.org/lodash"
-  assert! \-> c.args.contains (&.to_string "-A") && c.args.contains (&USER_AGENT.to_string ()) && c.args.contains (&.to_string "--max-time")
+  assert_eq! \-> c.args.last ().map (\a -> a.as_str ()) \-> Some "https://registry.npmjs.org/lodash"
+  assert! \-> c.args.contains (&"-A".to_string ()) && c.args.contains (&USER_AGENT.to_string ()) && c.args.contains (&"--max-time".to_string ())
   assert! \-> c.env.is_empty () && c.timeout.is_some ()
 
 test "the canned double answers by registry/package"
-  tool = canned (Canned { versions = .to_vec ([(package_key "crates.io" "serde", Version::new 1 0 200)]) })
-  assert_eq! \-> newest_of (tool.clone ()) "crates.io" "serde" \-> Ok (Some (Version::new 1 0 200))
+  tool = canned (Canned {
+    versions = [(package_key "crates.io" "serde", Version::new 1 0 200)].to_vec (),
+  })
+  assert_eq! \-> newest_of (tool.clone ()) "crates.io" "serde" \-> Ok $ Some $ Version::new 1 0 200
   assert_eq! \-> newest_of (tool.clone ()) "npm" "serde" \-> Ok None

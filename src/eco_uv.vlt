@@ -5,20 +5,24 @@
 -- the version part of one requirement string, a git edit the `tag` of its
 -- source; nothing else in the file moves.
 
+import semver::Version
+import toml_edit::{Item, Value}
+
 import crate::eco::{Site, choose, github_repo, has_file, item_site, lock_text, normalise, parse_toml, toml_locked, value_site}
 import crate::model::Source::{Git, Registry}
 import crate::model::{Dep, Ecosystem}
 import crate::run::{Cmd, cmd}
-import semver::Version
-import toml_edit::{Item, Value}
 
 -- ------------------------------------------------------------ PEP 508
 
 -- A requirement's name, and where its version part starts and ends:
 -- `name[extra] >=1.2,<2 ; marker` → ("name", 12, 20). A direct reference
 -- (`name @ url`) is None.
-export data Requirement { export name String, export start usize, export end usize }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Requirement
+  pub name  String
+  pub start usize
+  pub end   usize
 
 name_byte : u8 -> bool
 name_byte b = b.is_ascii_alphanumeric () || b == b'-' || b == b'_' || b == b'.'
@@ -26,242 +30,281 @@ name_byte b = b.is_ascii_alphanumeric () || b == b'-' || b == b'_' || b == b'.'
 skip_while_name : &[u8] -> usize -> usize
 skip_while_name b from =
   mut i = from
-  while i < b.len () && name_byte (b[i])
+  loop
+    | !(i < b.len () && name_byte b[i]) =
+      break
     i += 1
   i
 
 skip_spaces : &[u8] -> usize -> usize
 skip_spaces b from =
   mut i = from
-  while i < b.len () && b[i] == b' '
+  loop
+    | !(i < b.len () && b[i] == b' ') =
+      break
     i += 1
   i
 
 -- Past an `[extras]` list, if one starts at `from`.
 skip_extras : &[u8] -> usize -> usize
 skip_extras b from =
-  if from < b.len () && b[from] == b'['
+  | from < b.len () && b[from] == b'[' =
     mut i = from
-    while i < b.len () && b[i] != b']'
+    loop
+      | !(i < b.len () && b[i] != b']') =
+        break
       i += 1
-    skip_spaces b (i + 1)
-  else
-    from
+    skip_spaces b $ i + 1
+  | _                                  = from
 
 -- The end of the version part: the marker's `;`, less trailing spaces.
 spec_end : &[u8] -> usize -> usize
 spec_end b from =
   mut end = from
-  while end < b.len () && b[end] != b';'
+  loop
+    | !(end < b.len () && b[end] != b';') =
+      break
     end += 1
-  while end > from && b[end - 1] == b' '
+  loop
+    | !(end > from && b[end - 1] == b' ') =
+      break
     end -= 1
   end
 
-export requirement : &str -> Option<Requirement>
+pub requirement : &str -> Option Requirement
 requirement s =
-  b = s.as_bytes ()
+  b        = s.as_bytes ()
   name_end = skip_while_name b 0
-  start = skip_extras b (skip_spaces b name_end)
-  if name_end == 0 || (start < b.len () && b[start] == b'@')
-    None
-  else
-    Some (Requirement { name = s.get (0 .. name_end) |> .unwrap_or "" |> .to_string, start, end = spec_end b start })
+  start    = skip_extras b $ skip_spaces b name_end
+  | name_end == 0 || start < b.len () && b[start] == b'@' = None
+  | _                                                     = Some (Requirement {
+    name = ((s.get (0..name_end)).unwrap_or "").to_string (),
+    start,
+    end = spec_end b start,
+  })
 
 -- ------------------------------------------------------------ sites
 
 dep_named : &str -> &str -> crate::model::Source -> Dep
-dep_named path name source = Dep { ecosystem = Ecosystem::Uv, manifest = path.to_string (), name = name.to_string (), source, pinned = None }
+dep_named path name source = Dep {
+  ecosystem = Ecosystem::Uv,
+  manifest = path.to_string (),
+  name = name.to_string (),
+  source,
+  pinned = None,
+}
 
 -- `[tool.uv.sources] name = { git = "https://github.com/o/r", tag = "…" }`
 -- (or `rev`, `branch`): the site of its tag.
-git_site : &str -> &str -> &str -> &Item -> Option<Site>
+git_site : &str -> &str -> &str -> &Item -> Option Site
 git_site text path name src =
-  url = (src.get "git" |> .and_then (\g -> g.as_str ()))?
-  repo = (github_repo url)?
-  item = (src.get "tag" |> .or (src.get "rev") |> .or (src.get "branch"))?
+  url   = ((src.get "git").and_then (\g -> g.as_str ()))?
+  repo  = (github_repo url)?
+  item  = ((src.get "tag").or (src.get "rev").or (src.get "branch"))?
   found = (item_site text item)?
-  Some (Site { dep = dep_named path name (Git { repo, tag = found.0.clone () }), start = found.1, end = found.2 })
+  Some (Site {
+    dep = dep_named path name (Git {
+      repo,
+      tag = found.0.clone (),
+    }),
+    start = found.1,
+    end = found.2,
+  })
 
 -- The source `[tool.uv.sources]` gives a name, if any.
-source_of : &Item -> &str -> Option<Item>
+source_of : &Item -> &str -> Option Item
 source_of root name =
-  sources = (root.get "tool" |> .and_then (\t -> t.get "uv") |> .and_then (\u -> u.get "sources") |> .and_then (\s -> s.as_table_like ()))?
-  sources.iter () |> .find (\kv -> normalise Ecosystem::Uv kv.0 == normalise Ecosystem::Uv name) |> .map (\kv -> kv.1.clone ())
+  sources = ((((root.get "tool").and_then (\t -> t.get "uv")).and_then (\u -> u.get "sources")).and_then (\s -> s.as_table_like ()))?
+  (sources.iter ().find (\kv -> normalise Ecosystem::Uv kv.0 == normalise Ecosystem::Uv name)).map (\kv -> kv.1.clone ())
 
 -- One requirement string: a git pin when its source is GitHub git, nothing
 -- when its source is anything else (path, workspace, index), else PyPI.
-string_site : &str -> &str -> &Item -> &Value -> Option<Site>
+string_site : &str -> &str -> &Item -> &Value -> Option Site
 string_site text path root v =
   found = (value_site text v)?
-  r = (requirement (&found.0))?
-  case source_of root (&r.name) of
-    Some src -> git_site text path (&r.name) (&src)
-    None ->
-      spec = found.0.get (r.start .. r.end) |> .unwrap_or "" |> .to_string
-      source = Registry { registry = .to_string "pypi", package = normalise Ecosystem::Uv (&r.name), requirement = spec }
-      Some (Site { dep = dep_named path (&r.name) source, start = found.1 + r.start, end = found.1 + r.end })
+  r     = (requirement $ &found.0)?
+  | source_of root (&r.name) is Some src = git_site text path (&r.name) $ &src
+  | source_of root (&r.name) is None     =
+    spec = ((found.0.get (r.start..r.end)).unwrap_or "").to_string ()
+    source = Registry {
+      registry = "pypi".to_string (),
+      package = normalise Ecosystem::Uv (&r.name),
+      requirement = spec,
+    }
+    Some (Site {
+      dep = dep_named path (&r.name) source,
+      start = found.1 + r.start,
+      end = found.1 + r.end,
+    })
 
 -- Every requirement list: `[project].dependencies`, each
 -- `[project.optional-dependencies]` and `[dependency-groups]` list.
-lists : &Item -> Vec<&Item>
+lists : &Item -> Vec (&Item)
 lists root =
-  mut out = Vec::new () : Vec<&Item>
+  mut out = Vec::new () : Vec (&Item)
   project = root.get "project"
-  direct = project |> .and_then (\p -> p.get "dependencies")
-  if direct is Some d
-    out.push d
-  optional = project |> .and_then (\p -> p.get "optional-dependencies") |> .and_then (\o -> o.as_table_like ())
-  if optional is Some o
-    out.extend (o.iter () |> .map (\kv -> kv.1))
-  groups = root.get "dependency-groups" |> .and_then (\g -> g.as_table_like ())
-  if groups is Some g
-    out.extend (g.iter () |> .map (\kv -> kv.1))
+  direct  = project.and_then (\p -> p.get "dependencies")
+  | direct is Some d = out.push d
+  optional = (project.and_then (\p -> p.get "optional-dependencies")).and_then (\o -> o.as_table_like ())
+  | optional is Some o = out.extend (o.iter ().map (\kv -> kv.1))
+  groups = (root.get "dependency-groups").and_then (\g -> g.as_table_like ())
+  | groups is Some g = out.extend (g.iter ().map (\kv -> kv.1))
   out
 
 -- Every dependency of a pyproject.toml, with the bytes an edit rewrites.
-export sites : &str -> &str -> Result<Vec<Site>, String>
+pub sites : &str -> &str -> Result (Vec Site) String
 sites path text =
-  doc = (parse_toml text)?
-  root = doc.as_item ()
-  mut out = Vec::new () : Vec<Site>
-  for list in lists root
-    if list.as_array () is Some items
-      for v in items.iter ()
-        if string_site text path root v is Some s
-          out.push s
+  doc     = (parse_toml text)?
+  root    = doc.as_item ()
+  mut out = Vec::new () : Vec Site
+  mut it = lists root.into_iter ()
+  loop
+    Some list = it.next () else break
+    | list.as_array () is Some items =
+      mut it1 = items.iter ().into_iter ()
+      loop
+        Some v = it1.next () else break
+        | string_site text path root v is Some s = out.push s
   Ok out
 
 -- What uv.lock (beside the manifest, else at the root) locks `package` to.
-export locked : &[(String, String)] -> &str -> &str -> &str -> Option<Version>
+pub locked : &[(String, String)] -> &str -> &str -> &str -> Option Version
 locked files manifest package requirement =
   text = (lock_text files manifest "uv.lock")?
   choose (toml_locked (&text) Ecosystem::Uv package) requirement
 
 -- `uv lock --upgrade-package <name>…`, when a uv.lock is beside the manifest
 -- or at the root.
-export relock : &[(String, String)] -> &str -> Vec<String> -> Option<Cmd>
+pub relock : &[(String, String)] -> &str -> Vec String -> Option Cmd
 relock files manifest names =
-  if !(has_file files manifest "uv.lock" true)
-    None
-  else
+  | !(has_file files manifest "uv.lock" true) = None
+  | _                                         =
     mut c = cmd "uv" (&["lock"])
-    for n in crate::eco::unique names
-      c.args.push (.to_string "--upgrade-package")
+    mut it = crate::eco::unique names.into_iter ()
+    loop
+      Some n = it.next () else break
+      c.args.push ("--upgrade-package".to_string ())
       c.args.push n
     Some c
 
 -- The distribution a pyproject.toml publishes: `[project].name`.
-export package_name : &str -> Option<String>
+pub package_name : &str -> Option String
 package_name text =
-  doc = (parse_toml text |> .ok ())?
+  doc     = (parse_toml text).ok ()?
   project = (doc.as_item ().get "project")?
   crate::eco::str_at project "name"
 
 rust """
-  #[cfg(test)]
-  pub const PYPROJECT: &str = r#"[project]
-name = "My.Package"
-dependencies = [
-    # the web
-    "Requests[socks] >=2.31,<3 ; python_version >= '3.8'",
-    "httpx~=0.27",
-    "tomli",
-    "pkg @ https://example.com/pkg.tar.gz",
-    "assay>=1.0",
-    "local-thing",
-]
+    #[cfg(test)]
+    pub const PYPROJECT: &str = r#"[project]
+  name = "My.Package"
+  dependencies = [
+      # the web
+      "Requests[socks] >=2.31,<3 ; python_version >= '3.8'",
+      "httpx~=0.27",
+      "tomli",
+      "pkg @ https://example.com/pkg.tar.gz",
+      "assay>=1.0",
+      "local-thing",
+  ]
 
-[project.optional-dependencies]
-fast = ["orjson==3.9.10"]
+  [project.optional-dependencies]
+  fast = ["orjson==3.9.10"]
 
-[dependency-groups]
-dev = ["pytest>=8", { include-group = "lint" }]
+  [dependency-groups]
+  dev = ["pytest>=8", {{ include-group = "lint" }}]
 
-[tool.uv.sources]
-assay = { git = "https://github.com/Industrial/assay", tag = "v1.2.0" }
-local-thing = { path = "../local" }
-"#;
+  [tool.uv.sources]
+  assay = {{ git = "https://github.com/Industrial/assay", tag = "v1.2.0" }}
+  local-thing = {{ path = "../local" }}
+  "#;
 
-  #[cfg(test)]
-  pub const UV_LOCK: &str = r#"version = 1
+    #[cfg(test)]
+    pub const UV_LOCK: &str = r#"version = 1
 
-[[package]]
-name = "requests"
-version = "2.32.3"
-source = { registry = "https://pypi.org/simple" }
+  [[package]]
+  name = "requests"
+  version = "2.32.3"
+  source = {{ registry = "https://pypi.org/simple" }}
 
-[[package]]
-name = "orjson"
-version = "3.9.10"
-source = { registry = "https://pypi.org/simple" }
-"#;
+  [[package]]
+  name = "orjson"
+  version = "3.9.10"
+  source = {{ registry = "https://pypi.org/simple" }}
+  "#;
 """
 
-#[cfg(test)]
-files_of : Vec<(&str, &str)> -> Vec<(String, String)>
-files_of fs = fs.iter () |> .map (\f -> (f.0.to_string (), f.1.to_string ())) |> .collect
+@cfg test
+files_of : Vec (&str, &str) -> Vec (String, String)
+files_of fs = (fs.iter ().map (\f -> (f.0.to_string (), f.1.to_string ()))).collect ()
 
-#[cfg(test)]
+@cfg test
 find : &[Dep] -> &str -> Dep
-find deps name = deps.iter () |> .find (\d -> d.name == name) |> .cloned () |> .expect name
+find deps name = (deps.iter ().find (\d -> d.name == name)).cloned ().expect name
 
-#[cfg(test)]
+@cfg test
 source_named : &[Dep] -> &str -> crate::model::Source
 source_named deps name =
   d = find deps name
   d.source
 
-#[cfg(test)]
-pin : &[Dep] -> &str -> Option<Version>
+@cfg test
+pin : &[Dep] -> &str -> Option Version
 pin deps name =
   d = find deps name
   d.pinned
 
 test "a PEP 508 requirement's name and version part"
-  r = requirement "Requests[socks] >=2.31,<3 ; python_version >= '3.8'" |> .expect "parses"
+  r = (requirement "Requests[socks] >=2.31,<3 ; python_version >= '3.8'").expect "parses"
   assert_eq! \-> r.name \-> "Requests"
-  assert_eq! \-> &"Requests[socks] >=2.31,<3 ; python_version >= '3.8'"[r.start .. r.end] \-> ">=2.31,<3"
+  assert_eq! \-> &"Requests[socks] >=2.31,<3 ; python_version >= '3.8'"[r.start..r.end] \-> ">=2.31,<3"
   assert_eq! \-> requirement "pkg @ https://x" \-> None
-  bare = requirement "tomli" |> .expect "parses"
+  bare = (requirement "tomli").expect "parses"
   assert_eq! \-> (bare.start, bare.end) \-> (5, 5)
 
 test "every pyproject dependency form, and the ones skipped"
-  files = files_of (.to_vec ([("pyproject.toml", PYPROJECT), ("uv.lock", UV_LOCK)]))
-  parsed = crate::eco::deps_in (&files)
-  deps = parsed.0
-  names = deps.iter () |> .map (\d -> d.name.clone ()) |> .collect : Vec<String>
-  assert_eq! \-> names \-> .to_vec ([.to_string "Requests", .to_string "httpx", .to_string "tomli", .to_string "assay", .to_string "orjson", .to_string "pytest"])
-  assert_eq! \-> source_named (&deps) "Requests" \-> Registry { registry = .to_string "pypi", package = .to_string "requests", requirement = .to_string ">=2.31,<3" }
-  assert_eq! \-> source_named (&deps) "assay" \-> Git { repo = crate::model::repo_id "industrial" "assay", tag = .to_string "v1.2.0" }
-  assert_eq! \-> pin (&deps) "Requests" \-> Some (Version::new 2 32 3)
-  assert_eq! \-> pin (&deps) "httpx" \-> Some (Version::new 0 27 0)
+  files  = files_of $ [("pyproject.toml", PYPROJECT), ("uv.lock", UV_LOCK)].to_vec ()
+  parsed = crate::eco::deps_in $ &files
+  deps   = parsed.0
+  names  = (deps.iter ().map (\d -> d.name.clone ())).collect () : Vec String
+  assert_eq! \-> names \-> ["Requests".to_string (), "httpx".to_string (), "tomli".to_string (), "assay".to_string (), "orjson".to_string (), "pytest".to_string ()].to_vec ()
+  assert_eq! \-> source_named (&deps) "Requests" \-> Registry {
+    registry = "pypi".to_string (),
+    package = "requests".to_string (),
+    requirement = ">=2.31,<3".to_string (),
+  }
+  assert_eq! \-> source_named (&deps) "assay" \-> Git {
+    repo = crate::model::repo_id "industrial" "assay",
+    tag = "v1.2.0".to_string (),
+  }
+  assert_eq! \-> pin (&deps) "Requests" \-> Some $ Version::new 2 32 3
+  assert_eq! \-> pin (&deps) "httpx" \-> Some $ Version::new 0 27 0
   assert_eq! \-> pin (&deps) "tomli" \-> None
-  assert_eq! \-> pin (&deps) "assay" \-> Some (Version::new 1 2 0)
+  assert_eq! \-> pin (&deps) "assay" \-> Some $ Version::new 1 2 0
   assert! \-> parsed.1.is_empty ()
 
 test "pyproject edits change the one value and nothing else"
-  files = files_of (.to_vec ([("pyproject.toml", PYPROJECT)]))
-  parsed = crate::eco::deps_in (&files)
-  deps = parsed.0
-  to = Version::new 2 40 0
-  out = crate::eco::edit (&find (&deps) "Requests") PYPROJECT (&to) "v2.40.0" |> .expect "edited"
+  files  = files_of $ [("pyproject.toml", PYPROJECT)].to_vec ()
+  parsed = crate::eco::deps_in $ &files
+  deps   = parsed.0
+  to     = Version::new 2 40 0
+  out    = (crate::eco::edit (&find (&deps) "Requests") PYPROJECT (&to) "v2.40.0").expect "edited"
   assert_eq! \-> out \-> PYPROJECT.replace ">=2.31,<3 ;" ">=2.40.0 ;"
-  out2 = crate::eco::edit (&find (&deps) "assay") PYPROJECT (&to) "v2.40.0" |> .expect "edited"
+  out2 = (crate::eco::edit (&find (&deps) "assay") PYPROJECT (&to) "v2.40.0").expect "edited"
   assert_eq! \-> out2 \-> PYPROJECT.replace "tag = \"v1.2.0\"" "tag = \"v2.40.0\""
-  out3 = crate::eco::edit (&find (&deps) "httpx") PYPROJECT (&to) "v2.40.0" |> .expect "edited"
+  out3 = (crate::eco::edit (&find (&deps) "httpx") PYPROJECT (&to) "v2.40.0").expect "edited"
   assert_eq! \-> out3 \-> PYPROJECT.replace "httpx~=0.27" "httpx~=2.40.0"
 
 test "relock: uv lock --upgrade-package per name, only with a lock"
-  files = files_of (.to_vec ([("py/pyproject.toml", PYPROJECT), ("uv.lock", UV_LOCK)]))
-  parsed = crate::eco::deps_in (&files)
-  dep = find (&parsed.0) "httpx"
-  c = crate::eco::relock (&dep) (&files) (.to_vec ([.to_string "httpx", .to_string "assay"])) |> .expect "a command"
-  assert_eq! \-> crate::run::shown (&c) \-> "uv lock --upgrade-package assay --upgrade-package httpx"
-  assert_eq! \-> c.cwd \-> Some (.to_string "py")
-  bare = files_of (.to_vec ([("pyproject.toml", PYPROJECT)]))
-  assert_eq! \-> crate::eco::relock (&dep) (&bare) (.to_vec ([.to_string "httpx"])) \-> None
+  files  = files_of $ [("py/pyproject.toml", PYPROJECT), ("uv.lock", UV_LOCK)].to_vec ()
+  parsed = crate::eco::deps_in $ &files
+  dep    = find (&parsed.0) "httpx"
+  c      = (crate::eco::relock (&dep) (&files) (["httpx".to_string (), "assay".to_string ()].to_vec ())).expect "a command"
+  assert_eq! \-> crate::run::shown $ &c \-> "uv lock --upgrade-package assay --upgrade-package httpx"
+  assert_eq! \-> c.cwd \-> Some $ "py".to_string ()
+  bare = files_of $ [("pyproject.toml", PYPROJECT)].to_vec ()
+  assert_eq! \-> crate::eco::relock (&dep) (&bare) (["httpx".to_string ()].to_vec ()) \-> None
 
 test "the distribution a pyproject publishes"
-  assert_eq! \-> package_name PYPROJECT \-> Some (.to_string "My.Package")
+  assert_eq! \-> package_name PYPROJECT \-> Some $ "My.Package".to_string ()
   assert_eq! \-> package_name "[tool.x]\n" \-> None

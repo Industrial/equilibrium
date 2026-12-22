@@ -16,76 +16,74 @@
 --                diff guard: the attempt is spent;
 --   Command      a local command could not start: the pass aborts.
 
-import id_effect::{Effect, HNil, Schedule, fail, succeed}
 import std::time::Duration
 
-export errors EqError
-  Usage String              "#{0}"
-  Config String             "config: #{0}"
-  Auth String               "GitHub auth: #{0}"
-  Transient String          "#{0}"
-  RateLimited u64 String    "rate limited for #{0}s: #{1}"
-  Repo String               "#{0}"
-  Conflict String           "conflict: #{0}"
-  Agent String              "agent: #{0}"
-  Command String            "#{0}"
+import id_effect::{Effect, HNil, Schedule, fail, succeed}
+
+pub errors EqError
+  Usage String            "{0}"
+  Config String           "config: {0}"
+  Auth String             "GitHub auth: {0}"
+  Transient String        "{0}"
+  RateLimited u64 String  "rate limited for {0}s: {1}"
+  Repo String             "{0}"
+  Conflict String         "conflict: {0}"
+  Agent String            "agent: {0}"
+  Command String          "{0}"
 
 -- What the caller does about an error.
-export data Disposition
+@derive Debug Clone Copy PartialEq Eq
+pub data Disposition
   = Retry
   | WaitFor u64
   | SkipDependee
   | AbortPass
-  deriving (Debug, Clone, Copy, PartialEq, Eq)
 
-export disposition : &EqError -> Disposition
+pub disposition : &EqError -> Disposition
 disposition e =
-  case e of
-    EqError::Transient _ -> Retry
-    EqError::RateLimited secs _ -> WaitFor (*secs)
-    EqError::Repo _ -> SkipDependee
-    EqError::Conflict _ -> SkipDependee
-    EqError::Agent _ -> SkipDependee
-    _ -> AbortPass
+  | e is EqError::Transient _        = Retry
+  | e is EqError::RateLimited secs _ = WaitFor $ *secs
+  | e is EqError::Repo _             = SkipDependee
+  | e is EqError::Conflict _         = SkipDependee
+  | e is EqError::Agent _            = SkipDependee
+  | _                                = AbortPass
 
-export retryable : &EqError -> bool
+pub retryable : &EqError -> bool
 retryable e = disposition e == Retry
 
 -- A copy of an error, for doubles that hand the same failure out twice
 -- (`errors` derives only Debug).
-export again : &EqError -> EqError
+pub again : &EqError -> EqError
 again e =
-  case e of
-    EqError::Usage m -> EqError::Usage (m.clone ())
-    EqError::Config m -> EqError::Config (m.clone ())
-    EqError::Auth m -> EqError::Auth (m.clone ())
-    EqError::Transient m -> EqError::Transient (m.clone ())
-    EqError::RateLimited u m -> EqError::RateLimited (*u) (m.clone ())
-    EqError::Repo m -> EqError::Repo (m.clone ())
-    EqError::Conflict m -> EqError::Conflict (m.clone ())
-    EqError::Agent m -> EqError::Agent (m.clone ())
-    EqError::Command m -> EqError::Command (m.clone ())
+  | e is EqError::Usage m         = EqError::Usage $ m.clone ()
+  | e is EqError::Config m        = EqError::Config $ m.clone ()
+  | e is EqError::Auth m          = EqError::Auth $ m.clone ()
+  | e is EqError::Transient m     = EqError::Transient $ m.clone ()
+  | e is EqError::RateLimited u m = EqError::RateLimited (*u) (m.clone ())
+  | e is EqError::Repo m          = EqError::Repo $ m.clone ()
+  | e is EqError::Conflict m      = EqError::Conflict $ m.clone ()
+  | e is EqError::Agent m         = EqError::Agent $ m.clone ()
+  | e is EqError::Command m       = EqError::Command $ m.clone ()
 
 -- An effect for a computed result: the planned failure stays typed.
-export lifted : given <A: Send + 'static> Result<A, EqError> -> Effect<A, EqError, HNil>
+pub lifted : given <A: Send + 'static> Result A EqError -> Effect A EqError HNil
 lifted r =
-  case r of
-    Ok a -> succeed a
-    Err e -> fail e
+  | r is Ok a  = succeed a
+  | r is Err e = fail e
 
 -- Transient failures get three more attempts, about 1 s, 2 s and 4 s later;
 -- anything that is not `Transient` is not retried at all. Use it as
 -- `Effect::retry (move \-> step (..)) (transient ())`.
-export transient : Schedule<(Duration, u64), EqError>
-transient = Schedule::exponential (Duration::from_secs 1) |> .intersect (Schedule::recurs 3) |> .jittered |> .while_input (\e -> retryable e)
+pub transient : Schedule (Duration, u64) EqError
+transient = ((Schedule::exponential $ Duration::from_secs 1).intersect (Schedule::recurs 3)).jittered ().while_input (\e -> retryable e)
 
 test "an error names its kind"
-  e = EqError::Config (.to_string "missing [[repo]]")
+  e = EqError::Config $ "missing [[repo]]".to_string ()
   assert_eq! \-> e.to_string () \-> "config: missing [[repo]]"
 
 test "each kind has its disposition"
-  assert_eq! \-> disposition (&EqError::Transient (.to_string "x")) \-> Retry
-  assert_eq! \-> disposition (&EqError::RateLimited 9 (.to_string "x")) \-> WaitFor 9
-  assert_eq! \-> disposition (&EqError::Repo (.to_string "x")) \-> SkipDependee
-  assert_eq! \-> disposition (&EqError::Auth (.to_string "x")) \-> AbortPass
-  assert_eq! \-> again (&EqError::RateLimited 9 (.to_string "x")) |> .to_string \-> "rate limited for 9s: x"
+  assert_eq! \-> disposition $ &EqError::Transient ("x".to_string ()) \-> Retry
+  assert_eq! \-> disposition $ &EqError::RateLimited 9 ("x".to_string ()) \-> WaitFor 9
+  assert_eq! \-> disposition $ &EqError::Repo ("x".to_string ()) \-> SkipDependee
+  assert_eq! \-> disposition $ &EqError::Auth ("x".to_string ()) \-> AbortPass
+  assert_eq! \-> (again $ &EqError::RateLimited 9 ("x".to_string ())).to_string \-> "rate limited for 9s: x"

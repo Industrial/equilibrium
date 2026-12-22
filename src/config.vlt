@@ -2,30 +2,36 @@
 -- the text comes from the caller. Closed: a key this module does not know is
 -- an error, so a typo never silently means the default.
 
-import crate::error::EqError
-import crate::model::{RepoId, parse_repo_id, shown}
 import std::str::FromStr
 import std::time::Duration
+
 import toml_edit::{DocumentMut, Item, Table, TableLike}
+
+import crate::error::EqError
+import crate::model::{RepoId, parse_repo_id, shown}
 
 -- The LLM CLI: the command (`{brief}` / `{brief_file}` are filled in per
 -- session), attempts per target, sessions at once, each session's limit, and
 -- what the diff guard accepts from one session (files, lines added + removed).
-export data AgentConfig
-  { export command Vec<String>
-  , export max_attempts u32
-  , export concurrency usize
-  , export timeout Duration
-  , export max_files usize
-  , export max_lines u64
-  }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data AgentConfig
+  pub command      (Vec String)
+  pub max_attempts u32
+  pub concurrency  usize
+  pub timeout      Duration
+  pub max_files    usize
+  pub max_lines    u64
 
 -- One member repository, the manifests to read besides the ones found by
 -- convention, whether equilibrium releases it after a merge, and whether it
 -- then publishes its packages to their registries (publish.vlt; needs release).
-export data RepoConfig { export repo RepoId, export manifests Vec<String>, export release bool, export publish bool, export ignore Vec<String> }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data RepoConfig
+  pub repo      RepoId
+  pub manifests (Vec String)
+  pub release   bool
+  pub publish   bool
+  pub ignore    (Vec String)
 
 -- Everything equilibrium.toml says, defaults filled in.
 --   observe, jobs, git_jobs  repositories observed / dependees acted on /
@@ -33,25 +39,24 @@ export data RepoConfig { export repo RepoId, export manifests Vec<String>, expor
 --   max_wait                 the longest one rate-limit wait;
 --   interval                 between `watch` passes;
 --   label                    the prefix of equilibrium's labels.
-export data Config
-  { export agent AgentConfig
-  , export repos Vec<RepoConfig>
-  , export observe usize
-  , export jobs usize
-  , export git_jobs usize
-  , export git_name String
-  , export git_email String
-  , export cache Option<String>
-  , export token_file Option<String>
-  , export max_wait Duration
-  , export interval Duration
-  , export label String
-  }
-  deriving (Debug, Clone, PartialEq, Eq)
+@derive Debug Clone PartialEq Eq
+pub data Config
+  pub agent      AgentConfig
+  pub repos      (Vec RepoConfig)
+  pub observe    usize
+  pub jobs       usize
+  pub git_jobs   usize
+  pub git_name   String
+  pub git_email  String
+  pub cache      (Option String)
+  pub token_file (Option String)
+  pub max_wait   Duration
+  pub interval   Duration
+  pub label      String
 
 -- A commented config that `parse` accepts: every key, at its default where
 -- it has one.
-export const EXAMPLE : &str = """# equilibrium.toml: the repositories to keep on each other's latest releases.
+pub const EXAMPLE : &str = """# equilibrium.toml: the repositories to keep on each other's latest releases.
 
 # The prefix of equilibrium's labels (e.g. equilibrium:needs-human).
 label = "equilibrium"
@@ -79,9 +84,9 @@ name = "equilibrium"
 email = "equilibrium@users.noreply.github.com"
 
 [agent]
-# The LLM CLI run on a red pull request; {brief} is the brief's text,
-# {brief_file} a file holding it.
-command = ["claude", "-p", "{brief}"]
+# The LLM CLI run on a red pull request; {{brief}} is the brief's text,
+# {{brief_file}} a file holding it.
+command = ["claude", "-p", "{{brief}}"]
 max_attempts = 3
 concurrency = 2
 timeout = "45m"
@@ -116,47 +121,47 @@ problem m = EqError::Config m
 -- A duration: one or more `<number><unit>` with units h, m, s, each at most
 -- once and largest first ("45m", "1h30m", "90s"). Empty, zero and anything
 -- else are refused.
-export duration : &str -> Result<Duration, String>
+pub duration : &str -> Result Duration String
 duration text =
-  t = text.trim ()
-  mut total = 0 : u64
+  t          = text.trim ()
+  mut total  = 0 : u64
   mut digits = String::new ()
-  mut rank = 4 : u64
-  for c in t.chars ()
-    if c.is_ascii_digit ()
-      digits.push c
-    else
-      r = (unit_rank c |> .ok_or (not_duration t))?
-      if digits.is_empty () || r >= rank
-        return Err (not_duration t)
-      n = (digits.parse () : Result<u64, std::num::ParseIntError>) |> .map_err (\_ -> not_duration t)
-      part = (n |> .ok () |> .and_then (\x -> x.checked_mul (unit_seconds r)) |> .ok_or (not_duration t))?
-      total := (total.checked_add part |> .ok_or (not_duration t))?
+  mut rank   = 4 : u64
+  mut it = t.chars ().into_iter ()
+  loop
+    Some c = it.next () else break
+    | c.is_ascii_digit () = digits.push c
+    | _                   =
+      r = ((unit_rank c).ok_or (not_duration t))?
+      | digits.is_empty () || r >= rank =
+        return Err $ not_duration t
+      n    = ((digits.parse () : Result u64 std::num::ParseIntError)).map_err (\_ -> not_duration t)
+      part = ((n.ok ().and_then (\x -> x.checked_mul (unit_seconds r))).ok_or (not_duration t))?
+      total := ((total.checked_add part).ok_or (not_duration t))?
       digits.clear ()
       rank := r
-  if !(digits.is_empty ()) || rank == 4
-    return Err (not_duration t)
-  if total == 0
-    return Err ("a duration of zero: #{t}")
-  Ok (Duration::from_secs total)
+  | !(digits.is_empty ()) || rank == 4 =
+    return Err $ not_duration t
+
+  | total == 0 =
+    return Err "a duration of zero: {t}"
+  Ok $ Duration::from_secs total
 
 not_duration : &str -> String
-not_duration t = "not a duration like 45m, 30s or 1h30m: #{t:?}"
+not_duration t = "not a duration like 45m, 30s or 1h30m: {t | ?}"
 
-unit_rank : char -> Option<u64>
+unit_rank : char -> Option u64
 unit_rank c =
-  case c of
-    'h' -> Some 3
-    'm' -> Some 2
-    's' -> Some 1
-    _ -> None
+  | c is 'h' = Some 3
+  | c is 'm' = Some 2
+  | c is 's' = Some 1
+  | _        = None
 
 unit_seconds : u64 -> u64
 unit_seconds rank =
-  case rank of
-    3 -> 3600
-    2 -> 60
-    _ -> 1
+  | rank is 3 = 3600
+  | rank is 2 = 60
+  | _         = 1
 
 -- ------------------------------------------------------------ values
 --
@@ -164,257 +169,303 @@ unit_seconds rank =
 -- a message names the key as the file spells it.
 
 -- Every key of `t` is one of `known`.
-closed : &dyn TableLike -> &str -> &[&str] -> Result<(), EqError>
+closed : &dyn TableLike -> &str -> &[&str] -> Result () EqError
 closed t at known =
-  for kv in t.iter ()
-    if !(known.contains (&kv.0))
-      return Err (problem ("unknown key `#{at}#{kv.0}`"))
+  mut it = t.iter ().into_iter ()
+  loop
+    Some kv = it.next () else break
+    | !(known.contains (&kv.0)) =
+      return Err $ problem "unknown key `{at}{kv.0}`"
   Ok ()
 
 -- (`at` owned: with two borrowed arguments the result's lifetime is ambiguous.)
-table_of : &Item -> String -> Result<&dyn TableLike, EqError>
-table_of item at = item.as_table_like () |> .ok_or (problem ("`#{at}` must be a table"))
+table_of : &Item -> String -> Result (&dyn TableLike) EqError
+table_of item at = item.as_table_like ().ok_or (problem "`{at}` must be a table")
 
-text_of : &Item -> &str -> &str -> Result<String, EqError>
-text_of item at key = item.as_str () |> .map (\s -> s.to_string ()) |> .ok_or (problem ("`#{at}#{key}` must be a string"))
+text_of : &Item -> &str -> &str -> Result String EqError
+text_of item at key = (item.as_str ().map (\s -> s.to_string ())).ok_or (problem "`{at}{key}` must be a string")
 
-text_or : &dyn TableLike -> &str -> &str -> &str -> Result<String, EqError>
+text_or : &dyn TableLike -> &str -> &str -> &str -> Result String EqError
 text_or t at key default =
-  case t.get key of
-    None -> Ok (default.to_string ())
-    Some item -> text_of item at key
+  | t.get key is None      = Ok $ default.to_string ()
+  | t.get key is Some item = text_of item at key
 
 -- A string that may not be empty.
-word_or : &dyn TableLike -> &str -> &str -> &str -> Result<String, EqError>
+word_or : &dyn TableLike -> &str -> &str -> &str -> Result String EqError
 word_or t at key default =
   s = (text_or t at key default)?
-  if s.trim ().is_empty ()
-    return Err (problem ("`#{at}#{key}` may not be empty"))
+  | s.trim ().is_empty () =
+    return Err $ problem "`{at}{key}` may not be empty"
   Ok s
 
-optional_text : &dyn TableLike -> &str -> &str -> Result<Option<String>, EqError>
+optional_text : &dyn TableLike -> &str -> &str -> Result (Option String) EqError
 optional_text t at key =
-  case t.get key of
-    None -> Ok None
-    Some item -> text_of item at key |> .map Some
+  | t.get key is None      = Ok None
+  | t.get key is Some item = (text_of item at key).map Some
 
 -- A whole number in `low ..= high`.
-count_or : &dyn TableLike -> &str -> &str -> u64 -> u64 -> u64 -> Result<u64, EqError>
+count_or : &dyn TableLike -> &str -> &str -> u64 -> u64 -> u64 -> Result u64 EqError
 count_or t at key default low high =
-  case t.get key of
-    None -> Ok default
-    Some item ->
-      n = (item.as_integer () |> .ok_or (problem ("`#{at}#{key}` must be a whole number")))?
-      ok = n >= 0 && (u64::try_from n |> .is_ok_and (\u -> u >= low && u <= high))
-      if !ok
-        return Err (problem ("`#{at}#{key}` must be between #{low} and #{high}, not #{n}"))
-      u64::try_from n |> .map_err (\_ -> problem ("`#{at}#{key}`: #{n}"))
+  | t.get key is None      = Ok default
+  | t.get key is Some item =
+    n  = (item.as_integer ().ok_or (problem "`{at}{key}` must be a whole number"))?
+    ok = n >= 0 && (u64::try_from n).is_ok_and (\u -> u >= low && u <= high)
+    | !ok =
+      return Err $ problem "`{at}{key}` must be between {low} and {high}, not {n}"
+    (u64::try_from n).map_err (\_ -> problem "`{at}{key}`: {n}")
 
 -- A count that sizes something in memory.
-size_or : &dyn TableLike -> &str -> &str -> u64 -> u64 -> Result<usize, EqError>
+size_or : &dyn TableLike -> &str -> &str -> u64 -> u64 -> Result usize EqError
 size_or t at key default high =
   n = (count_or t at key default 1 high)?
-  usize::try_from n |> .map_err (\_ -> problem ("`#{at}#{key}`: #{n}"))
+  (usize::try_from n).map_err (\_ -> problem "`{at}{key}`: {n}")
 
-flag_or : &dyn TableLike -> &str -> &str -> bool -> Result<bool, EqError>
+flag_or : &dyn TableLike -> &str -> &str -> bool -> Result bool EqError
 flag_or t at key default =
-  case t.get key of
-    None -> Ok default
-    Some item -> item.as_bool () |> .ok_or (problem ("`#{at}#{key}` must be true or false"))
+  | t.get key is None      = Ok default
+  | t.get key is Some item = item.as_bool ().ok_or (problem "`{at}{key}` must be true or false")
 
-duration_or : &dyn TableLike -> &str -> &str -> &str -> Result<Duration, EqError>
+duration_or : &dyn TableLike -> &str -> &str -> &str -> Result Duration EqError
 duration_or t at key default =
   s = (text_or t at key default)?
-  duration (&s) |> .map_err (\e -> problem ("`#{at}#{key}`: #{e}"))
+  (duration $ &s).map_err (\e -> problem "`{at}{key}`: {e}")
 
 -- A list of strings.
-strings_or : &dyn TableLike -> &str -> &str -> Vec<String> -> Result<Vec<String>, EqError>
+strings_or : &dyn TableLike -> &str -> &str -> Vec String -> Result (Vec String) EqError
 strings_or t at key default =
-  case t.get key of
-    None -> Ok default
-    Some item ->
-      list = (item.as_array () |> .ok_or (problem ("`#{at}#{key}` must be a list of strings")))?
-      mut out = Vec::new () : Vec<String>
-      for v in list.iter ()
-        s = (v.as_str () |> .ok_or (problem ("`#{at}#{key}` must be a list of strings")))?
-        out.push (s.to_string ())
-      Ok out
+  | t.get key is None      = Ok default
+  | t.get key is Some item =
+    list    = (item.as_array ().ok_or (problem "`{at}{key}` must be a list of strings"))?
+    mut out = Vec::new () : Vec String
+    mut it = list.iter ().into_iter ()
+    loop
+      Some v = it.next () else break
+      s = (v.as_str ().ok_or (problem "`{at}{key}` must be a list of strings"))?
+      out.push (s.to_string ())
+    Ok out
 
 -- ------------------------------------------------------------ sections
 
-default_command : Vec<String>
-default_command = .to_vec ([.to_string "claude", .to_string "-p", .to_string "{brief}"])
+default_command : Vec String
+default_command = ["claude".to_string (), "-p".to_string (), "{{brief}}".to_string ()].to_vec ()
 
-export default_agent : AgentConfig
-default_agent = AgentConfig { command = default_command (), max_attempts = 3, concurrency = 2, timeout = Duration::from_secs 2700, max_files = crate::fix::MAX_FILES, max_lines = crate::fix::MAX_LINES }
+pub default_agent : AgentConfig
+default_agent = AgentConfig {
+  command = default_command (),
+  max_attempts = 3,
+  concurrency = 2,
+  timeout = Duration::from_secs 2700,
+  max_files = crate::fix::MAX_FILES,
+  max_lines = crate::fix::MAX_LINES,
+}
 
-agent_of : Option<&Item> -> Result<AgentConfig, EqError>
+agent_of : Option (&Item) -> Result AgentConfig EqError
 agent_of item =
-  case item of
-    None -> Ok (default_agent ())
-    Some i ->
-      t = (table_of i (.to_string "agent"))?
-      agent_table t
+  | item is None   = Ok $ default_agent ()
+  | item is Some i =
+    t = (table_of i $ "agent".to_string ())?
+    agent_table t
 
-agent_table : &dyn TableLike -> Result<AgentConfig, EqError>
+agent_table : &dyn TableLike -> Result AgentConfig EqError
 agent_table t =
   known = ["command", "max_attempts", "concurrency", "timeout", "max_files", "max_lines"]
-  (closed t "agent." (&known))?
-  command = (strings_or t "agent." "command" (default_command ()))?
-  (check_command (&command))?
-  attempts = (count_or t "agent." "max_attempts" 3 1 10)?
-  max_attempts = (u32::try_from attempts |> .map_err (\_ -> problem (.to_string "`agent.max_attempts`")))?
-  concurrency = (size_or t "agent." "concurrency" 2 64)?
-  timeout = (duration_or t "agent." "timeout" "45m")?
-  max_files = (size_or t "agent." "max_files" 50 100000)?
-  max_lines = (count_or t "agent." "max_lines" crate::fix::MAX_LINES 1 10000000)?
-  Ok (AgentConfig { command, max_attempts, concurrency, timeout, max_files, max_lines })
+  (closed t "agent." $ &known)?
+  command = (strings_or t "agent." "command" $ default_command ())?
+  (check_command $ &command)?
+  attempts     = (count_or t "agent." "max_attempts" 3 1 10)?
+  max_attempts = ((u32::try_from attempts).map_err (\_ -> problem $ "`agent.max_attempts`".to_string ()))?
+  concurrency  = (size_or t "agent." "concurrency" 2 64)?
+  timeout      = (duration_or t "agent." "timeout" "45m")?
+  max_files    = (size_or t "agent." "max_files" 50 100000)?
+  max_lines    = (count_or t "agent." "max_lines" crate::fix::MAX_LINES 1 10000000)?
+  Ok (AgentConfig {
+    command,
+    max_attempts,
+    concurrency,
+    timeout,
+    max_files,
+    max_lines,
+  })
 
 -- The command runs something and is handed the brief.
-check_command : &[String] -> Result<(), EqError>
+check_command : &[String] -> Result () EqError
 check_command command =
-  if command.is_empty () || command[0].trim ().is_empty ()
-    return Err (problem (.to_string "`agent.command` must name a program"))
-  briefed = command.iter () |> .any (\a -> a.contains "{brief}" || a.contains "{brief_file}")
-  if !briefed
-    return Err (problem (.to_string "`agent.command` must pass the brief: put {brief} or {brief_file} in an argument"))
+  | command.is_empty () || command[0].trim ().is_empty () =
+    return Err $ problem $ "`agent.command` must name a program".to_string ()
+  briefed = command.iter ().any (\a -> a.contains "{{brief}}" || a.contains "{{brief_file}}")
+  | !briefed =
+    return Err $ problem $ "`agent.command` must pass the brief: put {{brief}} or {{brief_file}} in an argument".to_string ()
   Ok ()
 
-data Limits { observe usize, jobs usize, git usize, max_wait Duration }
+data Limits
+  observe  usize
+  jobs     usize
+  git      usize
+  max_wait Duration
 
-limits_of : Option<&Item> -> Result<Limits, EqError>
+limits_of : Option (&Item) -> Result Limits EqError
 limits_of item =
-  case item of
-    None -> limits_table (&Table::new ())
-    Some i ->
-      t = (table_of i (.to_string "limits"))?
-      limits_table t
+  | item is None   = limits_table $ &Table::new ()
+  | item is Some i =
+    t = (table_of i $ "limits".to_string ())?
+    limits_table t
 
-limits_table : &dyn TableLike -> Result<Limits, EqError>
+limits_table : &dyn TableLike -> Result Limits EqError
 limits_table t =
   known = ["observe", "jobs", "git", "max_wait"]
-  (closed t "limits." (&known))?
-  observe = (size_or t "limits." "observe" 8 256)?
-  jobs = (size_or t "limits." "jobs" 4 256)?
-  git = (size_or t "limits." "git" 4 256)?
+  (closed t "limits." $ &known)?
+  observe  = (size_or t "limits." "observe" 8 256)?
+  jobs     = (size_or t "limits." "jobs" 4 256)?
+  git      = (size_or t "limits." "git" 4 256)?
   max_wait = (duration_or t "limits." "max_wait" "15m")?
-  Ok (Limits { observe, jobs, git, max_wait })
+  Ok (Limits {
+    observe,
+    jobs,
+    git,
+    max_wait,
+  })
 
-git_of : Option<&Item> -> Result<(String, String), EqError>
+git_of : Option (&Item) -> Result (String, String) EqError
 git_of item =
-  case item of
-    None -> git_table (&Table::new ())
-    Some i ->
-      t = (table_of i (.to_string "git"))?
-      git_table t
+  | item is None   = git_table $ &Table::new ()
+  | item is Some i =
+    t = (table_of i $ "git".to_string ())?
+    git_table t
 
-git_table : &dyn TableLike -> Result<(String, String), EqError>
+git_table : &dyn TableLike -> Result (String, String) EqError
 git_table t =
   known = ["name", "email"]
-  (closed t "git." (&known))?
-  name = (word_or t "git." "name" "equilibrium")?
+  (closed t "git." $ &known)?
+  name  = (word_or t "git." "name" "equilibrium")?
   email = (word_or t "git." "email" "equilibrium@users.noreply.github.com")?
-  Ok ((name, email))
+  Ok (name, email)
 
-repo_of : &Table -> Result<RepoConfig, EqError>
+repo_of : &Table -> Result RepoConfig EqError
 repo_of t =
   known = ["github", "manifests", "release", "publish", "ignore"]
-  (closed t "repo." (&known))?
-  github = (t.get "github" |> .ok_or (problem (.to_string "every [[repo]] needs `github = \"owner/name\"`")))?
-  name = (text_of github "repo." "github")?
-  repo = (parse_repo_id (&name) |> .ok_or (problem ("`repo.github` must be owner/name, not #{name:?}")))?
-  manifests = (strings_or t "repo." "manifests" (Vec::new ()))?
-  release = (flag_or t "repo." "release" true)?
-  publish = (flag_or t "repo." "publish" false)?
-  ignore = (strings_or t "repo." "ignore" (Vec::new ()))?
-  if publish && !release
-    return Err (problem ("#{shown (&repo)}: `repo.publish = true` needs `release = true` (equilibrium publishes after its own releases)"))
-  Ok (RepoConfig { repo, manifests, release, publish, ignore })
+  (closed t "repo." $ &known)?
+  github    = ((t.get "github").ok_or (problem $ "every [[repo]] needs `github = \"owner/name\"`".to_string ()))?
+  name      = (text_of github "repo." "github")?
+  repo      = ((parse_repo_id $ &name).ok_or (problem "`repo.github` must be owner/name, not {name | ?}"))?
+  manifests = (strings_or t "repo." "manifests" $ Vec::new ())?
+  release   = (flag_or t "repo." "release" true)?
+  publish   = (flag_or t "repo." "publish" false)?
+  ignore    = (strings_or t "repo." "ignore" $ Vec::new ())?
+  | publish && !release =
+    return Err $ problem "{shown (&repo)}: `repo.publish = true` needs `release = true` (equilibrium publishes after its own releases)"
+  Ok (RepoConfig {
+    repo,
+    manifests,
+    release,
+    publish,
+    ignore,
+  })
 
 -- Every [[repo]], each repository once.
-repos_of : Option<&Item> -> Result<Vec<RepoConfig>, EqError>
+repos_of : Option (&Item) -> Result (Vec RepoConfig) EqError
 repos_of item =
-  listed = (item |> .ok_or (problem (.to_string "no repositories: add at least one [[repo]]")))?
-  tables = (listed.as_array_of_tables () |> .ok_or (problem (.to_string "`repo` must be [[repo]] tables")))?
-  mut out = Vec::new () : Vec<RepoConfig>
-  for t in tables.iter ()
+  listed  = (item.ok_or (problem $ "no repositories: add at least one [[repo]]".to_string ()))?
+  tables  = (listed.as_array_of_tables ().ok_or (problem $ "`repo` must be [[repo]] tables".to_string ()))?
+  mut out = Vec::new () : Vec RepoConfig
+  mut it = tables.iter ().into_iter ()
+  loop
+    Some t = it.next () else break
     r = (repo_of t)?
-    if out.iter () |> .any (\o -> o.repo == r.repo)
-      return Err (problem ("#{shown (&r.repo)} is listed twice"))
+    | out.iter ().any (\o -> o.repo == r.repo) =
+      return Err $ problem "{shown (&r.repo)} is listed twice"
     out.push r
-  if out.is_empty ()
-    return Err (problem (.to_string "no repositories: add at least one [[repo]]"))
+  | out.is_empty () =
+    return Err $ problem $ "no repositories: add at least one [[repo]]".to_string ()
   Ok out
 
 -- ------------------------------------------------------------ the file
 
 -- equilibrium.toml's text as a Config: defaults filled in, every key known,
 -- every value checked.
-export parse : &str -> Result<Config, EqError>
+pub parse : &str -> Result Config EqError
 parse text =
-  doc = (DocumentMut::from_str text |> .map_err (\e -> problem (e.to_string ())))?
-  t = doc.as_table ()
+  doc   = ((DocumentMut::from_str text).map_err (\e -> problem $ e.to_string ()))?
+  t     = doc.as_table ()
   known = ["label", "interval", "cache", "limits", "git", "github", "agent", "repo"]
-  (closed t "" (&known))?
-  agent = (agent_of (t.get "agent"))?
-  limits = (limits_of (t.get "limits"))?
-  git = (git_of (t.get "git"))?
-  repos = (repos_of (t.get "repo"))?
-  label = (word_or t "" "label" "equilibrium")?
-  interval = (duration_or t "" "interval" "10m")?
-  cache = (optional_text t "" "cache")?
-  token_file = (github_of (t.get "github"))?
-  Ok (Config { agent, repos, observe = limits.observe, jobs = limits.jobs, git_jobs = limits.git, git_name = git.0, git_email = git.1, cache, token_file, max_wait = limits.max_wait, interval, label })
+  (closed t "" $ &known)?
+  agent      = (agent_of $ t.get "agent")?
+  limits     = (limits_of $ t.get "limits")?
+  git        = (git_of $ t.get "git")?
+  repos      = (repos_of $ t.get "repo")?
+  label      = (word_or t "" "label" "equilibrium")?
+  interval   = (duration_or t "" "interval" "10m")?
+  cache      = (optional_text t "" "cache")?
+  token_file = (github_of $ t.get "github")?
+  Ok (Config {
+    agent,
+    repos,
+    observe = limits.observe,
+    jobs = limits.jobs,
+    git_jobs = limits.git,
+    git_name = git.0,
+    git_email = git.1,
+    cache,
+    token_file,
+    max_wait = limits.max_wait,
+    interval,
+    label,
+  })
 
 -- `[github] token_file`: a file holding the token, read at every call
 -- (token.vlt); absent, the token is GH_TOKEN / GITHUB_TOKEN, else gh's login.
-github_of : Option<&Item> -> Result<Option<String>, EqError>
+github_of : Option (&Item) -> Result (Option String) EqError
 github_of item =
-  case item of
-    None -> Ok None
-    Some i -> github_table (table_of i (.to_string "github"))
+  | item is None   = Ok None
+  | item is Some i = github_table $ table_of i $ "github".to_string ()
 
-github_table : Result<&dyn TableLike, EqError> -> Result<Option<String>, EqError>
+github_table : Result (&dyn TableLike) EqError -> Result (Option String) EqError
 github_table found =
-  t = found?
+  t     = found?
   known = ["token_file"]
-  (closed t "github." (&known))?
+  (closed t "github." $ &known)?
   optional_text t "github." "token_file"
 
 -- ------------------------------------------------------------ tests
 
-#[cfg(test)]
+@cfg test
 import crate::model::repo_id
 
-#[cfg(test)]
+@cfg test
 config_error : &str -> String
 config_error text =
-  case parse text of
-    Ok _ -> .to_string "parsed"
-    Err e -> e.to_string ()
+  | parse text is Ok _  = "parsed".to_string ()
+  | parse text is Err e = e.to_string ()
 
-#[cfg(test)]
+@cfg test
 const ONE : &str = "[[repo]]\ngithub = \"o/a\"\n"
 
 test "durations"
-  assert_eq! \-> duration "45m" \-> Ok (Duration::from_secs 2700)
-  assert_eq! \-> duration "30s" \-> Ok (Duration::from_secs 30)
-  assert_eq! \-> duration "2h" \-> Ok (Duration::from_secs 7200)
-  assert_eq! \-> duration "1h30m" \-> Ok (Duration::from_secs 5400)
-  assert_eq! \-> duration "90s" \-> Ok (Duration::from_secs 90)
-  assert_eq! \-> duration "1h2m3s" \-> Ok (Duration::from_secs 3723)
-  assert_eq! \-> duration " 5m " \-> Ok (Duration::from_secs 300)
+  assert_eq! \-> duration "45m" \-> Ok $ Duration::from_secs 2700
+  assert_eq! \-> duration "30s" \-> Ok $ Duration::from_secs 30
+  assert_eq! \-> duration "2h" \-> Ok $ Duration::from_secs 7200
+  assert_eq! \-> duration "1h30m" \-> Ok $ Duration::from_secs 5400
+  assert_eq! \-> duration "90s" \-> Ok $ Duration::from_secs 90
+  assert_eq! \-> duration "1h2m3s" \-> Ok $ Duration::from_secs 3723
+  assert_eq! \-> duration " 5m " \-> Ok $ Duration::from_secs 300
 
 test "durations that are not"
-  for bad in ["", "   ", "0s", "0h0m", "45", "m", "5x", "1m1h", "1m1m", "-5m", "1.5h", "5 m", "99999999999999999999s", "6000000000000000h", "5124095576030431h16s"]
-    assert! \-> duration bad |> .is_err
-  assert! \-> duration "0m" |> .unwrap_err |> .contains "zero"
+  mut it = ["", "   ", "0s", "0h0m", "45", "m", "5x", "1m1h", "1m1m", "-5m", "1.5h", "5 m", "99999999999999999999s", "6000000000000000h", "5124095576030431h16s"].into_iter ()
+  loop
+    Some bad = it.next () else break
+    assert! \-> (duration bad).is_err ()
+  assert! \-> (duration "0m").unwrap_err ().contains "zero"
 
 test "the smallest config takes every default"
-  c = parse ONE |> .expect "parsed"
-  assert_eq! \-> c.repos \-> .to_vec ([RepoConfig { repo = repo_id "o" "a", manifests = Vec::new (), release = true, publish = false, ignore = Vec::new () }])
+  c = (parse ONE).expect "parsed"
+  assert_eq! \-> c.repos \-> [RepoConfig {
+    repo = repo_id "o" "a",
+    manifests = Vec::new (),
+    release = true,
+    publish = false,
+    ignore = Vec::new (),
+  }].to_vec ()
   assert_eq! \-> c.agent \-> default_agent ()
-  brief = "{brief}"
+  brief = "{{brief}}"
   assert_eq! \-> c.agent.command[2] \-> brief
   assert_eq! \-> (c.observe, c.jobs, c.git_jobs) \-> (8, 4, 4)
   assert_eq! \-> (c.git_name.as_str (), c.git_email.as_str ()) \-> ("equilibrium", "equilibrium@users.noreply.github.com")
@@ -424,14 +475,14 @@ test "the smallest config takes every default"
   assert_eq! \-> c.label \-> "equilibrium"
 
 test "the example parses and says what it shows"
-  c = parse EXAMPLE |> .expect "the example parses"
+  c = (parse EXAMPLE).expect "the example parses"
   assert_eq! \-> c.repos.len () \-> 2
   assert_eq! \-> c.repos[0].repo \-> repo_id "industrial" "id_effect"
-  assert_eq! \-> c.repos[0].manifests \-> .to_vec ([.to_string "crates/id_effect/Cargo.toml"])
+  assert_eq! \-> c.repos[0].manifests \-> ["crates/id_effect/Cargo.toml".to_string ()].to_vec ()
   assert! \-> c.repos[0].release && !(c.repos[1].release)
   assert_eq! \-> c.agent \-> default_agent ()
   assert_eq! \-> (c.observe, c.jobs, c.git_jobs) \-> (8, 4, 4)
-  brief = "{brief}"
+  brief = "{{brief}}"
   assert! \-> EXAMPLE.contains brief
 
 test "every key, set"
@@ -450,7 +501,7 @@ name = "bot"
 email = "bot@example.org"
 
 [agent]
-command = ["llm", "--brief-file", "{brief_file}"]
+command = ["llm", "--brief-file", "{{brief_file}}"]
 max_attempts = 10
 concurrency = 1
 timeout = "1h30m"
@@ -462,10 +513,10 @@ github = "Owner/Name.git"
 manifests = ["a/Cargo.toml", "b/package.json"]
 release = false
 """
-  c = parse text |> .expect "parsed"
+  c = (parse text).expect "parsed"
   assert_eq! \-> c.label \-> "eq"
   assert_eq! \-> c.interval \-> Duration::from_secs 3600
-  assert_eq! \-> c.cache \-> Some (.to_string "/tmp/eq")
+  assert_eq! \-> c.cache \-> Some $ "/tmp/eq".to_string ()
   assert_eq! \-> (c.observe, c.jobs, c.git_jobs) \-> (2, 3, 5)
   assert_eq! \-> c.max_wait \-> Duration::from_secs 30
   assert_eq! \-> (c.git_name.as_str (), c.git_email.as_str ()) \-> ("bot", "bot@example.org")
@@ -473,78 +524,84 @@ release = false
   assert_eq! \-> (c.agent.max_attempts, c.agent.concurrency) \-> (10, 1)
   assert_eq! \-> c.agent.timeout \-> Duration::from_secs 5400
   assert_eq! \-> (c.agent.max_files, c.agent.max_lines) \-> (300, 60000)
-  assert_eq! \-> c.repos \-> .to_vec ([RepoConfig { repo = repo_id "owner" "name", manifests = .to_vec ([.to_string "a/Cargo.toml", .to_string "b/package.json"]), release = false, publish = false, ignore = Vec::new () }])
+  assert_eq! \-> c.repos \-> [RepoConfig {
+    repo = repo_id "owner" "name",
+    manifests = ["a/Cargo.toml".to_string (), "b/package.json".to_string ()].to_vec (),
+    release = false,
+    publish = false,
+    ignore = Vec::new (),
+  }].to_vec ()
 
 test "inline and dotted tables read like sections"
-  text = "agent = { max_attempts = 1 }\nlimits.jobs = 9\n[[repo]]\ngithub = \"o/a\"\n"
-  c = parse text |> .expect "parsed"
+  text = "agent = {{ max_attempts = 1 }}\nlimits.jobs = 9\n[[repo]]\ngithub = \"o/a\"\n"
+  c    = (parse text).expect "parsed"
   assert_eq! \-> (c.agent.max_attempts, c.jobs) \-> (1, 9)
 
 test "unknown keys are refused, by name"
-  assert! \-> config_error (&"lable = \"x\"\n#{ONE}") |> .contains "unknown key `lable`"
-  assert! \-> config_error (&"[agent]\nretries = 2\n#{ONE}") |> .contains "unknown key `agent.retries`"
-  assert! \-> config_error (&"[limits]\nwait = \"1m\"\n#{ONE}") |> .contains "unknown key `limits.wait`"
-  assert! \-> config_error (&"[git]\nuser = \"x\"\n#{ONE}") |> .contains "unknown key `git.user`"
-  assert! \-> config_error (&"#{ONE}branch = \"main\"\n") |> .contains "unknown key `repo.branch`"
-  assert! \-> config_error (&"[extra]\n#{ONE}") |> .contains "unknown key `extra`"
+  assert! \-> (config_error $ &"lable = \"x\"\n{ONE}").contains "unknown key `lable`"
+  assert! \-> (config_error $ &"[agent]\nretries = 2\n{ONE}").contains "unknown key `agent.retries`"
+  assert! \-> (config_error $ &"[limits]\nwait = \"1m\"\n{ONE}").contains "unknown key `limits.wait`"
+  assert! \-> (config_error $ &"[git]\nuser = \"x\"\n{ONE}").contains "unknown key `git.user`"
+  assert! \-> (config_error $ &"{ONE}branch = \"main\"\n").contains "unknown key `repo.branch`"
+  assert! \-> (config_error $ &"[extra]\n{ONE}").contains "unknown key `extra`"
 
 test "repositories: required, owner/name, each once"
-  assert! \-> config_error "label = \"x\"\n" |> .contains "at least one [[repo]]"
-  assert! \-> config_error "repo = \"o/a\"\n" |> .contains "[[repo]] tables"
-  assert! \-> config_error "[[repo]]\nmanifests = []\n" |> .contains "needs `github"
-  assert! \-> config_error "[[repo]]\ngithub = \"just-a-name\"\n" |> .contains "owner/name"
-  assert! \-> config_error "[[repo]]\ngithub = 3\n" |> .contains "`repo.github` must be a string"
-  assert! \-> config_error (&"#{ONE}[[repo]]\ngithub = \"O/A\"\n") |> .contains "o/a is listed twice"
-  assert! \-> config_error "[[repo]]\ngithub = \"o/a\"\nrelease = \"yes\"\n" |> .contains "true or false"
-  assert! \-> config_error "[[repo]]\ngithub = \"o/a\"\nmanifests = [1]\n" |> .contains "list of strings"
+  assert! \-> (config_error "label = \"x\"\n").contains "at least one [[repo]]"
+  assert! \-> (config_error "repo = \"o/a\"\n").contains "[[repo]] tables"
+  assert! \-> (config_error "[[repo]]\nmanifests = []\n").contains "needs `github"
+  assert! \-> (config_error "[[repo]]\ngithub = \"just-a-name\"\n").contains "owner/name"
+  assert! \-> (config_error "[[repo]]\ngithub = 3\n").contains "`repo.github` must be a string"
+  assert! \-> (config_error $ &"{ONE}[[repo]]\ngithub = \"O/A\"\n").contains "o/a is listed twice"
+  assert! \-> (config_error "[[repo]]\ngithub = \"o/a\"\nrelease = \"yes\"\n").contains "true or false"
+  assert! \-> (config_error "[[repo]]\ngithub = \"o/a\"\nmanifests = [1]\n").contains "list of strings"
 
 test "the agent command runs something and is handed the brief"
-  assert! \-> config_error (&"[agent]\ncommand = []\n#{ONE}") |> .contains "must name a program"
-  assert! \-> config_error (&"[agent]\ncommand = [\"claude\", \"-p\"]\n#{ONE}") |> .contains "must pass the brief"
-  assert! \-> config_error (&"[agent]\ncommand = \"claude\"\n#{ONE}") |> .contains "list of strings"
-  assert! \-> parse (&"[agent]\ncommand = [\"sh\", \"-c\", \"llm < {brief_file}\"]\n#{ONE}") |> .is_ok
+  assert! \-> (config_error $ &"[agent]\ncommand = []\n{ONE}").contains "must name a program"
+  assert! \-> (config_error $ &"[agent]\ncommand = [\"claude\", \"-p\"]\n{ONE}").contains "must pass the brief"
+  assert! \-> (config_error $ &"[agent]\ncommand = \"claude\"\n{ONE}").contains "list of strings"
+  assert! \-> (parse $ &"[agent]\ncommand = [\"sh\", \"-c\", \"llm < {{brief_file}}\"]\n{ONE}").is_ok ()
 
 test "numbers in range"
-  assert! \-> config_error (&"[agent]\nmax_attempts = 0\n#{ONE}") |> .contains "`agent.max_attempts` must be between 1 and 10, not 0"
-  assert! \-> config_error (&"[agent]\nmax_attempts = 11\n#{ONE}") |> .contains "between 1 and 10"
-  assert! \-> config_error (&"[agent]\nconcurrency = 0\n#{ONE}") |> .contains "`agent.concurrency`"
-  assert! \-> config_error (&"[agent]\nmax_files = 0\n#{ONE}") |> .contains "`agent.max_files` must be between 1 and 100000, not 0"
-  assert! \-> config_error (&"[agent]\nmax_lines = 0\n#{ONE}") |> .contains "`agent.max_lines` must be between 1 and 10000000, not 0"
-  assert! \-> config_error (&"[limits]\nobserve = 0\n#{ONE}") |> .contains "`limits.observe`"
-  assert! \-> config_error (&"[limits]\njobs = -1\n#{ONE}") |> .contains "`limits.jobs`"
-  assert! \-> config_error (&"[limits]\ngit = \"4\"\n#{ONE}") |> .contains "whole number"
+  assert! \-> (config_error $ &"[agent]\nmax_attempts = 0\n{ONE}").contains "`agent.max_attempts` must be between 1 and 10, not 0"
+  assert! \-> (config_error $ &"[agent]\nmax_attempts = 11\n{ONE}").contains "between 1 and 10"
+  assert! \-> (config_error $ &"[agent]\nconcurrency = 0\n{ONE}").contains "`agent.concurrency`"
+  assert! \-> (config_error $ &"[agent]\nmax_files = 0\n{ONE}").contains "`agent.max_files` must be between 1 and 100000, not 0"
+  assert! \-> (config_error $ &"[agent]\nmax_lines = 0\n{ONE}").contains "`agent.max_lines` must be between 1 and 10000000, not 0"
+  assert! \-> (config_error $ &"[limits]\nobserve = 0\n{ONE}").contains "`limits.observe`"
+  assert! \-> (config_error $ &"[limits]\njobs = -1\n{ONE}").contains "`limits.jobs`"
+  assert! \-> (config_error $ &"[limits]\ngit = \"4\"\n{ONE}").contains "whole number"
 
 test "durations and strings in the file"
-  assert! \-> config_error (&"interval = \"soon\"\n#{ONE}") |> .contains "`interval`: not a duration"
-  assert! \-> config_error (&"[agent]\ntimeout = \"0s\"\n#{ONE}") |> .contains "`agent.timeout`: a duration of zero"
-  assert! \-> config_error (&"interval = 10\n#{ONE}") |> .contains "`interval` must be a string"
-  assert! \-> config_error (&"label = \"\"\n#{ONE}") |> .contains "`label` may not be empty"
-  assert! \-> config_error (&"[git]\nemail = \" \"\n#{ONE}") |> .contains "`git.email` may not be empty"
-  assert! \-> config_error (&"agent = 1\n#{ONE}") |> .contains "`agent` must be a table"
+  assert! \-> (config_error $ &"interval = \"soon\"\n{ONE}").contains "`interval`: not a duration"
+  assert! \-> (config_error $ &"[agent]\ntimeout = \"0s\"\n{ONE}").contains "`agent.timeout`: a duration of zero"
+  assert! \-> (config_error $ &"interval = 10\n{ONE}").contains "`interval` must be a string"
+  assert! \-> (config_error $ &"label = \"\"\n{ONE}").contains "`label` may not be empty"
+  assert! \-> (config_error $ &"[git]\nemail = \" \"\n{ONE}").contains "`git.email` may not be empty"
+  assert! \-> (config_error $ &"agent = 1\n{ONE}").contains "`agent` must be a table"
 
 test "the token file is optional, and closed like every table"
-  c = parse (&"[github]\ntoken_file = \"/run/t\"\n#{ONE}") |> .expect "parsed"
-  assert_eq! \-> c.token_file \-> Some (.to_string "/run/t")
-  plain = parse ONE |> .expect "parsed"
+  c = (parse $ &"[github]\ntoken_file = \"/run/t\"\n{ONE}").expect "parsed"
+  assert_eq! \-> c.token_file \-> Some $ "/run/t".to_string ()
+  plain = (parse ONE).expect "parsed"
   assert! \-> plain.token_file.is_none ()
-  assert! \-> config_error (&"[github]\ntoken = \"x\"\n#{ONE}") |> .contains "unknown key `github.token`"
+  assert! \-> (config_error $ &"[github]\ntoken = \"x\"\n{ONE}").contains "unknown key `github.token`"
 
 test "ignored dependencies are a list of names, empty by default"
-  c = parse (&"#{ONE}ignore = [\"voltaic-driver\", \"serde\"]\n") |> .expect "parsed"
-  assert_eq! \-> c.repos[0].ignore \-> .to_vec ([.to_string "voltaic-driver", .to_string "serde"])
-  plain = parse ONE |> .expect "parsed"
+  c = (parse $ &"{ONE}ignore = [\"voltaic-driver\", \"serde\"]\n").expect "parsed"
+  assert_eq! \-> c.repos[0].ignore \-> ["voltaic-driver".to_string (), "serde".to_string ()].to_vec ()
+  plain = (parse ONE).expect "parsed"
   assert! \-> plain.repos[0].ignore.is_empty ()
-  assert! \-> config_error (&"#{ONE}ignore = \"serde\"\n") |> .contains "list of strings"
+  assert! \-> (config_error $ &"{ONE}ignore = \"serde\"\n").contains "list of strings"
 
 test "publishing: off by default, opt-in per repository, only with releases"
-  c = parse (&"#{ONE}publish = true\n") |> .expect "parsed"
+  c = (parse $ &"{ONE}publish = true\n").expect "parsed"
   assert! \-> c.repos[0].publish && c.repos[0].release
-  plain = parse ONE |> .expect "parsed"
+  plain = (parse ONE).expect "parsed"
   assert! \-> !(plain.repos[0].publish)
-  e = config_error (&"#{ONE}release = false\npublish = true\n")
+  e = config_error $ &"{ONE}release = false\npublish = true\n"
   assert! \-> e.contains "o/a: `repo.publish = true` needs `release = true`"
-  assert! \-> config_error (&"#{ONE}publish = 1\n") |> .contains "`repo.publish` must be true or false"
-  assert! \-> parse (&"#{ONE}release = false\npublish = false\n") |> .is_ok
+  assert! \-> (config_error $ &"{ONE}publish = 1\n").contains "`repo.publish` must be true or false"
+  assert! \-> (parse $ &"{ONE}release = false\npublish = false\n").is_ok ()
 
 test "TOML that does not parse names its line"
   e = config_error "[[repo]]\ngithub = \n"
