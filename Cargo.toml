@@ -1,6 +1,6 @@
 [package]
 name = "equilibrium"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 authors = ["Industrial <tom.wieland@gmail.com>"]
 description = "Drive a network of repositories to dependency equilibrium: every dependee on its dependencies' latest release, through issues, pull requests, CI, LLM sessions and cascading releases"
