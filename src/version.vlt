@@ -64,9 +64,41 @@ level_of c =
     | k.0 == "feat" = Minor
     | _             = Patch
 
--- The level of a release of `commits`; None when there is nothing to release.
+-- Whether a commit is worth releasing, when its headline and body say:
+-- equilibrium's own `chore(release)` and anything only `docs`, `ci`,
+-- `style` or `test` is not; a `chore` is when it breaks something, and
+-- otherwise only when it touches a manifest or lock file (None: its files
+-- decide); anything else, conventional or not, is.
+pub worthy : &Commit -> Option bool
+worthy c =
+  breaking = c.body.contains "BREAKING CHANGE" || c.body.contains "BREAKING-CHANGE"
+  (ty, bang) = (kind_of $ &c.headline).unwrap_or ((String::new (), false))
+  release  = c.headline.to_lowercase ().starts_with "chore(release)"
+  | release || ["docs", "ci", "style", "test"].contains (&ty.as_str ()) = Some false
+  | ty == "chore" && !bang && !breaking                                 = None
+  | _                                                                   = Some true
+
+-- Whether a commit is worth releasing (`worthy`), a chore by its files.
+pub release_worthy : &Commit -> bool
+release_worthy c = (worthy c).unwrap_or_else (\-> c.files.iter ().any (\f -> moves_packages f))
+
+-- A manifest or lock file, anywhere in the repository.
+moves_packages : &str -> bool
+moves_packages path =
+  name = (path.rsplit '/').next ().unwrap_or path
+  crate::eco::ROOT_FILES.contains (&name)
+
+-- The commits whose files would decide whether there is anything to release:
+-- the chores, unless another commit is worth releasing on its own.
+pub files_wanted : &[Commit] -> Vec String
+files_wanted commits =
+  | commits.iter ().any (\c -> worthy c == Some true) = Vec::new ()
+  | _                                                 = ((commits.iter ().filter (\c -> (worthy c).is_none ())).map (\c -> c.oid.clone ())).collect ()
+
+-- The level of a release of `commits`, by the ones worth releasing; None
+-- when there is nothing to release.
 pub release_level : &[Commit] -> Option Level
-release_level commits = (commits.iter ().map level_of).max ()
+release_level commits = ((commits.iter ().filter (\c -> release_worthy c)).map level_of).max ()
 
 -- The version after `current` at `level`. The first release is 0.1.0. Below
 -- 1.0.0 the minor is the breaking position, so Major and Minor both move it.
@@ -134,6 +166,7 @@ commit oid headline body = Commit {
   oid = oid.to_string (),
   headline = headline.to_string (),
   body = body.to_string (),
+  files = Vec::new (),
 }
 
 @cfg test
@@ -196,6 +229,45 @@ test "a release's level is the largest of its commits"
   assert_eq! \-> release_level $ &[fix.clone (), feat.clone ()] \-> Some Minor
   assert_eq! \-> release_level $ &[major, fix, feat] \-> Some Major
   assert! \-> Patch < Minor && Minor < Major
+
+@cfg test
+touching : &str -> &[&str] -> Commit
+touching headline files = Commit {
+  files = (files.iter ().map (\f -> f.to_string ())).collect (),
+  ...(commit "o" headline "")
+}
+
+test "what is worth releasing: not release commits, docs, ci, style or tests; a chore by its files"
+  assert_eq! \-> worthy $ &commit "a" "feat: x" "" \-> Some true
+  assert_eq! \-> worthy $ &commit "a" "fix(cli): x" "" \-> Some true
+  assert_eq! \-> worthy $ &commit "a" "refactor: x" "" \-> Some true
+  assert_eq! \-> worthy $ &commit "a" "Merge pull request #3 from a/b" "" \-> Some true
+  assert_eq! \-> worthy $ &commit "a" "random words" "" \-> Some true
+  assert_eq! \-> worthy $ &commit "a" "chore(release): v1.2.0 (#9)" "" \-> Some false
+  assert_eq! \-> worthy $ &commit "a" "docs: x" "" \-> Some false
+  assert_eq! \-> worthy $ &commit "a" "ci: x" "" \-> Some false
+  assert_eq! \-> worthy $ &commit "a" "style(fmt): x" "" \-> Some false
+  assert_eq! \-> worthy $ &commit "a" "test: x" "" \-> Some false
+  assert_eq! \-> worthy $ &commit "a" "chore: x" "" \-> None
+  assert_eq! \-> worthy $ &commit "a" "chore!: drop x" "" \-> Some true
+  assert_eq! \-> worthy $ &commit "a" "chore: x" "BREAKING CHANGE: y" \-> Some true
+  assert! \-> release_worthy $ &touching "chore(deps): bump serde" (&["Cargo.lock"])
+  assert! \-> release_worthy $ &touching "chore(flake): bump" (&["flake.lock"])
+  assert! \-> release_worthy $ &touching "chore: bump a tool" (&["rust/tools/vci/Cargo.toml", "README.md"])
+  assert! \-> !(release_worthy $ &touching "chore: tidy" (&["bin/check"]))
+  assert! \-> !(release_worthy $ &touching "chore(release): v1.2.0" (&["Cargo.toml", "Cargo.lock"]))
+  assert! \-> !(release_worthy $ &commit "a" "chore: files unread" "")
+
+test "a release's level counts only what is worth releasing; a chore's files are wanted only when they decide"
+  docs  = commit "a" "docs!: rewrite the guide" ""
+  chore = commit "b" "chore: bump" ""
+  feat  = commit "c" "feat: x" ""
+  assert_eq! \-> release_level $ &[docs.clone (), chore.clone ()] \-> None
+  assert_eq! \-> release_level $ &[docs.clone (), touching "chore: bump" (&["uv.lock"])] \-> Some Patch
+  assert_eq! \-> release_level $ &[docs.clone (), feat.clone ()] \-> Some Minor
+  assert_eq! \-> files_wanted $ &[docs.clone (), chore.clone ()] \-> ["b".to_string ()].to_vec ()
+  assert! \-> (files_wanted $ &[chore, feat]).is_empty ()
+  assert! \-> (files_wanted $ std::slice::from_ref $ &docs).is_empty ()
 
 test "next versions, below and above 1.0.0"
   assert_eq! \-> next_version None Patch \-> Version::new 0 1 0

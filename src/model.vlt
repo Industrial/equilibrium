@@ -174,12 +174,15 @@ pub data Issue
   pub url    String
   pub body   String
 
--- A commit of the default branch.
+-- A commit of the default branch. `files`: the paths its pull request
+-- changed, read only for a commit whose release-worthiness depends on them
+-- (version.vlt `worthy`), else empty.
 @derive Debug Clone PartialEq Eq
 pub data Commit
   pub oid      String
   pub headline String
   pub body     String
+  pub files    (Vec String)
 
 -- A GitHub release whose tag is a semver version, and the commit it tags.
 @derive Debug Clone PartialEq Eq

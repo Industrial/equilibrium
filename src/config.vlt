@@ -102,7 +102,7 @@ max_lines = 2000
 github = "Industrial/id_effect"
 # Manifests to read besides the ones found by convention.
 manifests = ["crates/id_effect/Cargo.toml"]
-# Released after equilibrium's merged work (default true): a release pull
+# Released after merged work, anyone's (default true): a release pull
 # request moves the manifests to the next version, then equilibrium tags the
 # merge. The repository's own tag workflow makes the GitHub Release and
 # publishes; `publish = true` is refused.

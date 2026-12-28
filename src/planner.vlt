@@ -32,7 +32,9 @@
 --   open, red, owned, attempts spent            NeedsHuman (once), then Handed
 --   open, downstream                            TheirTurn
 --   closed unmerged, same target                Declined (until the next release)
---   merged equilibrium work, unreleased, owned:
+--   unreleased work, owned (release_pending): since the newest release, any
+--   merge worth releasing (version.vlt `worthy`), whoever made it; before a
+--   first release, merged equilibrium work:
 --     manifests name the next version           Tag (the repository's tag
 --                                               workflow makes the Release)
 --     otherwise                                 the release pull request,
@@ -204,11 +206,18 @@ bump_of w e =
 
 -- ------------------------------------------------------------ settled
 
--- Merged equilibrium work on the default branch since the newest release (or
--- in the observed history, before a first release), in a repository
--- equilibrium may release.
+-- Unreleased work in a repository equilibrium may release: since the newest
+-- release, any commit of the default branch worth releasing, whoever merged
+-- it (a person, an agent, equilibrium; not equilibrium's own release commit,
+-- docs, CI, style or tests: version.vlt `worthy`). Before a first release,
+-- as before: merged equilibrium work in the observed history.
 pub release_pending : &Member -> &Snapshot -> bool
-release_pending m s = m.release && can_push s.permission && !s.archived && s.pulls.iter ().any (\p -> merged_in s p)
+release_pending m s = m.release && can_push s.permission && !s.archived && unreleased s
+
+unreleased : &Snapshot -> bool
+unreleased s =
+  | (latest s).is_some () = (release_level $ &s.history).is_some ()
+  | _                     = s.pulls.iter ().any (\p -> merged_in s p)
 
 merged_in : &Snapshot -> &Pull -> bool
 merged_in s p =

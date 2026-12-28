@@ -88,7 +88,7 @@ manifests = ["tools/extra/Cargo.toml"]   # optional: workspaces are discovered; 
 
 [[repo]]
 github  = "Industrial/voltaic"
-release = true             # release PR + tag after equilibrium's merged work (default)
+release = true             # release PR + tag after merged work, anyone's (default)
 
 [[repo]]
 github = "someone/their-app"   # not ours: fork + pull request, wait for them
@@ -104,10 +104,16 @@ split  = ["rust/tools/*"]  # each child directory its own lane (see below)
 
 ### Releases
 
-`release` (default `true`): after equilibrium's own merged work, the
-repository gets its next release, in two steps that are both pull requests
-and merges and tags, never a GitHub Release or an upload (owner decision,
-2026-12-22; Industrial/equilibrium#13):
+`release` (default `true`): once work worth releasing has merged since its
+newest GitHub Release, whoever merged it (a person, an agent or equilibrium),
+the repository gets its next release. Worth releasing is any commit of the
+default branch except equilibrium's own `chore(release)` commits and commits
+whose conventional type is `docs`, `ci`, `style` or `test`; a `chore` counts
+only when it touches a manifest or lock file (by its pull request's files)
+or is marked breaking. A repository that has never released waits, as
+before, for equilibrium's own merged work. The release comes in two steps
+that are both pull requests and merges and tags, never a GitHub Release or
+an upload (owner decision, 2026-12-22; Industrial/equilibrium#13):
 
 1. **The release pull request** on `equilibrium/release`,
    `chore(release): vX.Y.Z`, moves the repository to the next version: the
@@ -122,9 +128,11 @@ and merges and tags, never a GitHub Release or an upload (owner decision,
 
 The repository's own tag-push workflow then makes the GitHub Release and
 publishes. Until that Release is there the repository counts as pending, so
-its dependees wait for it. The next version follows the conventional commits
-since the newest release (`feat` → minor, `!`/`BREAKING CHANGE` → major,
-anything else → patch; below 1.0 the minor is the breaking position). A
+its dependees wait for it. The next version follows the commits worth
+releasing since the newest release, the highest bump among them (`feat` →
+minor, `!`/`BREAKING CHANGE` → major, anything else → patch; below 1.0 the
+minor is the breaking position, so a breaking change and a `feat` both move
+it). A manifest a person moved past the newest release is taken as it is. A
 repository that has never released gets its first tag at the version its
 manifests name. `publish = true` is refused: publishing is the repository's.
 

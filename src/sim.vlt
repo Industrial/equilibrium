@@ -372,6 +372,7 @@ history_of r =
       oid = c.oid.clone (),
       headline = c.headline.clone (),
       body = c.body.clone (),
+      files = Vec::new (),
     })
   out
 
@@ -541,6 +542,28 @@ instance ForgeRead Sim
   pulls_on it r branches =
     sim = it.clone ()
     suspend $ move \-> lifted $ on (&sim) "pulls_on" $ move \st -> pulls_on_in st r branches
+
+  commit_files : &Self -> RepoId -> Vec String -> Effect (Vec (String, Vec String)) EqError HNil
+  commit_files it r oids =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "commit_files" $ move \st -> commit_files_in st r oids
+
+-- The paths each commit changed against the one before it (every commit of
+-- the default branch here stands for its own pull request's squash merge).
+commit_files_in : &mut State -> RepoId -> Vec String -> Result (Vec (String, Vec String)) EqError
+commit_files_in st r oids =
+  i       = (found st $ &r)?
+  commits = st.repos[i].commits.clone ()
+  Ok $ (oids.iter ().map (\o -> (o.clone (), changed_by (&commits) o))).collect ()
+
+changed_by : &[SimCommit] -> &str -> Vec String
+changed_by commits oid =
+  | commits.iter ().position (\c -> c.oid == oid) is Some k =
+    before =
+      | k == 0 = Vec::new ()
+      | _      = commits[k - 1].files.clone ()
+    ((diffed (&before) (&commits[k].files)).into_iter ().map (\c -> c.path)).collect ()
+  | _                                                       = Vec::new ()
 
 -- The pull requests whose head is one of `branches`, in the repository itself,
 -- newest first per branch (as `pullRequests(headRefName:)` answers).

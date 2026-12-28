@@ -36,13 +36,18 @@ import crate::run::Runners
 --   pulls_on  equilibrium's pull requests whose head is one of `branches`
 --             (exact names), newest first per branch, in one query: the
 --             lanes' (lane.vlt). GitHub's `Ref.associatedPullRequests` answers
---             nothing for them, so they are asked for by head name.
+--             nothing for them, so they are asked for by head name;
+--   commit_files  for each of the default branch's commits `oids`, the paths
+--             its pull request changed (none for a commit pushed without
+--             one), in one query: whether a chore is worth releasing
+--             (version.vlt `worthy`).
 pub class ForgeRead
   viewer : &Self -> Effect String EqError HNil
   snapshot : &Self -> RepoId -> Vec String -> Effect Snapshot EqError HNil
   log_tail : &Self -> RepoId -> u64 -> Effect String EqError HNil
   contents : &Self -> RepoId -> Vec String -> Vec String -> Effect Contents EqError HNil
   pulls_on : &Self -> RepoId -> Vec String -> Effect (Vec Pull) EqError HNil
+  commit_files : &Self -> RepoId -> Vec String -> Effect (Vec (String, Vec String)) EqError HNil
 
 -- What `contents` found: each listed directory's subdirectories, and the
 -- files that exist.
