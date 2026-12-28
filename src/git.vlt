@@ -240,6 +240,32 @@ committed l dir message =
       ~crate::error::lifted(checked(&quiet, ran).map(|_| None))
     }
 
+-- `git merge --no-commit` of `rev`, then everything committed as the merge,
+-- conflict markers included (the agent resolves them in a commit of its
+-- own, so the diff guard sees only that): the paths that conflicted. A
+-- merge git refuses outright (no MERGE_HEAD and no conflicts) is Repo; one
+-- with nothing to merge commits nothing.
+merged : Live -> String -> String -> String -> Effect (Vec String) EqError HNil
+merged l dir rev message =
+  r        = l.runner.clone ()
+  mut args = ["-c".to_string (), "user.name={l.name}", "-c".to_string (), "user.email={l.email}"].to_vec ()
+  args.extend (in_tree (&dir) $ &["merge", "--no-ff", "--no-commit", "--no-edit", rev.as_str ()])
+  attempt  = git_cmd args
+  pending  = git_cmd $ in_tree (&dir) $ &["rev-parse", "-q", "--verify", "MERGE_HEAD"]
+  effect!
+    let ran = ~r.0.run(attempt.clone());
+    let unmerged = ~ok_git(r.clone(), in_tree(&dir, &["diff", "--name-only", "--diff-filter=U"]));
+    let conflicts: Vec<String> = unmerged.lines().map(|p| p.to_string()).filter(|p| !p.is_empty()).collect();
+    if ran.code != 0 && conflicts.is_empty() {
+      ~crate::error::lifted(checked(&attempt, ran).map(|_| ()));
+    }
+    let open = ~r.0.run(pending.clone());
+    if open.code == 0 {
+      let _ = ~staged(r.clone(), dir.clone());
+      let _ = ~ok_git(r.clone(), commit_args(&l, &dir, &message));
+    }
+    conflicts
+
 pushed : Live -> String -> RepoId -> String -> Lease -> Effect () EqError HNil
 pushed l dir remote branch lease =
   mut args   = auth_args $ &l.host
@@ -278,6 +304,9 @@ instance Git Live
 
   commit : &Self -> String -> String -> Effect (Option String) EqError HNil
   commit it dir message = committed (it.clone ()) dir message
+
+  merge : &Self -> String -> String -> String -> Effect (Vec String) EqError HNil
+  merge it dir rev message = merged (it.clone ()) dir rev message
 
   push : &Self -> String -> RepoId -> String -> Lease -> Effect () EqError HNil
   push it dir remote branch lease = pushed (it.clone ()) dir remote branch lease
@@ -388,6 +417,35 @@ test "checkout, changes, commit and push under each lease, then discard"
   ok $ g.0.checkout (repo.clone ()) ("eq/update".to_string ()) (dir2.clone ())
   assert_eq! \-> (std::fs::read_to_string "{dir2}/c.txt").expect "fetched" \-> "c\n"
   id_effect::testing::expect_exit_success $ (id_effect::Runtime::global ()).block_on (g.0.discard (dir2.clone ()))
+  remove_quietly $ &root
+
+test "a merge of the default branch is committed with its conflicts marked; what follows is changed against it"
+  (root, l, repo) = world "merge"
+  g    = live $ l.clone ()
+  bare = "{root}/host/o/r.git"
+  -- a pull request's branch changes a.txt; then main changes it too, and adds b.txt
+  sh_in (&root) "cd seed && git checkout -qb pr && echo ours > a.txt && git -c commit.gpgsign=false commit --no-verify -qam ours && git push --no-verify -q ../host/o/r.git pr && git checkout -q main && echo theirs > a.txt && echo b > b.txt && git add . && git -c commit.gpgsign=false commit --no-verify -qm theirs && git push --no-verify -q ../host/o/r.git main"
+  dir = "{root}/work"
+  ok $ g.0.checkout (repo.clone ()) ("pr".to_string ()) (dir.clone ())
+  conflicts = ok $ g.0.merge (dir.clone ()) (sha_of (&bare) "main") ("Merge main".to_string ())
+  assert_eq! \-> conflicts \-> ["a.txt".to_string ()].to_vec ()
+  marked = (std::fs::read_to_string "{dir}/a.txt").expect "a.txt"
+  assert! \-> marked.contains "<<<<<<<" && marked.contains "ours" && marked.contains "theirs"
+  assert_eq! \-> (std::fs::read_to_string "{dir}/b.txt").expect "merged in" \-> "b\n"
+  -- committed as the merge: two parents, nothing left to change
+  parents = (((std::process::Command::new "git").args (["-C", dir.as_str (), "rev-list", "--parents", "-n", "1", "HEAD"].to_vec ())).output ().expect "rev-list").stdout
+  assert_eq! \-> (String::from_utf8_lossy (&parents)).split_whitespace ().count () \-> 3
+  assert! \-> (ok $ g.0.changes (dir.clone ())).is_empty ()
+  (std::fs::write "{dir}/a.txt" "ours and theirs\n").expect "resolve"
+  cs = ok $ g.0.changes (dir.clone ())
+  assert_eq! \-> cs.len () \-> 1
+  assert_eq! \-> cs[0].path \-> "a.txt"
+  -- merged again: nothing to merge, nothing committed
+  head = ok $ g.0.commit (dir.clone ()) ("resolve".to_string ())
+  assert_eq! \-> ok $ g.0.merge (dir.clone ()) (sha_of (&bare) "main") ("Merge main".to_string ()) \-> (Vec::new () : Vec String)
+  now = (((std::process::Command::new "git").args (["-C", dir.as_str (), "rev-parse", "HEAD"].to_vec ())).output ().expect "rev-parse").stdout
+  assert_eq! \-> Some $ (String::from_utf8_lossy (&now)).trim ().to_string () \-> head
+  id_effect::testing::expect_exit_success $ (id_effect::Runtime::global ()).block_on (g.0.discard (dir.clone ()))
   remove_quietly $ &root
 
 test "a corrupt mirror is cloned again"

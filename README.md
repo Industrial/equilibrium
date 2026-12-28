@@ -166,6 +166,21 @@ what it changed by then goes through the same guard and is pushed as
 unfinished, so the next attempt starts from it rather than from scratch. A
 session that fails any other way keeps nothing.
 
+A pull request the default branch moved under can stop merging: GitHub
+reports it `CONFLICTING`, runs no checks on it and auto-merge cannot merge
+it. equilibrium reads `mergeable` for each of its pull requests. Conflicting
+and with no agent work on it (the marker's `attempt=0`), the branch is built
+again from the default branch, as for a new target. With agent work on it,
+which a rebuild would throw away, the next attempt starts by merging the
+default branch's head into the work tree; equilibrium commits that merge as
+it came out, conflict markers included, and the brief names the conflicted
+files and asks the session to resolve them, keeping both sides (the diff guard
+then judges only the resolution). A merge without conflicts is pushed with no
+session. Once attempts run out, the pull request gets `equilibrium:needs-human`
+and a comment that it conflicts with the default branch. While GitHub is
+still working out whether a pull request merges (`UNKNOWN`), equilibrium
+waits for the next pass.
+
 The agent CLI should run with a configuration of its own, not the operator's
 interactive one. For Claude Code, for example:
 

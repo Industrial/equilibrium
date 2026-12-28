@@ -121,13 +121,17 @@ pub data Opened
 --   fork          the viewer's fork of the repository exists: its id;
 --   ensure_tag    an annotated tag at `commit` (tag, commit, message); one
 --                 there already at that commit is success, at another a
---                 Conflict (a tag is never moved).
+--                 Conflict (a tag is never moved);
+--   comment       a comment on the issue or pull request: the one write that
+--                 is not an ensure, made once, last, when a pull request is
+--                 handed to a human (its label and marker are set by then).
 pub class ForgeWrite
   ensure_label : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
   ensure_issue : &Self -> RepoId -> Option u64 -> String -> String -> Effect Issue EqError HNil
   ensure_pull : &Self -> RepoId -> PullDraft -> Effect Opened EqError HNil
   add_labels : &Self -> RepoId -> u64 -> Vec String -> Effect () EqError HNil
   edit_body : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
+  comment : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
   arm_merge : &Self -> RepoId -> String -> Effect () EqError HNil
   fork : &Self -> RepoId -> Effect RepoId EqError HNil
   ensure_tag : &Self -> RepoId -> String -> String -> String -> Effect () EqError HNil
@@ -161,6 +165,11 @@ pub data Change
 --   changes   what is changed in the work tree, untracked files included;
 --   commit    everything in the work tree as one commit (message): its sha,
 --             or None when nothing changed;
+--   merge     `rev` (a commit the mirror has) merged into the work tree and
+--             committed as the merge (message), conflicts included, their
+--             markers left in the files: the paths that conflicted (none: it
+--             merged cleanly). What is changed after it is changed against
+--             the merge;
 --   push      HEAD of the work tree to `branch` of `remote` under the lease;
 --             a lost lease is `Conflict`;
 --   discard   the work tree is gone (never fails: a finalizer).
@@ -168,6 +177,7 @@ pub class Git
   checkout : &Self -> RepoId -> String -> String -> Effect () EqError HNil
   changes : &Self -> String -> Effect (Vec Change) EqError HNil
   commit : &Self -> String -> String -> Effect (Option String) EqError HNil
+  merge : &Self -> String -> String -> String -> Effect (Vec String) EqError HNil
   push : &Self -> String -> RepoId -> String -> Lease -> Effect () EqError HNil
   discard : &Self -> String -> Effect () Never HNil
 

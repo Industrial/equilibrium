@@ -99,6 +99,7 @@ note_text n =
   | n is Note::TheirTurn { repo, pull } = "{shown repo}#{pull}: with its maintainers"
   | n is Note::Declined { repo, pull } = "{shown repo}#{pull}: declined; waits for the next release"
   | n is Note::Handed { repo, pull } = "{shown repo}#{pull}: with a human"
+  | n is Note::MergeUnknown { repo, pull } = "{shown repo}#{pull}: GitHub has not worked out yet whether it merges; next pass"
   | n is Note::Queued { repo, pull, position } = "{shown repo}#{pull}: queued for an agent ({ordinal $ *position})"
   | n is Note::Cycle { path } = "cycle: {cycle_text path}"
   | n is Note::Unpinned { repo, dep, why } = "{shown repo}: {dep}: {why}"
@@ -121,10 +122,16 @@ pub action_text : &Action -> String
 action_text a =
   | a is Action::Update { repo, lane, target, fork, pull, .. } = "{shown repo}{lane_text lane}: {update_verb (*fork) (pull.is_some ())} {bumps_text target}"
   | a is Action::ArmMerge { repo, pull } = "{shown repo}#{pull.number}: arm auto-merge"
-  | a is Action::Fix { repo, pull, attempt, .. } = "{shown repo}#{pull.number}: agent attempt {attempt}"
+  | a is Action::Fix { repo, pull, attempt, merge, .. } = "{shown repo}#{pull.number}: agent attempt {attempt}{merge_text merge}"
   | a is Action::NeedsHuman { repo, pull, why } = "{shown repo}#{pull.number}: hand to a human ({why})"
   | a is Action::PrepareRelease { repo, previous, version, pull, .. } = "{shown repo}: {release_verb (pull.is_some ())} v{previous} → v{version}"
   | a is Action::Tag { repo, tag, commit, .. } = "{shown repo}: tag {tag} at {crate::version::short commit} (its own workflow releases it)"
+
+-- An attempt on a conflicting pull request (#21) says what it merges first.
+merge_text : &Option String -> String
+merge_text merge =
+  | merge is Some base = ", merging the default branch ({crate::version::short base}) to resolve conflicts"
+  | merge is None      = String::new ()
 
 -- A lane (lane.vlt) after the repository's name: ` [rust/tools/vci]`.
 lane_text : &str -> String

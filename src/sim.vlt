@@ -15,6 +15,12 @@
 --                 merge (squash), downstream maintainers merge green ones
 --                 when `maintainers_merge` is set; a pull request already
 --                 green cannot be armed (GitHub calls it clean);
+--   conflicts     a pull request whose head and the default branch both
+--                 changed one file since the head forked, differently, is
+--                 CONFLICTING (by file, where GitHub goes by line): no CI
+--                 runs on it and it never merges, until a push merges the
+--                 default branch in or rebuilds it; `set_unknown` makes
+--                 GitHub still be working that out;
 --   faults        `fault op n`: the next n calls of `op` fail transiently;
 --                 `limit op secs`: the next call of `op` is rate limited.
 --
@@ -28,7 +34,7 @@ import semver::Version
 import crate::caps::{Change, ForgeRead, ForgeReader, ForgeWrite, ForgeWriter, Git, GitTool, Lease, Opened, PullDraft, Registry, RegistryTool}
 import crate::error::{EqError, lifted}
 import crate::marker::BRANCH
-import crate::model::{Check, Ci, Commit, Issue, Permission, Pull, PullState, Release, RepoId, Snapshot, parse_repo_id, repo_id, shown}
+import crate::model::{Check, Ci, Commit, Issue, Mergeable, Permission, Pull, PullState, Release, RepoId, Snapshot, parse_repo_id, repo_id, shown}
 
 @derive Debug Clone PartialEq Eq
 pub data SimCommit
@@ -75,13 +81,18 @@ pub data SimRepo
   pub labels         (Vec String)
   pub next_number    u64
   pub red            u32
+  pub unknown        bool
 
+-- A work tree: `commit` the newest commit made in it, `fork` the default
+-- branch's files it was last merged with (`merge`), which a push records as
+-- the pushed head's fork point.
 @derive Debug Clone PartialEq Eq
 pub data Worktree
   pub dir    String
   pub repo   RepoId
   pub base   SimCommit
   pub commit (Option SimCommit)
+  pub fork   (Option (Vec (String, String)))
 
 @derive Debug Clone PartialEq Eq Default
 pub data State
@@ -160,6 +171,7 @@ add_repo sim name permission files =
     labels = Vec::new (),
     next_number = 1,
     red = 0,
+    unknown = false,
   })
   ()
 
@@ -208,6 +220,15 @@ set_red sim name n =
   mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
   | repo_index (&g) (&id_of name) is Some i =
     g.repos[i].red := n
+  ()
+
+-- Whether GitHub is still working out if the repository's pull requests
+-- merge (`mergeable` UNKNOWN).
+pub set_unknown : &Sim -> &str -> bool -> ()
+set_unknown sim name on =
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  | repo_index (&g) (&id_of name) is Some i =
+    g.repos[i].unknown := on
   ()
 
 -- A maintainer closes the repository's newest open pull request unmerged.
@@ -394,7 +415,65 @@ pull_of st r p =
     auto_merge = p.auto_merge,
     labels = p.labels.clone (),
     merge_commit = p.merge_commit.clone (),
+    mergeable = mergeable_of st r p,
   }
+
+mergeable_of : &State -> &SimRepo -> &SimPull -> Mergeable
+mergeable_of st r p =
+  | p.state != PullState::Open = Mergeable::Merges
+  | r.unknown                  = Mergeable::Unknown
+  | conflicting st r p         = Mergeable::Conflicting
+  | _                          = Mergeable::Merges
+
+-- Whether an open pull request's head and the default branch both changed a
+-- file since the head forked, each differently. A head whose fork point is
+-- unknown (a human's push) merges.
+conflicting : &State -> &SimRepo -> &SimPull -> bool
+conflicting st r p =
+  sha  = (head_branch_oid st p).unwrap_or_default ()
+  fork = (st.forks.iter ().find (\f -> f.0 == sha)).map (\f -> f.1.clone ())
+  head = (head_files st p).unwrap_or_default ()
+  now  = (r.commits.last ().map (\c -> c.files.clone ())).unwrap_or_default ()
+  | fork is Some base = !((three_way (&base) (&head) (&now)).1.is_empty ())
+  | fork is None      = false
+
+-- The text of `path` in a file set.
+text_in : &[(String, String)] -> &str -> Option String
+text_in files path = (files.iter ().find (\f -> f.0 == path)).map (\f -> f.1.clone ())
+
+-- A three-way merge by file of `ours` and `theirs`, which forked from
+-- `base`: the merged files, and the paths both changed differently (written
+-- with conflict markers, ours first).
+pub three_way : &[(String, String)] -> &[(String, String)] -> &[(String, String)] -> (Vec (String, String), Vec String)
+three_way base ours theirs =
+  mut paths = (((base.iter ().chain (ours.iter ())).chain (theirs.iter ())).map (\f -> f.0.clone ())).collect () : Vec String
+  paths.sort ()
+  paths.dedup ()
+  mut out       = Vec::new () : Vec (String, String)
+  mut conflicts = Vec::new () : Vec String
+  mut it = paths.into_iter ()
+  loop
+    Some path = it.next () else break
+    (b, o, t) = (text_in base (&path), text_in ours (&path), text_in theirs (&path))
+    kept =
+      | o == t = o
+      | o == b = t
+      | t == b = o
+      | _      =
+        conflicts.push (path.clone ())
+        Some $ conflicted (&o.unwrap_or_default ()) $ &t.unwrap_or_default ()
+    | kept is Some text = out.push (path, text)
+  (out, conflicts)
+
+-- A conflicted file as git writes it: ours, then theirs, between markers.
+pub conflicted : &str -> &str -> String
+conflicted ours theirs = "<<<<<<< HEAD\n{ours}=======\n{theirs}>>>>>>> theirs\n"
+
+-- A conflicted file resolved by keeping our side.
+pub ours_of : &str -> String
+ours_of text =
+  | text.strip_prefix "<<<<<<< HEAD\n" is Some rest = ((rest.split_once "=======\n").map (\p -> p.0.to_string ())).unwrap_or (text.to_string ())
+  | _                                              = text.to_string ()
 
 node_of : &RepoId -> u64 -> String
 node_of r n = "PR_{r.owner}_{r.name}_{n}"
@@ -617,6 +696,12 @@ body_in st r n body =
   logged st "body {shown (&r)} #{n}"
   Ok ()
 
+comment_in : &mut State -> RepoId -> u64 -> String -> Result () EqError
+comment_in st r n body =
+  (found st $ &r)?
+  logged st "comment {shown (&r)} #{n} {body}"
+  Ok ()
+
 -- Every repository of the sim requires its checks, as GitHub does it: a pull
 -- request whose head is green already is CLEAN, and GitHub refuses to arm
 -- it. The live forge takes that refusal as success and leaves the pull
@@ -711,6 +796,11 @@ instance ForgeWrite Sim
     sim = it.clone ()
     suspend $ move \-> lifted $ on (&sim) "edit_body" $ move \st -> body_in st r n body
 
+  comment : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
+  comment it r n body =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "comment" $ move \st -> comment_in st r n body
+
   arm_merge : &Self -> RepoId -> String -> Effect () EqError HNil
   arm_merge it r node =
     sim = it.clone ()
@@ -793,18 +883,49 @@ checkout_in st r rev dir =
     repo = r,
     base,
     commit = None,
+    fork = None,
   })
   Ok ()
 
 worktree_at : &State -> &str -> Result usize EqError
 worktree_at st dir = (st.worktrees.iter ().position (\w -> w.dir == dir)).ok_or_else (\-> EqError::Command "git: {dir} is not a work tree")
 
+-- The work tree's HEAD: its newest commit, else what it was checked out at.
+head_in : &Worktree -> SimCommit
+head_in w = w.commit.clone ().unwrap_or (w.base.clone ())
+
+-- Against HEAD, as `git diff --cached HEAD`: after a merge, the merge.
 changes_in : &mut State -> String -> Result (Vec Change) EqError
 changes_in st dir =
   k    = (worktree_at st $ &dir)?
   now  = ((files_in $ &dir).map_err (\e -> EqError::Command e))?
-  base = st.worktrees[k].base.files.clone ()
+  base = (head_in $ &st.worktrees[k]).files
   Ok $ diffed (&base) $ &now
+
+-- `rev` merged into the work tree by file (`three_way`, against the head's
+-- fork point) and committed, conflict markers included; the work tree now
+-- forks from `rev`'s files.
+merge_in : &mut State -> String -> String -> String -> Result (Vec String) EqError
+merge_in st dir rev message =
+  k      = (worktree_at st $ &dir)?
+  r      = st.worktrees[k].repo.clone ()
+  i      = (found st $ &r)?
+  theirs = ((resolved (&st.repos[i]) $ &rev).ok_or_else (\-> EqError::Repo "git: no commit {rev} in {shown (&r)}"))?
+  ours   = ((files_in $ &dir).map_err (\e -> EqError::Command e))?
+  head   = head_in $ &st.worktrees[k]
+  base   = ((st.worktrees[k].fork.clone ()).or ((st.forks.iter ().find (\f -> f.0 == head.oid)).map (\f -> f.1.clone ()))).unwrap_or (theirs.files.clone ())
+  (files, conflicts) = three_way (&base) (&ours) $ &theirs.files
+  (std::fs::remove_dir_all $ &dir).ok ()
+  ((write_files (&dir) (&files)).map_err (\e -> EqError::Command "git merge: {e}"))?
+  oid = fresh_oid st
+  st.worktrees[k].commit := Some (SimCommit {
+    oid,
+    headline = (message.lines ().next ().unwrap_or "").to_string (),
+    body = message,
+    files,
+  })
+  st.worktrees[k].fork := Some theirs.files
+  Ok conflicts
 
 diffed : &[(String, String)] -> &[(String, String)] -> Vec Change
 diffed base now =
@@ -856,10 +977,11 @@ push_in st dir remote branch lease =
   (leased (&lease) (&current) (&remote) $ &branch)?
   st.repos[i].branches.retain (\b -> b.0 != branch)
   st.repos[i].branches.push (branch.clone (), head.clone ())
-  -- Where the pushed head forked from the default branch: the work tree's
-  -- base, or (a fix on a pushed head) that head's own fork point.
+  -- Where the pushed head forked from the default branch: what the work
+  -- tree merged last, else its base, or (a fix on a pushed head) that head's
+  -- own fork point.
   base = st.worktrees[k].base.clone ()
-  fork = ((st.forks.iter ().find (\f -> f.0 == base.oid)).map (\f -> f.1.clone ())).unwrap_or (base.files.clone ())
+  fork = (st.worktrees[k].fork.clone ()).unwrap_or (((st.forks.iter ().find (\f -> f.0 == base.oid)).map (\f -> f.1.clone ())).unwrap_or (base.files.clone ()))
   st.forks.push (head.oid.clone (), fork)
   logged st "push {shown (&remote)} {branch} {head.oid}"
   Ok ()
@@ -894,6 +1016,11 @@ instance Git Sim
   commit it dir message =
     sim = it.clone ()
     suspend $ move \-> lifted $ on (&sim) "commit" $ move \st -> commit_in st dir message
+
+  merge : &Self -> String -> String -> String -> Effect (Vec String) EqError HNil
+  merge it dir rev message =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "merge" $ move \st -> merge_in st dir rev message
 
   push : &Self -> String -> RepoId -> String -> Lease -> Effect () EqError HNil
   push it dir remote branch lease =
@@ -936,7 +1063,9 @@ ticked st i =
   mut it = (0..m).into_iter ()
   loop
     Some k = it.next () else break
-    | st.repos[i].pulls[k].state == PullState::Open =
+    -- GitHub runs no pull_request checks on a conflicting pull request, and
+    -- auto-merge cannot merge it.
+    | st.repos[i].pulls[k].state == PullState::Open && !(conflicting st (&st.repos[i]) (&st.repos[i].pulls[k])) =
       ran_ci st i k
       maybe_merged st i k
   ()

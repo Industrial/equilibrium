@@ -14,6 +14,12 @@
 --   behind, a dependency unsettled              Waiting
 --   behind, no pull request                     Update (fork: downstream)
 --   open pull request, target changed           Update (rewrite, attempts reset)
+--   open, owned, conflicts with the default branch (#21; before CI, which
+--   GitHub does not run on a conflicting pull request):
+--     no agent work on it (attempt=0)           Update (rebuilt from it)
+--     agent work, attempts left                 Fix (merge it, resolve)
+--     attempts spent                            NeedsHuman (once), then Handed
+--   open, owned, GitHub not sure yet it merges  MergeUnknown (next pass)
 --   open, CI running / armed                    CiRunning
 --   open, green or unchecked, owned, unarmed    ArmMerge (the fallback)
 --
@@ -37,7 +43,7 @@ import crate::eco::{Package, deps_of, normalise, packages_of}
 import crate::graph::{Graph, blocked, build, cycles, dependencies_of, in_cycle, waves}
 import crate::lane::{branch_of, lane_of}
 import crate::marker::{fnv, parse, target_of}
-import crate::model::{Action, Bump, Ci, Dep, Edge, Note, Plan, Pull, PullState, RepoId, Snapshot, Source, Target, World, can_push, lane_head, latest, newest_pull_on, package_key, snapshot_of}
+import crate::model::{Action, Bump, Ci, Dep, Edge, Mergeable, Note, Plan, Pull, PullState, RepoId, Snapshot, Source, Target, World, can_push, lane_head, latest, newest_pull_on, package_key, snapshot_of}
 import crate::release::{RELEASE_BRANCH, next_release, root_version}
 import crate::version::{Level, notes_of, release_level, tag_of}
 
@@ -362,8 +368,9 @@ release_pull st s v previous =
   | newest_pull_on s RELEASE_BRANCH is Some p =
     same = same_target (&p) $ &t
     | p.state is PullState::Open   =
-      | same = on_open s st t p
-      | _    = act $ prepared s v previous t $ Some p
+      rebuild = prepared s v previous (t.clone ()) $ Some (p.clone ())
+      | same = on_open s st t p rebuild
+      | _    = act rebuild
     | p.state is PullState::Closed =
       | same = note (Note::Declined {
         repo = s.repo.clone (),
@@ -413,6 +420,7 @@ on_red s st t p =
     repo = s.repo.clone (),
     target = t,
     attempt = m.attempt + 1,
+    merge = None,
     pull = p,
   })
   | _                           = act (Action::NeedsHuman {
@@ -421,20 +429,53 @@ on_red s st t p =
     pull = p,
   })
 
--- An open pull request already on the current target.
-on_open : &Snapshot -> &Settings -> Target -> Pull -> (Vec Action, Vec Note)
-on_open s st t p =
+-- An open pull request on the current target that conflicts with the default
+-- branch (#21). GitHub runs no checks on it, so its CI state is stale, and
+-- auto-merge cannot merge it. With no agent work on it, it is built again
+-- from the default branch (`rebuild`, as for a new target); with agent work,
+-- which a rebuild would throw away, an agent attempt merges the default
+-- branch's head and resolves the conflicts; attempts spent, a human.
+on_conflict : &Snapshot -> &Settings -> Target -> Pull -> Action -> (Vec Action, Vec Note)
+on_conflict s st t p rebuild =
+  m = (parse $ &p.body).unwrap_or_default ()
+  | m.human                     = note (Note::Handed {
+    repo = s.repo.clone (),
+    pull = p.number,
+  })
+  | m.attempt == 0              = act rebuild
+  | m.attempt < st.max_attempts = act (Action::Fix {
+    repo = s.repo.clone (),
+    target = t,
+    attempt = m.attempt + 1,
+    merge = Some $ s.head.clone (),
+    pull = p,
+  })
+  | _                           = act (Action::NeedsHuman {
+    repo = s.repo.clone (),
+    why = "it conflicts with {s.default_branch} after {m.attempt} agent attempt(s); merge {s.default_branch} into it and resolve the conflicts",
+    pull = p,
+  })
+
+-- An open pull request already on the current target. `rebuild` moves it
+-- afresh from the default branch's head.
+on_open : &Snapshot -> &Settings -> Target -> Pull -> Action -> (Vec Action, Vec Note)
+on_open s st t p rebuild =
   | !(can_push s.permission) = note (Note::TheirTurn {
     repo = s.repo.clone (),
     pull = p.number,
   })
   | _                        =
-    | p.ci is Ci::Failing = on_red s st t p
-    | p.ci is Ci::Running = note (Note::CiRunning {
+    | p.mergeable is Mergeable::Conflicting = on_conflict s st t p rebuild
+    | p.mergeable is Mergeable::Unknown     = note (Note::MergeUnknown {
       repo = s.repo.clone (),
       pull = p.number,
     })
-    | _                   = on_green s p
+    | p.ci is Ci::Failing                   = on_red s st t p
+    | p.ci is Ci::Running                   = note (Note::CiRunning {
+      repo = s.repo.clone (),
+      pull = p.number,
+    })
+    | _                                     = on_green s p
 
 on_green : &Snapshot -> Pull -> (Vec Action, Vec Note)
 on_green s p =
@@ -465,8 +506,9 @@ by_state s st lane t p =
 
 open_pull : &Snapshot -> &Settings -> &str -> Target -> Pull -> bool -> (Vec Action, Vec Note)
 open_pull s st lane t p same =
-  | same = on_open s st t p
-  | _    = act $ update s lane t $ Some p
+  rebuild = update s lane (t.clone ()) $ Some (p.clone ())
+  | same = on_open s st t p rebuild
+  | _    = act rebuild
 
 closed_pull : &Snapshot -> &str -> Target -> Pull -> bool -> (Vec Action, Vec Note)
 closed_pull s lane t p same =
@@ -671,6 +713,7 @@ pull_numbered n = Pull {
   auto_merge = false,
   labels = Vec::new (),
   merge_commit = None,
+  mergeable = crate::model::Mergeable::Merges,
 }
 
 @cfg test
@@ -679,6 +722,7 @@ fix_of name n attempt = Action::Fix {
   repo = crate::model::repo_id "o" name,
   pull = pull_numbered n,
   target = crate::marker::target_of $ Vec::new (),
+  merge = None,
   attempt,
 }
 

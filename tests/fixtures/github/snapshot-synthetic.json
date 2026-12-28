@@ -16,14 +16,14 @@
  {"tagName":"1.1.0","isDraft":false,"isPrerelease":false,"tagCommit":{"oid":"c1"}}]},
 "branch":{"target":{"oid":"b1"}},
 "pullRequests":{"nodes":[
- {"number":7,"id":"PR_7","url":"https://github.com/o/r/pull/7","state":"OPEN","body":"bump\n<!-- equilibrium:target=abc attempt=1 -->","headRepositoryOwner":{"login":"Someone"},"headRefOid":"h7","autoMergeRequest":{"enabledAt":"2026-12-01T00:00:00Z"},"labels":{"nodes":[{"name":"equilibrium"}]},"mergeCommit":null,
+ {"number":7,"id":"PR_7","url":"https://github.com/o/r/pull/7","state":"OPEN","body":"bump\n<!-- equilibrium:target=abc attempt=1 -->","headRepositoryOwner":{"login":"Someone"},"headRefOid":"h7","autoMergeRequest":{"enabledAt":"2026-12-01T00:00:00Z"},"labels":{"nodes":[{"name":"equilibrium"}]},"mergeCommit":null,"mergeable":"CONFLICTING",
   "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE","contexts":{"nodes":[
    {"__typename":"CheckRun","name":"test","conclusion":"FAILURE","detailsUrl":"https://ci/test","databaseId":42},
    {"__typename":"CheckRun","name":"lint","conclusion":"SUCCESS","detailsUrl":"https://ci/lint","databaseId":43},
    {"__typename":"CheckRun","name":"slow","conclusion":null,"detailsUrl":"https://ci/slow","databaseId":44},
    {"__typename":"StatusContext","context":"ci/legacy","state":"ERROR","targetUrl":"https://legacy"},
    {"__typename":"StatusContext","context":"ci/ok","state":"SUCCESS","targetUrl":"https://ok"}]}}}}]}},
- {"number":5,"id":"PR_5","url":"https://github.com/o/r/pull/5","state":"MERGED","body":"","headRepositoryOwner":{"login":"o"},"headRefOid":"h5","autoMergeRequest":null,"labels":{"nodes":[]},"mergeCommit":{"oid":"m1"},
+ {"number":5,"id":"PR_5","url":"https://github.com/o/r/pull/5","state":"MERGED","body":"","headRepositoryOwner":{"login":"o"},"headRefOid":"h5","autoMergeRequest":null,"labels":{"nodes":[]},"mergeCommit":{"oid":"m1"},"mergeable":"MERGEABLE",
   "commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS","contexts":{"nodes":[]}}}}]}},
  {"number":4,"id":"PR_4","url":"https://github.com/o/r/pull/4","state":"CLOSED","body":"","headRepositoryOwner":null,"headRefOid":"h4","autoMergeRequest":null,"labels":{"nodes":[]},"mergeCommit":null,
   "commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}}]},
