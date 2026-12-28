@@ -79,6 +79,38 @@ decode_pulls repo branches body =
     pulls.extend ((nodes_at r (&ptr)).iter ().map (\n -> pull_of n))
   Ok pulls
 
+-- The pull requests a commit came from, at most this many files each: a
+-- manifest past the first hundred files of a pull request goes unseen.
+pub const FILES_PER_PULL : usize = 100
+
+-- One query: for each of `oids` (`c0`, `c1`, …), the files its pull request
+-- changed (GitHub does not list a commit's own files in GraphQL).
+pub commit_files_query : &[String] -> String
+commit_files_query oids =
+  mut fields = String::new ()
+  mut it = (oids.iter ().enumerate ()).into_iter ()
+  loop
+    Some e = it.next () else break
+    (i, oid) = e
+    field = "c{i}: object(oid: {quoted oid}) {{ ... on Commit {{ associatedPullRequests(first: 1) {{ nodes {{ files(first: {FILES_PER_PULL}) {{ nodes {{ path }} }} }} }} }} }} "
+    fields.push_str (&field)
+  "query($owner: String!, $name: String!) {{ rateLimit {{ cost remaining }} repository(owner: $owner, name: $name) {{ {fields}}} }}"
+
+-- What `commit_files_query` found: each commit with its pull request's files.
+pub decode_commit_files : &RepoId -> &[String] -> &str -> Result (Vec (String, Vec String)) EqError
+decode_commit_files repo oids body =
+  doc     = (json_of body)?
+  r       = (((doc.pointer "/data/repository").filter (\x -> !(x.is_null ()))).ok_or (Repo "{shown repo}: no such repository"))?
+  mut out = Vec::new ()
+  mut it = (oids.iter ().enumerate ()).into_iter ()
+  loop
+    Some e = it.next () else break
+    (i, oid) = e
+    ptr   = "/c{i}/associatedPullRequests/nodes/0/files/nodes"
+    paths = ((nodes_at r (&ptr)).iter ().map (\n -> text_of n "path")).collect () : Vec String
+    out.push (oid.clone (), paths)
+  Ok out
+
 -- The paths a snapshot reads: the root files, then `paths`, each once.
 pub snapshot_paths : &[String] -> Vec String
 snapshot_paths paths =
@@ -382,11 +414,13 @@ commit_of n =
       oid,
       headline = "{start}{parts.0}",
       body = tail.to_string (),
+      files = Vec::new (),
     }
   | _                                          = Commit {
     oid,
     headline = head,
     body,
+    files = Vec::new (),
   }
 
 -- The default branch, newest first, back to `stop` (exclusive).
@@ -974,3 +1008,12 @@ test "versions of tags, and logs without escape sequences"
   assert_eq! \-> version_of_tag "v2.0.0-rc.1" \-> None
   assert_eq! \-> version_of_tag "nightly" \-> None
   assert_eq! \-> plain "\x1b[36;1mrun\x1b[0m ok\x1b(B!" \-> "run ok!"
+
+test "a commit's files come from its pull request, one aliased object per commit"
+  oids  = ["abc".to_string (), "def".to_string ()].to_vec ()
+  query = commit_files_query $ &oids
+  assert! \-> query.contains "c0: object(oid: \"abc\") {{ ... on Commit {{ associatedPullRequests(first: 1) {{ nodes {{ files(first: 100) {{ nodes {{ path }} }} }} }} }} }}"
+  assert! \-> query.contains "c1: object(oid: \"def\")"
+  body  = "{{\"data\":{{\"repository\":{{\"c0\":{{\"associatedPullRequests\":{{\"nodes\":[{{\"files\":{{\"nodes\":[{{\"path\":\"Cargo.lock\"}},{{\"path\":\"src/a.rs\"}}]}}}}]}}}},\"c1\":{{\"associatedPullRequests\":{{\"nodes\":[]}}}}}}}}}}"
+  found = (decode_commit_files (&crate::model::repo_id "o" "r") (&oids) body).expect "decoded"
+  assert_eq! \-> found \-> [("abc".to_string (), ["Cargo.lock".to_string (), "src/a.rs".to_string ()].to_vec ()), ("def".to_string (), Vec::new ())].to_vec ()

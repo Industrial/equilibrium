@@ -197,6 +197,13 @@ pulls_on_live l repo branches =
   query = crate::github::pulls_query $ &branches
   args  = graphql (&query) $ [field "owner" (&repo.owner), field "name" $ &repo.name].to_vec ()
   (call l args).flat_map (move \body -> lifted $ crate::github::decode_pulls (&repo) (&branches) (&body))
+
+-- The files each of `oids` changed, by its pull request (one query).
+commit_files_live : &Live -> RepoId -> Vec String -> Effect (Vec (String, Vec String)) EqError HNil
+commit_files_live l repo oids =
+  query = crate::github::commit_files_query $ &oids
+  args  = graphql (&query) $ [field "owner" (&repo.owner), field "name" $ &repo.name].to_vec ()
+  (call l args).flat_map (move \body -> lifted $ crate::github::decode_commit_files (&repo) (&oids) (&body))
 instance ForgeRead Live
   contents : &Self -> RepoId -> Vec String -> Vec String -> Effect crate::caps::Contents EqError HNil
   contents it repo dirs files = contents_live it repo dirs files
@@ -212,6 +219,9 @@ instance ForgeRead Live
 
   pulls_on : &Self -> RepoId -> Vec String -> Effect (Vec Pull) EqError HNil
   pulls_on it repo branches = pulls_on_live it repo branches
+
+  commit_files : &Self -> RepoId -> Vec String -> Effect (Vec (String, Vec String)) EqError HNil
+  commit_files it repo oids = commit_files_live it repo oids
 
 pub reader : Live -> ForgeReader
 reader l = ForgeReader $ Arc::new l

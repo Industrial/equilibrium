@@ -1186,6 +1186,102 @@ test "a red release pull request gets agent attempts, then a human, once"
   assert_eq! \-> ((log_of $ &sim).iter ().filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human")).count () \-> 1
   assert_eq! \-> logged (&sim) "tag o/mid" \-> 0
 
+-- ------------------------------------------------------------ releasing everyone's merges
+
+-- o/tool alone, its manifest at `version` and released as v`version`.
+@cfg test
+solo : &str -> Sim
+solo version =
+  sim = new "me"
+  add_repo (&sim) "o/tool" Permission::Admin ([("Cargo.toml".to_string (), "[package]\nname = \"tool\"\nversion = \"{version}\"\n")].to_vec ())
+  add_release (&sim) "o/tool" (&"v{version}")
+  sim
+
+-- A commit on o/tool's default branch changing one file, as a merge by a
+-- person or an agent (not equilibrium).
+@cfg test
+merged_by_hand : &Sim -> &str -> &str -> ()
+merged_by_hand sim headline path =
+  add_commit sim "o/tool" headline ([(path.to_string (), "{headline}\n")].to_vec ())
+  ()
+
+-- The version a plan's release pull request moves to.
+@cfg test
+prepared_version : &Plan -> Option semver::Version
+prepared_version p = p.actions.iter ().find_map (\a -> version_of_prepare a)
+
+@cfg test
+version_of_prepare : &Action -> Option semver::Version
+version_of_prepare a =
+  | a is Action::PrepareRelease { version, .. } = Some $ version.clone ()
+  | _                                           = None
+
+-- The release pull request the first pass over o/tool plans.
+@cfg test
+first_release : &Sim -> &str -> Option semver::Version
+first_release sim name = prepared_version $ &pass_and_tick sim (&setup (&["o/tool"]) name)
+
+test "a person's feat merge is released: a release pull request on the next pass, at the next minor, and no more"
+  sim = solo "0.3.1"
+  s   = setup (&["o/tool"]) "human-feat"
+  merged_by_hand (&sim) "feat: a command of a person's (#14)" "src/main.rs"
+  p = pass_and_tick (&sim) $ &s
+  assert_eq! \-> prepared_version (&p) \-> Some $ semver::Version::new 0 4 0
+  converge (&sim) (&s) 10
+  assert_eq! \-> logged (&sim) "tag o/tool v0.4.0 " \-> 1
+  assert_eq! \-> logged (&sim) "release o/tool v0.4.0" \-> 1
+  assert! \-> (head_file (&sim) "o/tool" "Cargo.toml").unwrap_or_default ().contains "version = \"0.4.0\""
+  -- the release commit itself starts no release: the network is at rest
+  quiet = pass_and_tick (&sim) $ &s
+  assert! \-> quiet.actions.is_empty ()
+
+test "merges that are only docs, ci, style, tests or chores off the manifests are not released"
+  sim = solo "1.2.0"
+  merged_by_hand (&sim) "docs: explain the flags (#15)" "README.md"
+  merged_by_hand (&sim) "ci: cache the toolchain (#16)" ".github/workflows/ci.yml"
+  merged_by_hand (&sim) "style: format (#17)" "src/main.rs"
+  merged_by_hand (&sim) "test(cli): cover the flags (#18)" "src/main.rs"
+  merged_by_hand (&sim) "chore: tidy the scripts (#19)" "bin/check"
+  p = pass_and_tick (&sim) $ &setup (&["o/tool"]) "docs-only"
+  assert! \-> p.actions.is_empty ()
+  assert! \-> (log_of $ &sim).is_empty ()
+  -- the chore's files were read to decide it, once
+  calls = (crate::sim::state_of $ &sim).calls
+  assert_eq! \-> (calls.iter ().filter (\c -> c.as_str () == "commit_files")).count () \-> 1
+
+test "a repository that never released keeps waiting for equilibrium's own work"
+  sim = new "me"
+  add_repo (&sim) "o/tool" Permission::Admin ([("Cargo.toml".to_string (), "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n".to_string ())].to_vec ())
+  merged_by_hand (&sim) "feat: a command of a person's (#1)" "src/main.rs"
+  p = pass_and_tick (&sim) $ &setup (&["o/tool"]) "never-released"
+  assert! \-> p.actions.is_empty ()
+
+test "a mix of merges releases at the highest bump among them"
+  fixed = solo "1.2.0"
+  merged_by_hand (&fixed) "fix: a crash (#1)" "src/a.rs"
+  merged_by_hand (&fixed) "docs: the crash (#2)" "README.md"
+  merged_by_hand (&fixed) "feat(cli): --json (#3)" "src/cli.rs"
+  assert_eq! \-> first_release (&fixed) "mix-minor" \-> Some $ semver::Version::new 1 3 0
+  broken = solo "1.2.0"
+  merged_by_hand (&broken) "fix: a crash (#1)" "src/a.rs"
+  merged_by_hand (&broken) "feat!: drop --old (#2)" "src/cli.rs"
+  assert_eq! \-> first_release (&broken) "mix-major" \-> Some $ semver::Version::new 2 0 0
+  -- below 1.0 the minor is the breaking position
+  early = solo "0.4.2"
+  merged_by_hand (&early) "refactor: split the parser (#1)" "src/p.rs"
+  merged_by_hand (&early) "feat(api)!: a new config format (#2)" "src/config.rs"
+  assert_eq! \-> first_release (&early) "mix-early" \-> Some $ semver::Version::new 0 5 0
+  -- a chore that moves a lock file ships, as a patch
+  locked = solo "1.2.0"
+  merged_by_hand (&locked) "chore(deps): bump serde (#9)" "Cargo.lock"
+  assert_eq! \-> first_release (&locked) "mix-lock" \-> Some $ semver::Version::new 1 2 1
+
+test "a release commit is not release-worthy, even one that moves a lock file: no release loop"
+  sim = solo "0.2.0"
+  merged_by_hand (&sim) "chore(release): v0.2.0 (#20)" "Cargo.lock"
+  p = pass_and_tick (&sim) $ &setup (&["o/tool"]) "release-commit"
+  assert! \-> p.actions.is_empty ()
+
 test "metrics: a pass counts its actions by kind, its GitHub calls and its time"
   sim = chain ()
   s   = setup (&chain_members ()) "metrics"

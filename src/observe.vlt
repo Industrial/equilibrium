@@ -40,7 +40,8 @@ snapshot_of caps max_wait breaker m =
   c2    = caps.clone ()
   split = crate::lane::patterns_of $ &m.split
   (c3, b3, lanes) = (caps.clone (), breaker.clone (), m.split.clone ())
-  call  = ((guarded breaker (patient max_wait (Arc::new $ move \-> f.0.snapshot (r.clone ()) (paths.clone ())))).flat_map (move \s -> discovered c2 max_wait b2 split s)).flat_map (move \s -> laned c3 max_wait b3 lanes s)
+  (c4, b4, release) = (caps.clone (), breaker.clone (), m.release)
+  call  = (((guarded breaker (patient max_wait (Arc::new $ move \-> f.0.snapshot (r.clone ()) (paths.clone ())))).flat_map (move \s -> discovered c2 max_wait b2 split s)).flat_map (move \s -> laned c3 max_wait b3 lanes s)).flat_map (move \s -> filed c4 max_wait b4 release s)
   shown = m.repo.clone ()
   (call.map (\s -> Ok s)).catch (move \e -> unreadable shown e)
 
@@ -58,6 +59,32 @@ laned caps max_wait breaker split s =
     chunks = ((branches.chunks PULLS_PER_QUERY).map (\c -> c.to_vec ())).collect () : Vec (Vec String)
     read   = for_each_par chunks (move \c -> read_pulls (caps.clone ()) max_wait (breaker.clone ()) (r.clone ()) c) Concurrency::Sequential
     read.map (move \all -> with_pulls s ((all.into_iter ().flatten ()).collect ()))
+
+-- The snapshot with the files of the commits whose release-worthiness they
+-- decide (a chore is worth releasing only when it touches a manifest or lock
+-- file; version.vlt `files_wanted`), in one more query: only in a repository
+-- equilibrium releases, after its first release, when nothing else since the
+-- newest release is worth releasing on its own. A failure makes the
+-- repository unreadable this pass: guessed, it could look settled too soon.
+filed : ReadCaps -> Duration -> id_effect_resilience::CircuitBreaker -> bool -> Snapshot -> Effect Snapshot EqError HNil
+filed caps max_wait breaker release s =
+  oids = crate::version::files_wanted $ &s.history
+  | !release || !(crate::model::can_push s.permission) || s.archived || (crate::model::latest $ &s).is_none () || oids.is_empty () = succeed s
+  | _                                                                                                                       =
+    (f, r) = (caps.forge.clone (), s.repo.clone ())
+    read   = guarded breaker (patient max_wait (Arc::new $ move \-> f.0.commit_files (r.clone ()) (oids.clone ())))
+    read.map (move \found -> with_commit_files s found)
+
+with_commit_files : Snapshot -> Vec (String, Vec String) -> Snapshot
+with_commit_files s found =
+  history = (s.history.iter ().map (\c -> crate::model::Commit {
+    files = ((found.iter ().find (\f -> f.0 == c.oid)).map (\f -> f.1.clone ())).unwrap_or_default (),
+    ...c.clone ()
+  })).collect ()
+  Snapshot {
+    history,
+    ...s
+  }
 
 -- Lane branches per pull request query. A pull request answer is up to ~11 KB
 -- (its check contexts); ten branches of five each stay under the runner's
