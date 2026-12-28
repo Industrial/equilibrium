@@ -127,6 +127,16 @@ pub data PullState
   | Merged
   | Closed
 
+-- Whether a pull request merges into its base branch, as GitHub's
+-- `mergeable`: UNKNOWN while GitHub is still working it out (for a while
+-- after a push to either side). GitHub runs no `pull_request` checks on a
+-- conflicting pull request and auto-merge cannot merge it (#21).
+@derive Debug Clone Copy PartialEq Eq Hash
+pub data Mergeable
+  = Merges
+  | Conflicting
+  | Unknown
+
 -- What equilibrium writes into its pull request body, and reads back: the
 -- target it moves to (a stable hash of the bumps), the LLM attempts spent on
 -- it, and whether it was handed to a human.
@@ -155,6 +165,7 @@ pub data Pull
   pub auto_merge   bool
   pub labels       (Vec String)
   pub merge_commit (Option String)
+  pub mergeable    Mergeable
 
 -- equilibrium's open tracking issue in a repository.
 @derive Debug Clone PartialEq Eq
@@ -266,6 +277,9 @@ pub data Target
 --               not armed: the fallback, since an owned Update arms it in
 --               the pass that pushes (GitHub refuses one it calls clean);
 --   Fix         an LLM session on a red pull request, attempt `attempt`;
+--               `merge`: the default branch's head, when the pull request
+--               conflicts with it (#21): merged into the work tree first,
+--               and the session resolves the conflicts;
 --   NeedsHuman  the label, once, when attempts are spent;
 --   PrepareRelease  the release pull request (release.vlt) on
 --               RELEASE_BRANCH, built on `head`: the manifests moved from
@@ -297,6 +311,7 @@ pub data Action
     pull    Pull
     target  Target
     attempt u32
+    merge   (Option String)
   | NeedsHuman
     repo RepoId
     pull Pull
@@ -335,6 +350,9 @@ pub data Note
     repo RepoId
     pull u64
   | Handed
+    repo RepoId
+    pull u64
+  | MergeUnknown
     repo RepoId
     pull u64
   | Queued

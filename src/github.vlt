@@ -12,7 +12,7 @@ import serde_json::Value
 import crate::caps::Opened
 import crate::error::EqError
 import crate::error::EqError::{Auth, Conflict, RateLimited, Repo, Transient}
-import crate::model::{Check, Ci, Commit, Issue, Permission, Pull, PullState, Release, RepoId, Snapshot, parse_repo_id, shown}
+import crate::model::{Check, Ci, Commit, Issue, Mergeable, Permission, Pull, PullState, Release, RepoId, Snapshot, parse_repo_id, shown}
 import crate::run::{Ran, tail_lines}
 
 -- equilibrium's branch, in every repository it updates.
@@ -36,12 +36,12 @@ pub const ARM : &str = "mutation($id: ID!) {{ enablePullRequestAutoMerge(input: 
 const HISTORY : &str = "defaultBranchRef {{ name target {{ oid ... on Commit {{ history(first: 50) {{ nodes {{ oid messageHeadline messageBody }} }} }} }} }}"
 const RELEASES : &str = "releases(first: 30, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ tagName isDraft isPrerelease tagCommit {{ oid }} }} }}"
 const BRANCH_REF : &str = "branch: ref(qualifiedName: \"refs/heads/equilibrium/update\") {{ target {{ oid }} }}"
-const PULLS : &str = "pullRequests(headRefName: \"equilibrium/update\", first: 10, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ number id url state body headRepositoryOwner {{ login }} headRefName headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }} }} }}"
+const PULLS : &str = "pullRequests(headRefName: \"equilibrium/update\", first: 10, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ number id url state body headRepositoryOwner {{ login }} headRefName headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} mergeable commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }} }} }}"
 
 -- The release pull request (release.vlt): its branch and its pull requests,
 -- with the same fields as PULLS.
 const RELEASE_REF : &str = "releaseBranch: ref(qualifiedName: \"refs/heads/equilibrium/release\") {{ target {{ oid }} }}"
-const RELEASE_PULLS : &str = "releasePulls: pullRequests(headRefName: \"equilibrium/release\", first: 5, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ number id url state body headRepositoryOwner {{ login }} headRefName headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }} }} }}"
+const RELEASE_PULLS : &str = "releasePulls: pullRequests(headRefName: \"equilibrium/release\", first: 5, orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ number id url state body headRepositoryOwner {{ login }} headRefName headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} mergeable commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }} }} }}"
 
 -- Every lane's branch (lane.vlt) with its head: the push lease. Not its pull
 -- requests: GitHub's `Ref.associatedPullRequests` answers nothing for these
@@ -50,7 +50,7 @@ const RELEASE_PULLS : &str = "releasePulls: pullRequests(headRefName: \"equilibr
 const LANES : &str = "lanes: refs(refPrefix: \"refs/heads/equilibrium/lane/\", first: 100) {{ nodes {{ name target {{ oid }} }} }}"
 
 -- The fields of a pull request, as PULLS asks for them.
-const PULL_FIELDS : &str = "number id url state body headRepositoryOwner {{ login }} headRefName headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }}"
+const PULL_FIELDS : &str = "number id url state body headRepositoryOwner {{ login }} headRefName headRefOid autoMergeRequest {{ enabledAt }} labels(first: 20) {{ nodes {{ name }} }} mergeCommit {{ oid }} mergeable commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state contexts(first: 50) {{ nodes {{ __typename ... on CheckRun {{ name conclusion detailsUrl databaseId }} ... on StatusContext {{ context state targetUrl }} }} }} }} }} }} }}"
 
 -- One query: the pull requests whose head is each of `branches` (`p0`, `p1`,
 -- …), newest first, in this repository.
@@ -441,6 +441,13 @@ pull_state s =
   | s is "CLOSED" = PullState::Closed
   | _             = PullState::Open
 
+-- GitHub's `mergeable`; anything but MERGEABLE or CONFLICTING is UNKNOWN.
+pub mergeable_of : &str -> Mergeable
+mergeable_of s =
+  | s is "MERGEABLE"   = Mergeable::Merges
+  | s is "CONFLICTING" = Mergeable::Conflicting
+  | _                  = Mergeable::Unknown
+
 -- A pull request from the snapshot query (`marker` is the planner's to read
 -- from `body`).
 pub pull_of : &Value -> Pull
@@ -468,6 +475,7 @@ pull_of n =
     auto_merge,
     labels,
     merge_commit = some_text_at n "/mergeCommit/oid",
+    mergeable = mergeable_of $ &text_of n "mergeable",
   }
 
 issue_of : &Value -> Issue
@@ -890,6 +898,9 @@ test "pull requests: state, checks, labels, auto-merge, the fork owner"
   assert! \-> open.auto_merge
   assert! \-> open.marker.is_none () && open.body.contains "equilibrium:target=abc"
   assert_eq! \-> open.labels \-> ["equilibrium".to_string ()].to_vec ()
+  assert_eq! \-> open.mergeable \-> Mergeable::Conflicting
+  assert_eq! \-> s.pulls[1].mergeable \-> Mergeable::Merges
+  assert_eq! \-> s.pulls[2].mergeable \-> Mergeable::Unknown
   expected = [Check {
     name = "test".to_string (),
     url = "https://ci/test".to_string (),

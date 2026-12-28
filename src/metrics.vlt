@@ -158,6 +158,9 @@ instance ForgeWrite CountedWrite
   edit_body : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
   edit_body it r n body = gh_call (&it.metrics) (it.inner.0.edit_body r n body)
 
+  comment : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
+  comment it r n body = gh_call (&it.metrics) (it.inner.0.comment r n body)
+
   arm_merge : &Self -> RepoId -> String -> Effect () EqError HNil
   arm_merge it r node = gh_call (&it.metrics) (it.inner.0.arm_merge r node)
 
@@ -181,6 +184,9 @@ instance Git CountedGit
 
   commit : &Self -> String -> String -> Effect (Option String) EqError HNil
   commit it dir message = it.inner.0.commit dir message
+
+  merge : &Self -> String -> String -> String -> Effect (Vec String) EqError HNil
+  merge it dir rev message = it.inner.0.merge dir rev message
 
   push : &Self -> String -> RepoId -> String -> Lease -> Effect () EqError HNil
   push it dir remote branch lease = limits_counted (&it.metrics) (it.inner.0.push dir remote branch lease)

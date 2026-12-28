@@ -278,6 +278,9 @@ labels_live l repo number labels =
 body_live : &Live -> RepoId -> u64 -> String -> Effect () EqError HNil
 body_live l repo number body = (call l $ rest "PATCH" (repo_path (&repo) $ &"/pulls/{number}") $ [field "body" (&body)].to_vec ()).map (\_ -> ())
 
+comment_live : &Live -> RepoId -> u64 -> String -> Effect () EqError HNil
+comment_live l repo number body = (call l $ rest "POST" (repo_path (&repo) $ &"/issues/{number}/comments") $ [field "body" (&body)].to_vec ()).map (\_ -> ())
+
 -- GitHub's refusal to arm a pull request that could merge right now: it is
 -- left open, never merged from here (vbump GH-314).
 pub clean_refusal : &str -> bool
@@ -365,6 +368,9 @@ instance ForgeWrite Live
 
   edit_body : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
   edit_body it repo number body = body_live it repo number body
+
+  comment : &Self -> RepoId -> u64 -> String -> Effect () EqError HNil
+  comment it repo number body = comment_live it repo number body
 
   arm_merge : &Self -> RepoId -> String -> Effect () EqError HNil
   arm_merge it repo node = arm_live it repo node
@@ -674,18 +680,20 @@ test "a pull request is created; one that exists already is found and returned"
 
 test "an existing pull request is refreshed; labels and body are edited"
   pull      = "{{\"number\":9,\"node_id\":\"PR_9\",\"html_url\":\"u\"}}"
-  s         = scripted $ [("pulls/9", answer 200 pull), ("issues/9/labels", answer 200 "[]")].to_vec ()
+  s         = scripted $ [("pulls/9", answer 200 pull), ("issues/9/labels", answer 200 "[]"), ("issues/9/comments", answer 201 "{{}}")].to_vec ()
   w         = writer $ live_over $ &s
   refreshed = ok_of $ w.0.ensure_pull (here ()) (draft $ Some 9)
   assert_eq! \-> refreshed.number \-> 9
   ok_of $ w.0.add_labels (here ()) 9 (["a".to_string (), "equilibrium:needs-human".to_string ()].to_vec ())
   ok_of $ w.0.add_labels (here ()) 9 (Vec::new ())
   ok_of $ w.0.edit_body (here ()) 9 ("new".to_string ())
+  ok_of $ w.0.comment (here ()) 9 ("@not-a-file".to_string ())
   lines = lines_of $ &s
-  assert_eq! \-> lines.len () \-> 3
+  assert_eq! \-> lines.len () \-> 4
   assert_eq! \-> lines[0] \-> "api --include -X PATCH repos/o/r/pulls/9 -f title=t -f body=@not-a-file"
   assert_eq! \-> lines[1] \-> "api --include -X POST repos/o/r/issues/9/labels -f labels[]=a -f labels[]=equilibrium:needs-human"
   assert_eq! \-> lines[2] \-> "api --include -X PATCH repos/o/r/pulls/9 -f body=new"
+  assert_eq! \-> lines[3] \-> "api --include -X POST repos/o/r/issues/9/comments -f body=@not-a-file"
 
 @cfg test
 gql_error : &str -> crate::run::Ran

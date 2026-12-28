@@ -951,6 +951,128 @@ is_declined n =
   | n is Note::Declined { .. } = true
   | _                          = false
 
+-- ------------------------------------------------------------ conflicts (#21)
+
+-- A human's change to o/mid's manifest lands on the default branch while
+-- equilibrium's pull request (which moves that manifest too) is open.
+@cfg test
+moved_under : &Sim -> ()
+moved_under sim =
+  text = (head_file sim "o/mid" "Cargo.toml").unwrap_or_default ()
+  add_commit sim "o/mid" "style: a human tidies the manifest" ([("Cargo.toml".to_string (), "{text}# tidied by a human\n")].to_vec ())
+  ()
+
+-- An agent that resolves conflicts by keeping the pull request's side, and
+-- refuses a brief that does not say what conflicts.
+@cfg test
+pub data Resolver = Resolver
+
+@cfg test
+instance crate::caps::Agent Resolver
+  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session it brief dir _limit =
+    path = "{dir}/Cargo.toml"
+    text = (std::fs::read_to_string $ &path).unwrap_or_default ()
+    | !(brief.contains "conflicts with the default branch" && brief.contains "- Cargo.toml") = id_effect::fail $ EqError::Agent $ "the brief names no conflict".to_string ()
+    | _                                                                                    =
+      (std::fs::write (&path) $ crate::sim::ours_of $ &text).ok ()
+      id_effect::succeed (())
+
+@cfg test
+is_rebuild_of_mid : &Action -> bool
+is_rebuild_of_mid a =
+  | a is Action::Update { repo, pull, .. } = *repo == repo_id "o" "mid" && pull.is_some ()
+  | _                                      = false
+
+@cfg test
+merging_fix : &Action -> bool
+merging_fix a =
+  | a is Action::Fix { merge, .. } = merge.is_some ()
+  | _                              = false
+
+@cfg test
+handed_why : &Action -> Option String
+handed_why a =
+  | a is Action::NeedsHuman { why, .. } = Some $ why.clone ()
+  | _                                   = None
+
+test "#21: a pull request the default branch moved under, with no agent work on it, is built again from the default branch"
+  sim = chain ()
+  s   = setup (&chain_members ()) "conflict-rebuild"
+  add_release (&sim) "o/lib" "v1.1.0"
+  ok $ reconcile (reads_of $ sim.clone ()) (writes_of $ sim.clone ()) (s.clone ()) None
+  moved_under $ &sim
+  tick $ &sim
+  -- conflicting: GitHub ran no checks and merged nothing
+  assert_eq! \-> logged (&sim) "merge o/mid" \-> 0
+  p = pass_and_tick (&sim) $ &s
+  assert! \-> p.actions.iter ().any (\a -> is_rebuild_of_mid a)
+  assert! \-> !(p.actions.iter ().any (\a -> a is Action::Fix { .. }))
+  converge (&sim) (&s) 20
+  -- the update landed on top of the human's change, which it kept
+  mid = (head_file (&sim) "o/mid" "Cargo.toml").unwrap_or_default ()
+  assert! \-> mid.contains "tag = \"v1.1.0\"" && mid.contains "# tidied by a human"
+  assert_eq! \-> tag_of_dep (&sim) "o/app" "mid" \-> Some $ "v1.0.1".to_string ()
+
+test "#21: a conflict with agent work on the branch is an agent attempt that merges the default branch and resolves it"
+  sim = chain ()
+  set_red (&sim) "o/mid" 1
+  s   = setup (&chain_members ()) "conflict-agent"
+  add_release (&sim) "o/lib" "v1.1.0"
+  -- the update goes red; the first attempt's fix is pushed, then the
+  -- default branch moves under it before its checks run
+  pass_and_tick (&sim) $ &s
+  ok $ reconcile (reads_of $ sim.clone ()) (writes_of $ sim.clone ()) (s.clone ()) None
+  moved_under $ &sim
+  tick $ &sim
+  resolving = ok $ reconcile (reads_of $ sim.clone ()) (with_agent (sim.clone ()) $ crate::caps::AgentTool $ std::sync::Arc::new Resolver) (s.clone ()) None
+  tick $ &sim
+  assert! \-> (bugs_in $ &resolving.outcomes).is_empty ()
+  assert! \-> resolving.plan.actions.iter ().any (\a -> merging_fix a)
+  assert! \-> resolving.plan.actions.iter ().any (\a -> (crate::report::action_text a).contains "agent attempt 2, merging the default branch")
+  assert! \-> resolving.outcomes.iter ().all (\o -> done_ok o)
+  -- the attempt's work (the fix and the resolution) merged, with the human's
+  -- change merged into the branch first
+  assert_eq! \-> head_file (&sim) "o/mid" "FIXED" \-> Some $ "fixed\n".to_string ()
+  assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some $ "v1.1.0".to_string ()
+  assert! \-> !((log_of $ &sim).iter ().any (\l -> l.contains "equilibrium:needs-human"))
+
+test "#21: a conflict once the attempts are spent goes to a human, once, with a comment naming it"
+  sim = chain ()
+  set_red (&sim) "o/mid" 2
+  s   = setup (&chain_members ()) "conflict-human"
+  add_release (&sim) "o/lib" "v1.1.0"
+  -- the update and the first attempt go red; the second (the last) is
+  -- pushed, then the default branch moves under it
+  pass_and_tick (&sim) $ &s
+  pass_and_tick (&sim) $ &s
+  ok $ reconcile (reads_of $ sim.clone ()) (writes_of $ sim.clone ()) (s.clone ()) None
+  moved_under $ &sim
+  tick $ &sim
+  p   = pass_and_tick (&sim) $ &s
+  why = (p.actions.iter ().find_map handed_why).unwrap_or_default ()
+  assert! \-> why.contains "conflicts with main"
+  log = log_of $ &sim
+  assert_eq! \-> (log.iter ().filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human")).count () \-> 1
+  assert! \-> log.iter ().any (\l -> l.starts_with "comment o/mid #" && l.contains "conflicts with main")
+  quiet = pass_and_tick (&sim) $ &s
+  assert! \-> quiet.actions.is_empty ()
+  assert_eq! \-> logged (&sim) "comment o/mid" \-> 1
+
+test "#21: while GitHub has not worked out whether a pull request merges, it waits for the next pass"
+  sim = chain ()
+  set_red (&sim) "o/mid" 9
+  s   = setup (&chain_members ()) "conflict-unknown"
+  add_release (&sim) "o/lib" "v1.1.0"
+  pass_and_tick (&sim) $ &s
+  crate::sim::set_unknown (&sim) "o/mid" true
+  waiting = pass_and_tick (&sim) $ &s
+  assert! \-> waiting.actions.is_empty ()
+  assert! \-> waiting.notes.iter ().any (\n -> n is Note::MergeUnknown { .. })
+  crate::sim::set_unknown (&sim) "o/mid" false
+  next = pass_and_tick (&sim) $ &s
+  assert! \-> next.actions.iter ().any (\a -> a is Action::Fix { .. })
+
 -- ------------------------------------------------------------ releases (#13)
 
 @cfg test
