@@ -34,7 +34,7 @@ import semver::Version
 import crate::caps::{Change, ForgeRead, ForgeReader, ForgeWrite, ForgeWriter, Git, GitTool, Lease, Opened, PullDraft, Registry, RegistryTool}
 import crate::error::{EqError, lifted}
 import crate::marker::BRANCH
-import crate::model::{Check, Ci, Commit, Issue, Mergeable, Permission, Pull, PullState, Release, RepoId, Snapshot, parse_repo_id, repo_id, shown}
+import crate::model::{Check, Ci, Commit, Discover, Issue, Mergeable, Permission, Pull, PullState, Release, RepoId, Snapshot, parse_repo_id, repo_id, shown}
 
 @derive Debug Clone PartialEq Eq
 pub data SimCommit
@@ -82,6 +82,7 @@ pub data SimRepo
   pub next_number    u64
   pub red            u32
   pub unknown        bool
+  pub topics         (Vec String)
 
 -- A work tree: `commit` the newest commit made in it, `fork` the default
 -- branch's files it was last merged with (`merge`), which a push records as
@@ -172,6 +173,7 @@ add_repo sim name permission files =
     next_number = 1,
     red = 0,
     unknown = false,
+    topics = Vec::new (),
   })
   ()
 
@@ -247,6 +249,14 @@ set_archived sim name =
   mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
   | repo_index (&g) (&id_of name) is Some i =
     g.repos[i].archived := true
+  ()
+
+-- The repository carries `topic` (GitHub topics, `[[discover]]`).
+pub set_topic : &Sim -> &str -> &str -> ()
+set_topic sim name topic =
+  mut g = sim.state.lock ().unwrap_or_else PoisonError::into_inner
+  | repo_index (&g) (&id_of name) is Some i =
+    g.repos[i].topics.push (topic.to_string ())
   ()
 
 pub set_maintainers_merge : &Sim -> bool -> ()
@@ -547,6 +557,19 @@ instance ForgeRead Sim
   commit_files it r oids =
     sim = it.clone ()
     suspend $ move \-> lifted $ on (&sim) "commit_files" $ move \st -> commit_files_in st r oids
+
+  topical : &Self -> Discover -> Effect (Vec RepoId) EqError HNil
+  topical it d =
+    sim = it.clone ()
+    suspend $ move \-> lifted $ on (&sim) "topical" $ move \st -> Ok $ topical_in st d
+
+-- The repositories carrying the topic: the owner's only, when set; the ones
+-- the viewer can push to (the installation's), when `installed`; never archived.
+topical_in : &mut State -> Discover -> Vec RepoId
+topical_in st d =
+  mut out = ((st.repos.iter ().filter (\r -> r.topics.contains (&d.topic) && !r.archived && (!d.installed || crate::model::can_push r.permission) && (d.owner.as_ref ().map (\o -> r.repo.owner == o.to_lowercase ())).unwrap_or true)).map (\r -> r.repo.clone ())).collect () : Vec RepoId
+  out.sort ()
+  out
 
 -- The paths each commit changed against the one before it (every commit of
 -- the default branch here stands for its own pull request's squash merge).

@@ -141,6 +141,9 @@ instance ForgeRead CountedRead
   commit_files : &Self -> RepoId -> Vec String -> Effect (Vec (String, Vec String)) EqError HNil
   commit_files it r oids = gh_call (&it.metrics) (it.inner.0.commit_files r oids)
 
+  topical : &Self -> crate::model::Discover -> Effect (Vec RepoId) EqError HNil
+  topical it d = gh_call (&it.metrics) (it.inner.0.topical d)
+
 pub data CountedWrite
   inner   ForgeWriter
   metrics Metrics

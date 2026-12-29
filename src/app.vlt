@@ -22,7 +22,7 @@ import crate::config::{Config, EXAMPLE}
 import crate::error::EqError
 import crate::executor::Outcome
 import crate::model::{Action, Note, Plan}
-import crate::pass::{Passed, Setup, bugs_in, only_for, planned, reconcile, setup_of, status, watch}
+import crate::pass::{Passed, Setup, bugs_in, only_for, planned, reconcile, setup_of, status, watch, with_discovered}
 import crate::report::{compact, dot_of, outcomes_text, pass_json, plan_json, plan_text, queued_of, rows, status_json, status_text, summary_with}
 
 pub const VERSION : &str = env! \-> "CARGO_PKG_VERSION"
@@ -142,10 +142,16 @@ say caps text = (caps.out.0.say (text.trim_end ().to_string ())).widen ()
 
 status_of : Config -> Format -> Effect () Failure HNil
 status_of c format =
-  reads   = reads_of $ &c
-  members = (setup $ &c).members
+  reads = reads_of $ &c
+  again = reads.clone ()
+  ((with_discovered reads (setup $ &c)).map_err failure).flat_map (move \s -> status_shown again s format)
+
+-- `status` over this pass's members, `[[discover]]`'s included.
+status_shown : ReadCaps -> Setup -> Format -> Effect () Failure HNil
+status_shown reads s format =
+  members = s.members.clone ()
   shown   = reads.clone ()
-  ((status reads (setup $ &c)).map_err failure).flat_map (move \wa -> say shown $ status_rendered (&members) (&wa.0) (&wa.1) format)
+  ((status reads s).map_err failure).flat_map (move \wa -> say shown $ status_rendered (&members) (&wa.0) (&wa.1) format)
 
 status_rendered : &[crate::planner::Member] -> &crate::model::World -> &crate::planner::Analysis -> Format -> String
 status_rendered members w a format =

@@ -12,7 +12,7 @@ import serde_json::Value
 import crate::caps::Opened
 import crate::error::EqError
 import crate::error::EqError::{Auth, Conflict, RateLimited, Repo, Transient}
-import crate::model::{Check, Ci, Commit, Issue, Mergeable, Permission, Pull, PullState, Release, RepoId, Snapshot, parse_repo_id, shown}
+import crate::model::{Check, Ci, Commit, Discover, Issue, Mergeable, Permission, Pull, PullState, Release, RepoId, Snapshot, parse_repo_id, shown}
 import crate::run::{Ran, tail_lines}
 
 -- equilibrium's branch, in every repository it updates.
@@ -634,6 +634,44 @@ installation_page body repo =
 pushable : &Value -> &str -> bool
 pushable r want = (text_of r "full_name").to_lowercase () == want
 
+-- ------------------------------------------------------------ discovery by topic
+
+-- The REST search for a `[[discover]]` entry's repositories (one page of
+-- GitHub's maximum, 100). Topic and owner are checked words (config.vlt), so
+-- nothing in them needs escaping.
+pub topic_search : &Discover -> String
+topic_search d =
+  owner =
+    | d.owner.as_deref () is Some o = "+user:{o}"
+    | _                 = String::new ()
+  "search/repositories?q=topic:{d.topic}{owner}+archived:false&per_page=100"
+
+-- The repositories a search answered, archived ones left out, sorted.
+pub searched : &str -> Result (Vec RepoId) EqError
+searched body =
+  doc     = (json_of body)?
+  mut out = (((nodes_at (&doc) "/items").iter ().filter (\r -> !(flag r "archived"))).filter_map (\r -> parse_repo_id $ &text_of r "full_name")).collect () : Vec RepoId
+  out.sort ()
+  out.dedup ()
+  Ok out
+
+-- One page of the installation's repositories: the ones that carry the topic
+-- (the owner's only, when set; archived ones left out), and whether another
+-- page may follow.
+pub topical_page : &str -> &Discover -> Result (Vec RepoId, bool) EqError
+topical_page body d =
+  doc   = (json_of body)?
+  repos = nodes_at (&doc) "/repositories"
+  kept  = ((repos.iter ().filter (\r -> carries r d)).filter_map (\r -> parse_repo_id $ &text_of r "full_name")).collect () : Vec RepoId
+  Ok (kept, repos.len () >= INSTALLATION_PAGE)
+
+carries : &Value -> &Discover -> bool
+carries r d =
+  tagged = (nodes_at r "/topics").iter ().any (\t -> t.as_str () == Some (d.topic.as_str ()))
+  name   = (text_of r "full_name").to_lowercase ()
+  owned  = (d.owner.as_ref ().map (\o -> name.starts_with (&"{o.to_lowercase ()}/"))).unwrap_or true
+  tagged && owned && !(flag r "archived")
+
 -- A pull request as REST answers it.
 opened_from : &Value -> Option Opened
 opened_from v =
@@ -1001,6 +1039,28 @@ test "an installation's repositories: pushable, absent, or more pages to read"
   full    = "{{\"repositories\":[{joined}]}}"
   assert_eq! \-> (installation_page (&full) $ &repo).expect "full" \-> Listed::Further
   assert! \-> (installation_page "{{" $ &repo).is_err ()
+
+test "discovery by topic: the search, and the installation's list filtered by topic and owner"
+  d = Discover {
+    topic = "id-v".to_string (),
+    owner = Some $ "Industrial".to_string (),
+    installed = false,
+  }
+  assert_eq! \-> topic_search (&d) \-> "search/repositories?q=topic:id-v+user:Industrial+archived:false&per_page=100"
+  anyone = Discover {
+    owner = None,
+    ...d.clone ()
+  }
+  assert_eq! \-> topic_search (&anyone) \-> "search/repositories?q=topic:id-v+archived:false&per_page=100"
+  found = "{{\"items\":[{{\"full_name\":\"Industrial/id_vgc\"}},{{\"full_name\":\"Industrial/id_vcov\"}},{{\"full_name\":\"Industrial/old\",\"archived\":true}}]}}"
+  assert_eq! \-> (searched found).expect "searched" \-> [crate::model::repo_id "industrial" "id_vcov", crate::model::repo_id "industrial" "id_vgc"].to_vec ()
+  page = "{{\"repositories\":[{{\"full_name\":\"Industrial/id_vgc\",\"topics\":[\"nix\",\"id-v\"]}},{{\"full_name\":\"Industrial/assay\",\"topics\":[\"rust\"]}},{{\"full_name\":\"Other/id_vx\",\"topics\":[\"id-v\"]}},{{\"full_name\":\"Industrial/gone\",\"topics\":[\"id-v\"],\"archived\":true}}]}}"
+  (kept, more) = (topical_page page $ &d).expect "page"
+  assert_eq! \-> kept \-> [crate::model::repo_id "industrial" "id_vgc"].to_vec ()
+  assert! \-> !more
+  (all, _m) = (topical_page page $ &anyone).expect "page"
+  assert_eq! \-> all.len () \-> 2
+  assert! \-> (searched "{{").is_err ()
 
 test "versions of tags, and logs without escape sequences"
   assert_eq! \-> version_of_tag "v1.2.3" \-> Some $ Version::new 1 2 3

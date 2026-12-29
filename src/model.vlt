@@ -33,6 +33,16 @@ parse_repo_id s =
 pub shown : &RepoId -> String
 shown r = "{r.owner}/{r.name}"
 
+-- A `[[discover]]` entry: members found by GitHub topic each pass, beside the
+-- listed ones. `owner` keeps only that owner's repositories; `installed` only
+-- the ones the GitHub App installation (the `[github] token_file` token) is
+-- installed on, read from the installation's own list.
+@derive Debug Clone PartialEq Eq
+pub data Discover
+  pub topic     String
+  pub owner     (Option String)
+  pub installed bool
+
 -- What equilibrium may do in a repository, derived from its permissions there
 -- (never configured):
 --   Owned       push: branch, PR, auto-merge, LLM fix, release, publish
