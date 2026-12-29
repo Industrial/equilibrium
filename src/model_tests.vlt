@@ -511,12 +511,12 @@ data WatchedAgent
   gauge Gauge
 
 instance Agent WatchedAgent
-  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
   session it brief dir limit =
     work = suspend $ move \-> fixer_session brief dir limit
     watched (it.gauge.clone ()) $ (sleep $ Duration::from_secs 60).flat_map (move \_u -> work)
 
-fixer_session : String -> String -> Duration -> Effect () EqError HNil
+fixer_session : String -> String -> Duration -> Effect String EqError HNil
 fixer_session brief dir limit =
   f = Fixer
   f.session brief dir limit

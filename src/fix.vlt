@@ -59,6 +59,8 @@ pub data Briefing
   pub max     u32
   pub limit   Duration
   pub limits  Limits
+  -- What the previous attempt said at its end (#24), when it said anything.
+  pub previous (Option String)
 
 pinned_of : &Bump -> String
 pinned_of b = (b.dep.pinned.as_ref ().map (\v -> v.to_string ())).unwrap_or_default ()
@@ -134,7 +136,16 @@ start s =
   earlier =
     | s.attempt > 1 = " Earlier attempts' work is already committed on this branch (`git log`): continue from it, do not start over."
     | _             = ""
-  "## Before you start\n\n- Read this repository's own instructions (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, README.md: whichever exist) and use the build and test commands they name.\n- `git log` and `git diff HEAD~1` show what the update changed.{earlier}"
+  "## Before you start\n\n- Read this repository's own instructions (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, README.md: whichever exist) and use the build and test commands they name.\n- `git log` and `git diff HEAD~1` show what the update changed.{earlier}{said s}"
+
+-- The previous attempt's own account of its end (#24), quoted.
+said : &Briefing -> String
+said s =
+  | s.previous.as_deref () is Some text = "\n\n## What the previous attempt said\n\nAt its end, the previous attempt summed up its work like this (its own words; CI decides what is true):\n\n{quoted text}"
+  | _                       = String::new ()
+
+quoted : &str -> String
+quoted text = ((text.lines ().map (\l -> "> {l}")).collect () : Vec String).join "\n"
 
 limits_of : &Briefing -> String
 limits_of s = "## Limits\n\n- This session ends after {s.limit.as_secs () / 60} minutes. If it is cut off, whatever you changed by then that passes the checks below is still committed and pushed, and the next attempt continues from it. So work in steps that each leave the tree coherent (finish one module before starting the next), and run the build and tests before you stop.\n- At most {s.limits.files} files and {s.limits.lines} changed lines in all, no binary files, nothing under `.github/`, nothing secret-shaped: otherwise equilibrium refuses the whole change."
@@ -253,6 +264,7 @@ test "the brief names the upstream release once per tag, its guide, the limits a
       files = 200,
       lines = 40000,
     },
+    previous = None,
   }
   text = brief (&crate::model::repo_id "Industrial" "id_voomkiller") (&t) (&p) (&s) $ &Vec::new ()
   assert! \-> text.contains "(attempt 2 of 4)"
@@ -269,8 +281,16 @@ test "the brief names the upstream release once per tag, its guide, the limits a
     max = 4,
     limit = Duration::from_secs 60,
     limits = default_limits (),
+    previous = None,
   }) $ &Vec::new ()
   assert! \-> !(first.contains "continue from it")
+  assert! \-> !(first.contains "What the previous attempt said")
+  quoting = brief (&crate::model::repo_id "Industrial" "id_voomkiller") (&t) (&p) (&Briefing {
+    previous = Some $ "ported 25 files\n12 left".to_string (),
+    ...s.clone ()
+  }) $ &Vec::new ()
+  assert! \-> quoting.contains "## What the previous attempt said"
+  assert! \-> quoting.contains "> ported 25 files\n> 12 left"
 
 test "a release pull request's brief says what it is, and to keep its version"
   t = Target {
@@ -299,6 +319,7 @@ test "a release pull request's brief says what it is, and to keep its version"
     max = 4,
     limit = Duration::from_secs 60,
     limits = default_limits (),
+    previous = None,
   }
   text = brief (&crate::model::repo_id "Industrial" "assay") (&t) (&p) (&s) $ &Vec::new ()
   assert! \-> text.contains "## The release"
@@ -336,6 +357,7 @@ test "a conflicting pull request's brief names the merge and the conflicted file
     max = 4,
     limit = Duration::from_secs 600,
     limits = default_limits (),
+    previous = None,
   }
   text = conflict_brief (&crate::model::repo_id "Industrial" "nixos-dotfiles") (&t) (&p) (&s) "0123456789abcdef" $ &["Cargo.lock".to_string (), "src/a.vlt".to_string ()]
   assert! \-> text.starts_with "# Resolve the conflicts of industrial/nixos-dotfiles#7 with the default branch (attempt 2 of 4)"

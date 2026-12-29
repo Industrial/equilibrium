@@ -49,10 +49,15 @@ session_cmd template brief file dir limit =
     timeout = Some limit,
   })
 
--- How a session that ran ended.
-pub verdict : Ran -> Result () EqError
+-- How many of the last lines of a session's stdout are kept as its summary.
+pub const SUMMARY_LINES : usize = 40
+
+-- How a session that ran ended: when well, the end of its stdout, the
+-- session's own account of what it did (#24). stdout only: never stderr or
+-- anything of its environment.
+pub verdict : Ran -> Result String EqError
 verdict r =
-  | r.code == 0 = Ok ()
+  | r.code == 0 = Ok $ (tail_lines (&r.stdout) SUMMARY_LINES).trim ().to_string ()
   | _           = Err $ EqError::Agent "exited {r.code}: {tail_lines (&r.stderr) 20}"
 
 -- How a session cut off by its limit is reported.
@@ -74,12 +79,12 @@ timed_out e =
 written : String -> String -> Effect () EqError HNil
 written file brief = (sync $ move \-> (std::fs::write (&file) (&brief)).map_err (\e -> EqError::Agent "writing {file}: {e}")).flat_map (\r -> crate::error::lifted r)
 
-ran_session : Live -> String -> String -> String -> Duration -> Effect () EqError HNil
+ran_session : Live -> String -> String -> String -> Duration -> Effect String EqError HNil
 ran_session l brief file dir limit =
   | session_cmd (&l.command) (&brief) (&file) (&dir) limit is Err e = fail e
   | session_cmd (&l.command) (&brief) (&file) (&dir) limit is Ok c  = ((l.runner.0.run c).map_err (move \e -> as_agent e limit)).flat_map (\r -> crate::error::lifted $ verdict r)
 
-session_of : Live -> String -> String -> Duration -> Effect () EqError HNil
+session_of : Live -> String -> String -> Duration -> Effect String EqError HNil
 session_of l brief dir limit =
   file     = brief_path $ &dir
   (f1, f2) = (file.clone (), file.clone ())
@@ -92,7 +97,7 @@ remove_brief file =
   ()
 
 instance Agent Live
-  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
   session it brief dir limit = session_of (it.clone ()) brief dir limit
 
 -- ------------------------------------------------------------ tests
@@ -111,6 +116,12 @@ test "the template is filled and the brief lives beside the work tree"
 test "a failed session is an Agent error with the end of stderr"
   e = (verdict $ crate::proc::ran 2 "" "boom").unwrap_err ()
   assert_eq! \-> e.to_string () \-> "agent: exited 2: boom"
+
+test "a session that ends well answers the end of its stdout, not its stderr"
+  out  = ((1..50).map (\i -> "line {i}")).collect () : Vec String
+  said = (verdict $ crate::proc::ran 0 (&out.join "\n") "secret on stderr").expect "a summary"
+  assert! \-> said.starts_with "line 10\n" && said.ends_with "line 49"
+  assert! \-> !(said.contains "stderr")
 
 @cfg test
 scratch : &str -> String

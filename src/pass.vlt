@@ -168,12 +168,12 @@ pub data Fixer = Fixer
 
 @cfg test
 instance crate::caps::Agent Fixer
-  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
   session it _brief dir _limit =
     path   = "{dir}/FIXED"
     before = (std::fs::read_to_string $ &path).unwrap_or_default ()
     (std::fs::write (&path) "{before}fixed\n").ok ()
-    id_effect::succeed (())
+    id_effect::succeed $ String::new ()
 
 -- An agent that makes one step of progress, then runs out of time.
 @cfg test
@@ -181,7 +181,7 @@ pub data CutOff = CutOff
 
 @cfg test
 instance crate::caps::Agent CutOff
-  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
   session it _brief dir limit =
     path   = "{dir}/PROGRESS"
     before = (std::fs::read_to_string $ &path).unwrap_or_default ()
@@ -194,7 +194,7 @@ pub data Stalled = Stalled
 
 @cfg test
 instance crate::caps::Agent Stalled
-  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
   session it _brief _dir limit = id_effect::fail $ crate::agent::as_agent (EqError::Transient $ "deadline".to_string ()) limit
 
 @cfg test
@@ -585,15 +585,15 @@ entered now most =
   ()
 
 @cfg test
-left : std::sync::Arc AtomicUsize -> String -> ()
+left : std::sync::Arc AtomicUsize -> String -> String
 left now dir =
   now.fetch_sub 1 Ordering::SeqCst
   (std::fs::write "{dir}/FIXED" "fixed\n").ok ()
-  ()
+  String::new ()
 
 @cfg test
 instance crate::caps::Agent Counting
-  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
   session it _brief dir _limit =
     (now, most, now2) = (it.now.clone (), it.most.clone (), it.now.clone ())
     enter = id_effect::sync $ move \-> entered now most
@@ -695,6 +695,55 @@ test "AC5: a session cut off having changed nothing pushes nothing, and its atte
   log = log_of $ &sim
   assert_eq! \-> (log.iter ().filter (\l -> l.starts_with "push o/mid")).count () \-> 1
   assert_eq! \-> (log.iter ().filter (\l -> l.starts_with "labels o/mid" && l.contains "equilibrium:needs-human")).count () \-> 1
+
+-- An agent that leaves a fix, keeps every brief it is given, and sums up
+-- each session in its own words (#24).
+@cfg test
+@derive Clone Default
+pub data Talker
+  briefs (std::sync::Arc (std::sync::Mutex (Vec String)))
+
+@cfg test
+talked : std::sync::Arc (std::sync::Mutex (Vec String)) -> String -> String -> String
+talked briefs brief dir =
+  mut kept = briefs.lock ().expect "briefs"
+  kept.push brief
+  n = kept.len ()
+  (std::fs::write "{dir}/FIXED" "fixed {n}\n").ok ()
+  "working on it\nported {n} of 3 modules; the rest still fails to build"
+
+@cfg test
+instance crate::caps::Agent Talker
+  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
+  session it brief dir _limit =
+    briefs = it.briefs.clone ()
+    id_effect::sync $ move \-> talked briefs brief dir
+
+test "#24: the agent's summary is said on the pull request and its issue, and quoted in the next brief"
+  sim = chain ()
+  set_red (&sim) "o/mid" 9
+  s = setup (&chain_members ()) "summary"
+  add_release (&sim) "o/lib" "v1.1.0"
+  talker = Talker::default ()
+  mut it = (0..8).into_iter ()
+  loop
+    Some _i = it.next () else break
+    pass_with_agent (&sim) (&s) $ crate::caps::AgentTool $ std::sync::Arc::new $ talker.clone ()
+  briefs = (talker.briefs.lock ().expect "briefs").clone ()
+  assert_eq! \-> briefs.len () \-> 2
+  assert! \-> !(briefs[0].contains "What the previous attempt said")
+  assert! \-> briefs[1].contains "## What the previous attempt said"
+  assert! \-> briefs[1].contains "> ported 1 of 3 modules; the rest still fails to build"
+  log  = log_of $ &sim
+  said = (log.iter ().filter (\l -> l.starts_with "comment o/mid" && l.contains "attempt 1 ended; the agent's own summary" && l.contains "ported 1 of 3 modules")).cloned ().collect () : Vec String
+  -- once on the pull request, once on its tracking issue
+  assert_eq! \-> said.len () \-> 2
+  assert_ne! \-> said[0].split_whitespace ().nth 2 \-> said[1].split_whitespace ().nth 2
+
+test "#24: an attempt's journal line ends with the last line of the agent's summary"
+  assert_eq! \-> crate::executor::summary_line "a\nall green now" \-> "; the agent said: all green now"
+  assert_eq! \-> crate::executor::summary_line "" \-> ""
+  assert! \-> (crate::executor::summary_comment 3 "<!-- x -->").contains "<!- - x - ->"
 
 test "the commit message says whether an attempt's work is finished"
   assert! \-> (crate::executor::fix_message 1 None).starts_with "fix: make CI pass"
@@ -969,14 +1018,14 @@ pub data Resolver = Resolver
 
 @cfg test
 instance crate::caps::Agent Resolver
-  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
   session it brief dir _limit =
     path = "{dir}/Cargo.toml"
     text = (std::fs::read_to_string $ &path).unwrap_or_default ()
     | !(brief.contains "conflicts with the default branch" && brief.contains "- Cargo.toml") = id_effect::fail $ EqError::Agent $ "the brief names no conflict".to_string ()
     | _                                                                                    =
       (std::fs::write (&path) $ crate::sim::ours_of $ &text).ok ()
-      id_effect::succeed (())
+      id_effect::succeed $ String::new ()
 
 @cfg test
 is_rebuild_of_mid : &Action -> bool
