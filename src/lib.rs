@@ -73,4 +73,6 @@ voltaic!(model_tests);
 voltaic!(release);
 voltaic!(metrics);
 
+voltaic!(doctor);
+
 voltaic!(app);

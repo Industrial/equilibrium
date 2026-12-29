@@ -250,6 +250,17 @@ instance ForgeRead Live
   topical : &Self -> Discover -> Effect (Vec RepoId) EqError HNil
   topical it d = topical_live it d
 
+-- REST reads for `doctor` (doctor.vlt): a 404 is None; `raw` asks for a
+-- file's own text instead of the contents API's JSON.
+rest_args : String -> bool -> Vec String
+rest_args path raw =
+  | raw = ["-H".to_string (), "Accept: application/vnd.github.raw+json".to_string (), path].to_vec ()
+  | _   = [path].to_vec ()
+
+instance crate::doctor::RestRead Live
+  get : &Self -> String -> bool -> Effect (Option String) EqError HNil
+  get it path raw = probe it $ rest_args path raw
+
 pub reader : Live -> ForgeReader
 reader l = ForgeReader $ Arc::new l
 

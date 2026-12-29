@@ -254,6 +254,33 @@ program cmd c =
   | cmd is Command::Watch { interval, json, .. }                  = watch_of c interval json
   | _                                                             = succeed (())
 
+-- `doctor`: the configuration is optional (its `[github] token_file`, when
+-- there is one); every check of every repository said; a failure fails.
+doctor_program : Command -> Effect () Failure HNil
+doctor_program cmd =
+  | cmd is Command::Doctor { config, repos } = doctor_run (config.clone ()) $ repos.clone ()
+  | _                                        = succeed (())
+
+doctor_run : String -> Vec crate::model::RepoId -> Effect () Failure HNil
+doctor_run path repos =
+  file = (loaded $ &path).ok ().and_then (\c -> c.token_file)
+  live = crate::forge::Live {
+    runner = crate::proc::live $ crate::proc::default_env (),
+    gh = "gh".to_string (),
+    token = crate::token::Source {
+      fixed = token (),
+      file,
+    },
+    label = "equilibrium".to_string (),
+  }
+  rest = crate::doctor::RestReader $ std::sync::Arc::new live
+  ((crate::doctor::doctor rest (crate::out::live ()) repos).map_err failure).flat_map (\failed -> doctor_verdict failed)
+
+doctor_verdict : usize -> Effect () Failure HNil
+doctor_verdict failed =
+  | failed == 0 = succeed (())
+  | _           = fail $ Failure "doctor: {failed} check(s) failed"
+
 -- ------------------------------------------------------------ main
 
 config_path : &Command -> Option String
@@ -262,6 +289,7 @@ config_path cmd =
   | cmd is Command::Planned { config, .. }   = Some $ config.clone ()
   | cmd is Command::Reconcile { config, .. } = Some $ config.clone ()
   | cmd is Command::Watch { config, .. }     = Some $ config.clone ()
+  | cmd is Command::Doctor { config, .. }    = Some $ config.clone ()
   | _                                        = None
 
 loaded : &str -> Result Config String
@@ -299,6 +327,11 @@ configured args =
   default_config = (std::env::var "EQUILIBRIUM_CONFIG").unwrap_or ("equilibrium.toml".to_string ())
   cmd            = (parse (&args) default_config).unwrap_or Command::Help
   path           = (config_path $ &cmd).unwrap_or_default ()
+  | cmd is Command::Doctor { .. } = run_main (terminable $ supervised $ doctor_program cmd) HNil (RunMainConfig::default ())
+  | _                             = with_config cmd path
+
+with_config : Command -> String -> std::process::ExitCode
+with_config cmd path =
   | loaded (&path) is Err e = config_error e
   | loaded (&path) is Ok c  = run_main (terminable $ supervised $ program cmd c) HNil (RunMainConfig::default ())
 
