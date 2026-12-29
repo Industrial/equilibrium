@@ -13,7 +13,9 @@
 --   nothing behind                              —
 --   behind, a dependency unsettled              Waiting
 --   behind, no pull request                     Update (fork: downstream)
---   open pull request, target changed           Update (rewrite, attempts reset)
+--   open pull request, target changed           Update (rewrite, attempts reset;
+--                                               on top of agent work when it
+--                                               moves the same deps, #22)
 --   open, owned, conflicts with the default branch (#21; before CI, which
 --   GitHub does not run on a conflicting pull request):
 --     no agent work on it (attempt=0)           Update (rebuilt from it)

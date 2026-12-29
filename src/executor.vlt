@@ -24,7 +24,7 @@ import crate::eco::{edit, lock_files_for, relock}
 import crate::error::{EqError, lifted}
 import crate::fix::{Briefing, Limits, brief, conflict_brief, refusal}
 import crate::lane::branch_of
-import crate::marker::{closes_of, issue_body, issue_title, message_of, parse, pull_body, sanitized, title_of, with_marker, with_summary, without_summary}
+import crate::marker::{closes_of, issue_body, issue_title, message_of, moved_by, moved_of, parse, pull_body, sanitized, title_of, with_marker, with_summary, without_summary}
 import crate::metrics::{Metrics, action_done}
 import crate::model::{Action, Bump, Marker, Pull, PullState, RepoId, Target, action_repo}
 import crate::release::{RELEASE_BRANCH, changelog, flake_versioned, release_title, versioned}
@@ -340,6 +340,21 @@ pub data Job
   pub pull   (Option Pull)
   pub issue  (Option crate::model::Issue)
 
+-- Where a new target is built when the old one's branch carries an agent's
+-- work (#22): the pull request's head, so the agent's commits stay and the
+-- update's edits and relock go on top. Only for our own open pull request
+-- with attempts spent on it (marker `attempt > 0`) whose old target moved the
+-- same dependencies in the same manifests (a newer release of them, say a
+-- patch during a major port); otherwise None, and the update is built from
+-- the default branch as before.
+pub carried : &Job -> Option String
+carried job =
+  p = (job.pull.as_ref ())?
+  m = (parse $ &p.body)?
+  fresh = job.fork || p.state != PullState::Open || m.attempt == 0 || m.target == job.target.hash
+  | fresh || moved_of (&p.body) != moved_by (&job.target) = None
+  | _                                                     = Some $ p.head_sha.clone ()
+
 updated : WriteCaps -> Exec -> Job -> Effect String EqError HNil
 updated caps ex job = effect!
   let Job { repo, base: _, head, branch, lane, target: t, fork, pull: _, issue } = job.clone();
@@ -353,7 +368,10 @@ updated caps ex job = effect!
   let dir = work_dir(&ex.work, &repo, &t.hash);
   let (c, e, tt, rem, to) = (caps.clone(), ex.clone(), t.clone(), remote.clone(), branch_of(&lane));
   let lease = lease_of(fork, branch.clone());
-  let pushed = ~in_worktree(caps.clone(), ex.clone(), repo.clone(), head.clone(), dir, move |d| edited_and_pushed(c, e, tt, rem, to, lease, d));
+  // An agent's work on the old target is kept: the update is made on top of it (#22).
+  let kept = carried(&job);
+  let rev = kept.clone().unwrap_or_else(|| head.clone());
+  let pushed = ~in_worktree(caps.clone(), ex.clone(), repo.clone(), rev, dir, move |d| edited_and_pushed(c, e, tt, rem, to, lease, d));
   let issue_number = if fork || !lane.is_empty() { None } else { Some(~tracked(caps.clone(), ex.clone(), repo.clone(), t.clone(), issue.clone())) };
   let opened = ~pulled(caps.clone(), ex.clone(), job, remote.owner.clone(), issue_number);
   if !fork {
@@ -372,7 +390,8 @@ updated caps ex job = effect!
       ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.arm_merge(r.clone(), node.clone())));
     }
   }
-  if pushed { format!("{} → {}", opened.url, t.hash) } else { format!("{} (branch already at {})", opened.url, t.hash) }
+  let on = if kept.is_some() { ", on top of the agent's work" } else { "" };
+  if pushed { format!("{} → {}{on}", opened.url, t.hash) } else { format!("{} (branch already at {})", opened.url, t.hash) }
 
 -- The pull request, opened or refreshed (attempts reset: a new target).
 -- `owner`: the owner of the repository the branch was pushed to.

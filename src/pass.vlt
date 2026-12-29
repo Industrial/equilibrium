@@ -740,6 +740,43 @@ test "#24: the agent's summary is said on the pull request and its issue, and qu
   assert_eq! \-> said.len () \-> 2
   assert_ne! \-> said[0].split_whitespace ().nth 2 \-> said[1].split_whitespace ().nth 2
 
+test "#22: a new release during an agent's port is made on top of the agent's work, not over it"
+  sim = chain ()
+  set_red (&sim) "o/mid" 3
+  s = setup (&chain_members ()) "keep-agent-work"
+  add_release (&sim) "o/lib" "v1.1.0"
+  -- the update goes red; the first attempt's fix is pushed (red too, and so is
+  -- the next push: it stays open)
+  pass_and_tick (&sim) $ &s
+  pass_and_tick (&sim) $ &s
+  assert_eq! \-> crate::sim::branch_file (&sim) "o/mid" "FIXED" \-> Some $ "fixed\n".to_string ()
+  -- a patch release while the port is under way
+  add_release (&sim) "o/lib" "v1.1.1"
+  p = ok $ reconcile (reads_of $ sim.clone ()) (writes_of $ sim.clone ()) (s.clone ()) None
+  tick $ &sim
+  assert! \-> p.plan.actions.iter ().any (\a -> is_rebuild_of_mid a)
+  assert! \-> p.outcomes.iter ().any (\o -> (crate::report::outcome_text o).contains "on top of the agent's work")
+  -- the agent's file is still on the branch, under the new version
+  assert_eq! \-> crate::sim::branch_file (&sim) "o/mid" "FIXED" \-> Some $ "fixed\n".to_string ()
+  assert! \-> (crate::sim::branch_file (&sim) "o/mid" "Cargo.toml").unwrap_or_default ().contains "tag = \"v1.1.1\""
+  converge (&sim) (&s) 20
+  -- the first attempt's work landed (a later attempt added to it)
+  assert! \-> (head_file (&sim) "o/mid" "FIXED").unwrap_or_default ().starts_with "fixed\n"
+  assert_eq! \-> tag_of_dep (&sim) "o/mid" "lib" \-> Some $ "v1.1.1".to_string ()
+
+test "#22: with no agent work on the branch, a new release rebuilds it from the default branch"
+  sim = chain ()
+  s   = setup (&chain_members ()) "rebuild-no-agent"
+  set_red (&sim) "o/mid" 1
+  add_release (&sim) "o/lib" "v1.1.0"
+  pass_and_tick (&sim) $ &s
+  add_release (&sim) "o/lib" "v1.1.1"
+  p = ok $ reconcile (reads_of $ sim.clone ()) (writes_of $ sim.clone ()) (s.clone ()) None
+  tick $ &sim
+  assert! \-> p.plan.actions.iter ().any (\a -> is_rebuild_of_mid a)
+  assert! \-> !(p.outcomes.iter ().any (\o -> (crate::report::outcome_text o).contains "on top of the agent's work"))
+  assert_eq! \-> crate::sim::branch_file (&sim) "o/mid" "FIXED" \-> None
+
 test "#24: an attempt's journal line ends with the last line of the agent's summary"
   assert_eq! \-> crate::executor::summary_line "a\nall green now" \-> "; the agent said: all green now"
   assert_eq! \-> crate::executor::summary_line "" \-> ""
