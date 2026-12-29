@@ -8,7 +8,7 @@ import std::time::Duration
 import toml_edit::{DocumentMut, Item, Table, TableLike}
 
 import crate::error::EqError
-import crate::model::{RepoId, parse_repo_id, shown}
+import crate::model::{Discover, RepoId, parse_repo_id, shown}
 
 -- The LLM CLI: the command (`{brief}` / `{brief_file}` are filled in per
 -- session), attempts per target, sessions at once, each session's limit, and
@@ -44,6 +44,7 @@ pub data RepoConfig
 pub data Config
   pub agent      AgentConfig
   pub repos      (Vec RepoConfig)
+  pub discover   (Vec Discover)
   pub observe    usize
   pub jobs       usize
   pub git_jobs   usize
@@ -97,6 +98,16 @@ timeout = "45m"
 # for ports to a new major version that touch most of a repository.
 max_files = 50
 max_lines = 2000
+
+# Members found by GitHub topic on every pass, beside the [[repo]] list: a
+# repository given the topic is managed from the next pass on, with the
+# defaults of a [[repo]] (one listed there too keeps its own settings).
+# `owner` keeps one owner's repositories; `installed = true` only the ones the
+# GitHub App installation ([github] token_file) is installed on.
+[[discover]]
+topic = "id-v"
+owner = "Industrial"
+installed = true
 
 [[repo]]
 github = "Industrial/id_effect"
@@ -380,10 +391,49 @@ repo_of t =
     split,
   })
 
--- Every [[repo]], each repository once.
-repos_of : Option (&Item) -> Result (Vec RepoConfig) EqError
-repos_of item =
-  listed  = (item.ok_or (problem $ "no repositories: add at least one [[repo]]".to_string ()))?
+-- A GitHub topic or login: letters, digits and `-` (and `_`, `.` in a
+-- login), so it goes into a search query as it is.
+word_ok : &str -> bool -> bool
+word_ok text login = !text.is_empty () && text.len () <= 100 && text.chars ().all (\c -> c.is_ascii_alphanumeric () || c == '-' || login && (c == '_' || c == '.'))
+
+discover_of : &Table -> Result Discover EqError
+discover_of t =
+  known = ["topic", "owner", "installed"]
+  (closed t "discover." $ &known)?
+  item  = ((t.get "topic").ok_or (problem $ "every [[discover]] needs `topic = \"…\"`".to_string ()))?
+  topic = (text_of item "discover." "topic")?
+  owner = (optional_text t "discover." "owner")?
+  | !(word_ok (&topic) false) || topic.to_lowercase () != topic =
+    return Err $ problem "`discover.topic` must be a GitHub topic (lowercase letters, digits, -), not {topic | ?}"
+  | owner.as_ref ().is_some_and (\o -> !(word_ok o true)) =
+    return Err $ problem "`discover.owner` must be a GitHub login, not {owner | ?}"
+  installed = (flag_or t "discover." "installed" false)?
+  Ok (Discover {
+    topic,
+    owner,
+    installed,
+  })
+
+-- Every [[discover]], none when there are none.
+discovers_of : Option (&Item) -> Result (Vec Discover) EqError
+discovers_of item =
+  | item is None   = Ok $ Vec::new ()
+  | item is Some i =
+    tables  = (i.as_array_of_tables ().ok_or (problem $ "`discover` must be [[discover]] tables".to_string ()))?
+    mut out = Vec::new () : Vec Discover
+    mut it = tables.iter ().into_iter ()
+    loop
+      Some t = it.next () else break
+      out.push ((discover_of t)?)
+    Ok out
+
+-- Every [[repo]], each repository once. None at all only when `[[discover]]`
+-- finds them (`discovering`).
+repos_of : Option (&Item) -> bool -> Result (Vec RepoConfig) EqError
+repos_of item discovering =
+  | item.is_none () && discovering =
+    return Ok $ Vec::new ()
+  listed  = (item.ok_or (problem $ "no repositories: add at least one [[repo]] or [[discover]]".to_string ()))?
   tables  = (listed.as_array_of_tables ().ok_or (problem $ "`repo` must be [[repo]] tables".to_string ()))?
   mut out = Vec::new () : Vec RepoConfig
   mut it = tables.iter ().into_iter ()
@@ -405,12 +455,13 @@ pub parse : &str -> Result Config EqError
 parse text =
   doc   = ((DocumentMut::from_str text).map_err (\e -> problem $ e.to_string ()))?
   t     = doc.as_table ()
-  known = ["label", "interval", "cache", "limits", "git", "github", "agent", "repo"]
+  known = ["label", "interval", "cache", "limits", "git", "github", "agent", "repo", "discover"]
   (closed t "" $ &known)?
   agent      = (agent_of $ t.get "agent")?
   limits     = (limits_of $ t.get "limits")?
   git        = (git_of $ t.get "git")?
-  repos      = (repos_of $ t.get "repo")?
+  discover   = (discovers_of $ t.get "discover")?
+  repos      = (repos_of (t.get "repo") $ !discover.is_empty ())?
   label      = (word_or t "" "label" "equilibrium")?
   interval   = (duration_or t "" "interval" "10m")?
   cache      = (optional_text t "" "cache")?
@@ -418,6 +469,7 @@ parse text =
   Ok (Config {
     agent,
     repos,
+    discover,
     observe = limits.observe,
     jobs = limits.jobs,
     git_jobs = limits.git,
@@ -505,6 +557,26 @@ test "the example parses and says what it shows"
   assert_eq! \-> (c.observe, c.jobs, c.git_jobs) \-> (8, 4, 4)
   brief = "{{brief}}"
   assert! \-> EXAMPLE.contains brief
+  assert_eq! \-> c.discover \-> [Discover {
+    topic = "id-v".to_string (),
+    owner = Some $ "Industrial".to_string (),
+    installed = true,
+  }].to_vec ()
+
+test "[[discover]]: by topic alone, with no [[repo]]; topics and owners are checked words"
+  c = (parse "[[discover]]\ntopic = \"id-v\"\n").expect "discovery alone"
+  assert! \-> c.repos.is_empty ()
+  assert_eq! \-> c.discover \-> [Discover {
+    topic = "id-v".to_string (),
+    owner = None,
+    installed = false,
+  }].to_vec ()
+  assert! \-> (config_error "[[discover]]\nowner = \"o\"\n").contains "needs `topic"
+  assert! \-> (config_error "[[discover]]\ntopic = \"id v\"\n").contains "must be a GitHub topic"
+  assert! \-> (config_error "[[discover]]\ntopic = \"ID-V\"\n").contains "must be a GitHub topic"
+  assert! \-> (config_error "[[discover]]\ntopic = \"x\"\nowner = \"a+b\"\n").contains "must be a GitHub login"
+  assert! \-> (config_error "[[discover]]\ntopic = \"x\"\ncolour = \"red\"\n").contains "colour"
+  assert! \-> (config_error "label = \"x\"\n").contains "no repositories"
 
 test "every key, set"
   text = """label = "eq"

@@ -100,7 +100,14 @@ ignore = ["voltaic-driver"]   # dependencies to leave where they are (noted in s
 [[repo]]
 github = "Industrial/nixos-dotfiles"
 split  = ["rust/tools/*"]  # each child directory its own lane (see below)
+
+[[discover]]               # members by GitHub topic, asked every pass: a repository
+topic     = "id-v"         # given the topic is managed from the next pass on, with
+owner     = "Industrial"   # [[repo]] defaults (a listed one keeps its own settings);
+installed = true           # only the GitHub App installation's repositories
 ```
+
+With `[[discover]]`, the `[[repo]]` list may be empty.
 
 ### Releases
 

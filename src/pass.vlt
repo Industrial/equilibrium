@@ -23,6 +23,7 @@ import crate::planner::{Analysis, Member, Settings, analyse, plan}
 @derive Debug Clone
 pub data Setup
   pub members  (Vec Member)
+  pub discover (Vec crate::model::Discover)
   pub settings Settings
   pub exec     Exec
   pub observe  usize
@@ -60,6 +61,7 @@ setup_of c work =
   }
   Setup {
     members = members_of c,
+    discover = c.discover.clone (),
     settings = Settings {
       max_attempts = c.agent.max_attempts,
       concurrency = c.agent.concurrency,
@@ -68,6 +70,48 @@ setup_of c work =
     observe = c.observe,
     max_wait = c.max_wait,
   }
+
+-- The setup with this pass's members: the listed ones, then the repositories
+-- each `[[discover]]` entry finds that are not listed, with a [[repo]]'s
+-- defaults. Asked every pass, so a repository given the topic is a member
+-- from the next pass on with no configuration change.
+pub with_discovered : ReadCaps -> Setup -> Effect Setup EqError HNil
+with_discovered caps s =
+  | s.discover.is_empty () = id_effect::succeed s
+  | _                      =
+    forge   = caps.forge.clone ()
+    breaker = s.exec.breaker.clone ()
+    wait    = s.max_wait
+    asks    = s.discover.clone ()
+    (id_effect::for_each_par asks (move \d -> topical_read (forge.clone ()) (breaker.clone ()) wait d) id_effect::Concurrency::Sequential).map (move \found -> with_found s found)
+
+topical_read : crate::caps::ForgeReader -> id_effect_resilience::CircuitBreaker -> Duration -> crate::model::Discover -> Effect (Vec RepoId) EqError HNil
+topical_read forge breaker wait d = crate::policy::guarded breaker (crate::policy::patient wait (std::sync::Arc::new $ move \-> forge.0.topical (d.clone ())))
+
+-- The listed members, then the found repositories not among them.
+pub with_found : Setup -> Vec (Vec RepoId) -> Setup
+with_found s found =
+  mut members = s.members.clone ()
+  all         = found.concat ()
+  mut it = all.into_iter ()
+  loop
+    Some r = it.next () else break
+    | !(members.iter ().any (\m -> m.repo == r)) = members.push (found_member r)
+  Setup {
+    members,
+    ...s
+  }
+
+-- A found repository, as a [[repo]] naming only it would be.
+found_member : RepoId -> Member
+found_member repo = Member {
+  repo,
+  release = true,
+  manifests = Vec::new (),
+  publish = false,
+  ignore = Vec::new (),
+  split = Vec::new (),
+}
 
 pub world_of : ReadCaps -> Setup -> Effect World EqError HNil
 world_of caps s = (observe caps (s.members.clone ()) s.observe s.max_wait (s.exec.breaker.clone ())).with_span "observe"
@@ -86,6 +130,11 @@ analysed members w =
 -- `plan` (and `reconcile --dry-run`): the world and its plan, nothing done.
 pub planned : ReadCaps -> Setup -> Effect (World, Plan) EqError HNil
 planned caps s =
+  again = caps.clone ()
+  (with_discovered caps s).flat_map (move \found -> planned_as again found)
+
+planned_as : ReadCaps -> Setup -> Effect (World, Plan) EqError HNil
+planned_as caps s =
   members  = s.members.clone ()
   settings = s.settings.clone ()
   (world_of caps s).map (move \w -> plan_pair (&members) (&settings) w)
@@ -255,6 +304,7 @@ setup repos name =
   }
   Setup {
     members,
+    discover = Vec::new (),
     settings = Settings {
       max_attempts = 2,
       concurrency = 3,
@@ -1408,3 +1458,56 @@ test "metrics: agent attempts and rate-limit waits are counted"
     limited += done.metrics.rate_limited
   assert_eq! \-> attempts \-> 2
   assert_eq! \-> limited \-> 1
+
+-- ------------------------------------------------------------ discovery by topic (C1)
+
+@cfg test
+updates : &Plan -> &str -> bool
+updates p name = p.actions.iter ().any (\a -> a is Action::Update { .. } && shown_repo (&action_repo a) == name)
+
+@cfg test
+shown_repo : &RepoId -> String
+shown_repo r = crate::model::shown r
+
+@cfg test
+discovering : Setup -> Setup
+discovering base = Setup {
+  discover = [crate::model::Discover {
+    topic = "id-v".to_string (),
+    owner = Some $ "O".to_string (),
+    installed = true,
+  }].to_vec (),
+  ...base
+}
+
+test "C1: a repository given the topic is a member from the next pass on, with no configuration change"
+  sim = new "me"
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
+  add_release (&sim) "o/lib" "v1.0.0"
+  dep = [("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()
+  add_repo (&sim) "o/tool" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "tool" (dep.clone ()))].to_vec ())
+  add_repo (&sim) "o/old" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "old" (dep.clone ()))].to_vec ())
+  add_repo (&sim) "x/theirs" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "theirs" (dep.clone ()))].to_vec ())
+  crate::sim::set_archived (&sim) "o/old"
+  crate::sim::set_topic (&sim) "o/old" "id-v"
+  crate::sim::set_topic (&sim) "x/theirs" "id-v"
+  crate::sim::set_topic (&sim) "o/lib" "id-v"
+  add_release (&sim) "o/lib" "v1.1.0"
+  s = discovering $ setup (&["o/lib"]) "discover-topic"
+  -- not tagged yet: o/tool is no member
+  first = pass_and_tick (&sim) $ &s
+  assert! \-> !(updates (&first) "o/tool")
+  -- archived, or another owner's: never members; o/lib, listed, once
+  assert! \-> !(updates (&first) "o/old") && !(updates (&first) "x/theirs")
+  found = ok $ with_discovered (reads_of $ sim.clone ()) (s.clone ())
+  assert_eq! \-> found.members.len () \-> 1
+  -- the topic is given; the same setup picks it up on the next pass
+  crate::sim::set_topic (&sim) "o/tool" "id-v"
+  found = ok $ with_discovered (reads_of $ sim.clone ()) (s.clone ())
+  names = (found.members.iter ().map (\m -> shown_repo (&m.repo))).collect () : Vec String
+  assert_eq! \-> names \-> ["o/lib".to_string (), "o/tool".to_string ()].to_vec ()
+  assert! \-> found.members[1].release
+  second = pass_and_tick (&sim) $ &s
+  assert! \-> updates (&second) "o/tool"
+  converge (&sim) (&s) 10
+  assert_eq! \-> tag_of_dep (&sim) "o/tool" "lib" \-> Some $ "v1.1.0".to_string ()
