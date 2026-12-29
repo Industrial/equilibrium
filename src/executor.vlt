@@ -24,7 +24,7 @@ import crate::eco::{edit, lock_files_for, relock}
 import crate::error::{EqError, lifted}
 import crate::fix::{Briefing, Limits, brief, conflict_brief, refusal}
 import crate::lane::branch_of
-import crate::marker::{issue_body, issue_title, message_of, parse, pull_body, title_of, with_marker}
+import crate::marker::{closes_of, issue_body, issue_title, message_of, parse, pull_body, sanitized, title_of, with_marker, with_summary, without_summary}
 import crate::metrics::{Metrics, action_done}
 import crate::model::{Action, Bump, Marker, Pull, PullState, RepoId, Target, action_repo}
 import crate::release::{RELEASE_BRANCH, changelog, flake_versioned, release_title, versioned}
@@ -609,23 +609,47 @@ fixed : WriteCaps -> ForgeReader -> Exec -> Fixing -> Target -> Effect String Eq
 fixed caps reader ex job t = effect!
   let Fixing { repo, pull: p, attempt, lock, merge: _ } = job.clone();
   let logs = ~logs_of(reader.clone(), repo.clone(), p.clone()).widen::<EqError>();
-  let briefing = Briefing { attempt, max: ex.max_attempts, limit: ex.agent_timeout, limits: ex.guard_limits };
+  let briefing = Briefing { attempt, max: ex.max_attempts, limit: ex.agent_timeout, limits: ex.guard_limits, previous: crate::marker::summary_of(&p.body) };
   let briefed = Briefed { target: t, briefing, logs };
   // One work tree per pull request and attempt: a repository's fixes run side by side.
   let dir = work_dir(&ex.work, &repo, &format!("fix-{}-{attempt}", p.number));
   let (c, e, j) = (caps.clone(), ex.clone(), job.clone());
-  let verdict = ~in_worktree_locked(caps.clone(), ex.clone(), lock.clone(), repo.clone(), p.head_sha.clone(), dir, move |d| merged_first(c, e, j, briefed, d));
+  let (verdict, summary) = ~in_worktree_locked(caps.clone(), ex.clone(), lock.clone(), repo.clone(), p.head_sha.clone(), dir, move |d| merged_first(c, e, j, briefed, d));
   let f = caps.forge.clone();
-  let (r2, n, body) = (repo.clone(), p.number, marked(&p, attempt, false));
+  let marked_body = marked(&p, attempt, false);
+  // The session's own account of its end (#24): kept in the body for the
+  // next attempt's brief, and said once on the pull request and its issue.
+  let body = if summary.is_empty() { without_summary(&marked_body) } else { with_summary(&marked_body, attempt, &summary) };
+  let (r2, n) = (repo.clone(), p.number);
   ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.edit_body(r2.clone(), n, body.clone())));
-  ~lifted(verdict.map(|what| format!("{} attempt {attempt}: {what}", p.url)))
+  if !summary.is_empty() {
+    let said = summary_comment(attempt, &summary);
+    let mut numbers = vec![p.number];
+    if let Some(issue) = closes_of(&p.body) { numbers.push(issue); }
+    for number in numbers {
+      let (f, r, text) = (caps.forge.clone(), repo.clone(), said.clone());
+      ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.comment(r.clone(), number, text.clone())));
+    }
+  }
+  ~lifted(verdict.map(|what| format!("{} attempt {attempt}: {what}{}", p.url, summary_line(&summary))))
+
+-- The comment that says what an attempt's session said at its end (#24).
+pub summary_comment : u32 -> &str -> String
+summary_comment attempt summary = "equilibrium agent attempt {attempt} ended; the agent's own summary:\n\n```text\n{sanitized summary}\n```"
+
+-- The summary's last line, for the journal's one-line outcome ("" when the
+-- session said nothing).
+pub summary_line : &str -> String
+summary_line summary =
+  | summary.lines ().last () is Some l = "; the agent said: {l.trim ()}"
+  | _                                  = String::new ()
 
 -- The merge of the default branch an attempt on a conflicting pull request
 -- starts with (#21), then the session. git commits the merge as it came out,
 -- conflict markers included, so the diff guard judges only the session's
 -- resolution; a merge without conflicts is pushed with no session at all. A
 -- merge git refuses is the attempt's failure (recorded, like a session's).
-merged_first : WriteCaps -> Exec -> Fixing -> Briefed -> String -> Effect (Result String EqError) EqError HNil
+merged_first : WriteCaps -> Exec -> Fixing -> Briefed -> String -> Effect (Result String EqError, String) EqError HNil
 merged_first caps ex job b dir = effect!
   let Fixing { repo, pull: p, attempt, lock, merge } = job.clone();
   match merge {
@@ -636,10 +660,10 @@ merged_first caps ex job b dir = effect!
     Some(base) => {
       let tried = ~caps.git.0.merge(dir.clone(), base.clone(), merge_message(&base, &p.branch, attempt)).exit::<EqError>();
       match tried.into_result() {
-        Err(cause) => Err(EqError::Agent(format!("merging {}: {}", crate::version::short(&base), cause.fail_option().map(|e| e.to_string()).unwrap_or_else(|| "git died".to_string())))),
+        Err(cause) => (Err(EqError::Agent(format!("merging {}: {}", crate::version::short(&base), cause.fail_option().map(|e| e.to_string()).unwrap_or_else(|| "git died".to_string())))), String::new()),
         Ok(files) if files.is_empty() => {
           ~pushed_over(caps.clone(), ex.clone(), lock.clone(), repo.clone(), p.clone(), dir.clone());
-          Ok(format!("merged {} cleanly and pushed, no session needed", crate::version::short(&base)))
+          (Ok(format!("merged {} cleanly and pushed, no session needed", crate::version::short(&base))), String::new())
         }
         Ok(files) => {
           let text = conflict_brief(&repo, &b.target, &p, &b.briefing, &base, &files);
@@ -673,15 +697,15 @@ pushed_over caps ex lock repo p dir =
 -- redo the same first stretch and be cut off at the same place. CI judges
 -- the pushed head like any other, and auto-merge never merges it red. A
 -- session that fails any other way keeps nothing.
-attempted : WriteCaps -> Exec -> Fixing -> String -> String -> Effect (Result String EqError) EqError HNil
+attempted : WriteCaps -> Exec -> Fixing -> String -> String -> Effect (Result String EqError, String) EqError HNil
 attempted caps ex job text dir = effect!
   let Fixing { repo, pull: p, attempt, lock, merge: _ } = job;
   let session = ~caps.bounds.agent.with_permit(caps.agent.0.session(text, dir.clone(), ex.agent_timeout)).exit::<EqError>();
-  let ended = match session.into_result() {
-    Ok(()) => None,
-    Err(cause) => Some(EqError::Agent(cause.fail_option().map(|e| agent_reason(&e)).unwrap_or_else(|| "the session died".to_string()))),
+  let (ended, summary) = match session.into_result() {
+    Ok(said) => (None, said),
+    Err(cause) => (Some(EqError::Agent(cause.fail_option().map(|e| agent_reason(&e)).unwrap_or_else(|| "the session died".to_string()))), String::new()),
   };
-  match ended {
+  let outcome = match ended {
     Some(e) if !crate::agent::timed_out(&e) => Err(e),
     _ => {
       let changes = ~caps.git.0.changes(dir.clone());
@@ -699,7 +723,8 @@ attempted caps ex job text dir = effect!
         }
       }
     }
-  }
+  };
+  (outcome, summary)
 
 -- An agent error's reason, without the "agent: " its Display adds.
 agent_reason : &EqError -> String

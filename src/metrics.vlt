@@ -202,7 +202,7 @@ pub data CountedAgent
   metrics Metrics
 
 instance Agent CountedAgent
-  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
   session it brief dir limit = attempt (&it.metrics) (it.inner.0.session brief dir limit)
 
 -- The capabilities of one pass, each counted into `m`.

@@ -195,9 +195,11 @@ instance Clone GitTool
 -- The LLM CLI: one session with `brief` in the work tree `dir`, bounded by
 -- `limit` (the process group is killed when it runs out). It may edit files
 -- and nothing else: it gets no GitHub token, and equilibrium commits and
--- pushes what it leaves behind after the diff guard.
+-- pushes what it leaves behind after the diff guard. A session that ends
+-- well answers the end of what it printed on stdout: its own account of what
+-- it did and what it left (#24), and nothing of its environment.
 pub class Agent
-  session : &Self -> String -> String -> Duration -> Effect () EqError HNil
+  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
 
 pub newtype AgentTool = AgentTool (pub Arc (dyn Agent + Send + Sync))
 
