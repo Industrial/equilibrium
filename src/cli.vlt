@@ -31,6 +31,9 @@ pub data Command
     config   String
     interval (Option Duration)
     json     bool
+  | Doctor
+    config String
+    repos  (Vec RepoId)
   | Example
   | Help
   | Version
@@ -42,6 +45,7 @@ usage:
   equilibrium plan      [--config FILE] [--json]
   equilibrium reconcile [--config FILE] [--dry-run] [--only OWNER/REPO] [--fail-on-needs-human] [--json]
   equilibrium watch     [--config FILE] [--interval DURATION] [--json]
+  equilibrium doctor    [--config FILE] OWNER/REPO...
   equilibrium example-config
   equilibrium --help | --version
 
@@ -69,7 +73,33 @@ parse args default_config =
   | args.first ().map (\a -> a.as_str ()) is Some "help"           = Ok Help
   | args.first ().map (\a -> a.as_str ()) is Some "--version"      = Ok Version
   | args.first ().map (\a -> a.as_str ()) is Some "example-config" = Ok Example
+  | args.first ().map (\a -> a.as_str ()) is Some "doctor"         = doctor_of (&args[1..args.len ()]) default_config
   | args.first ().map (\a -> a.as_str ()) is Some sub              = sub_command (sub.to_string ()) (&args[1..args.len ()]) default_config
+
+-- `doctor [--config FILE] OWNER/REPO…`: at least one repository.
+doctor_of : &[String] -> String -> Result Command String
+doctor_of rest default_config =
+  mut config = default_config
+  mut repos : Vec RepoId = Vec::new ()
+  mut i = 0
+  loop
+    | !(i < rest.len ()) =
+      break
+    a = rest[i].as_str ()
+    | a == "--config" =
+      config := ((rest.get (i + 1)).cloned ().ok_or "--config needs a value")?
+      i += 1
+    | a.starts_with "-" =
+      return Err "{a} does not apply to `doctor`"
+    | !(a.starts_with "-") =
+      repos.push (((parse_repo_id a).ok_or "doctor wants OWNER/REPO, not {a}")?)
+    i += 1
+  | repos.is_empty () =
+    return Err $ "doctor wants at least one OWNER/REPO".to_string ()
+  Ok (Doctor {
+    config,
+    repos,
+  })
 
 sub_command : String -> &[String] -> String -> Result Command String
 sub_command sub rest default_config =
@@ -220,6 +250,15 @@ test "each subcommand with its options"
     interval = Some $ Duration::from_secs 900,
     json = false,
   })
+
+test "doctor takes repositories and an optional --config"
+  assert_eq! \-> parsed $ &["doctor", "Industrial/id_vgc", "--config", "x.toml", "o/b"] \-> Ok (Doctor {
+    config = "x.toml".to_string (),
+    repos = [crate::model::repo_id "industrial" "id_vgc", crate::model::repo_id "o" "b"].to_vec (),
+  })
+  assert! \-> (parsed $ &["doctor"]).unwrap_err ().contains "at least one"
+  assert! \-> (parsed $ &["doctor", "nope"]).unwrap_err ().contains "OWNER/REPO"
+  assert! \-> (parsed $ &["doctor", "o/a", "--json"]).unwrap_err ().contains "--json"
 
 test "a pass reports as JSON with --json"
   assert_eq! \-> parsed $ &["reconcile", "--json"] \-> Ok (Reconcile {

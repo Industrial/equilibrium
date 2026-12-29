@@ -46,6 +46,7 @@ equilibrium status    [--config FILE] [--json | --dot]
 equilibrium plan      [--config FILE] [--json]
 equilibrium reconcile [--config FILE] [--dry-run] [--only OWNER/REPO] [--fail-on-needs-human] [--json]
 equilibrium watch     [--config FILE] [--interval DURATION] [--json]
+equilibrium doctor    [--config FILE] OWNER/REPO...
 equilibrium example-config
 ```
 
@@ -55,6 +56,12 @@ equilibrium example-config
 - `reconcile` — one pass: observe, plan, act; for cron or CI.
 - `watch` — a pass every interval (default `10m`); SIGTERM and Ctrl-C stop it
   cleanly.
+- `doctor` — whether each repository keeps the contract equilibrium relies on:
+  Cargo.toml version = newest tag, CHANGELOG.md, `.github/workflows/publish.yml`,
+  a ruleset on the default branch with required checks (`coverage` among them is
+  a warning for now), auto-merge allowed, the GitHub App installed (known only
+  with an installation token), topic `id-v`. One line per check; exit 1 on any
+  failure. The configuration is optional (only its `token_file` is used).
 
 The configuration defaults to `$EQUILIBRIUM_CONFIG`, else `./equilibrium.toml`.
 GitHub access: `[github] token_file` (read again for every call, for a rotating

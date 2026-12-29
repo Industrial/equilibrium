@@ -1,0 +1,338 @@
+-- `equilibrium doctor OWNER/REPO…` (C5): whether a repository keeps the
+-- contract equilibrium and the id_v* template rely on, one line per check:
+--
+--   version     the Cargo.toml version is the newest version tag's;
+--   changelog   CHANGELOG.md exists (release pull requests add a section);
+--   publish     .github/workflows/publish.yml exists (a tag publishes);
+--   ruleset     a ruleset on the default branch requires status checks;
+--   coverage    `coverage` is one of them: a warning only, for now (owner,
+--               2026-12-29: coverage is not a required check yet);
+--   auto-merge  the repository allows auto-merge;
+--   app         the GitHub App installation has the repository (known only
+--               with an installation's token, `[github] token_file`; a
+--               warning otherwise);
+--   topic       the repository carries the topic `id-v` ([[discover]]).
+--
+-- Reads are effects over `RestRead`; the verdicts are pure (`checks`). Any
+-- failure fails the command (exit 1); warnings do not.
+
+import std::sync::Arc
+
+import id_effect::{Concurrency, Effect, HNil, Never, effect, for_each_par, succeed}
+import semver::Version
+import serde_json::Value
+
+import crate::caps::OutTool
+import crate::error::EqError
+import crate::github::{Listed, installation_page, version_of_tag}
+import crate::model::{RepoId, shown}
+
+-- GitHub's REST API, read-only: the body at `path`, None for a 404. `raw`
+-- asks for a file's own text instead of the contents API's JSON.
+pub class RestRead
+  get : &Self -> String -> bool -> Effect (Option String) EqError HNil
+
+pub newtype RestReader = RestReader (pub Arc (dyn RestRead + Send + Sync))
+
+instance Clone RestReader
+  clone : &Self -> Self
+  clone it = RestReader $ Arc::clone $ &it.0
+
+-- The topic a managed repository carries.
+pub const TOPIC : &str = "id-v"
+
+-- The required check that is a warning, not a failure, when missing.
+pub const COVERAGE : &str = "coverage"
+
+@derive Debug Clone Copy PartialEq Eq
+pub data Verdict
+  = Pass
+  | Warn
+  | Fail
+
+@derive Debug Clone PartialEq Eq
+pub data Check
+  pub name    String
+  pub verdict Verdict
+  pub detail  String
+
+-- What the checks are judged on, as GitHub answered (None: not there).
+-- `installed` None: the token cannot tell.
+@derive Debug Clone PartialEq Eq Default
+pub data Facts
+  pub repo      (Option String)
+  pub cargo     (Option String)
+  pub tags      (Option String)
+  pub changelog bool
+  pub publish   bool
+  pub rules     (Option String)
+  pub installed (Option bool)
+
+-- ------------------------------------------------------------ verdicts (pure)
+
+check : &str -> Verdict -> String -> Check
+check name verdict detail = Check {
+  name = name.to_string (),
+  verdict,
+  detail,
+}
+
+json : Option (&str) -> Option Value
+json text = text.and_then (\t -> (serde_json::from_str t : Result Value serde_json::Error).ok ())
+
+-- The repository's default branch, from its REST object ("main" when unknown).
+pub default_branch : &str -> String
+default_branch repo =
+  v = json $ Some repo
+  (v.and_then (\d -> text_at (&d) "/default_branch")).unwrap_or ("main".to_string ())
+
+-- The text at a JSON pointer.
+text_at : &Value -> &str -> Option String
+text_at v ptr =
+  x = (v.pointer ptr)?
+  s = x.as_str ()?
+  Some $ s.to_string ()
+
+-- The array at a JSON pointer, empty when there is none.
+array_at : &Value -> &str -> Vec Value
+array_at v ptr =
+  | v.pointer ptr is Some x = (x.as_array ()).cloned ().unwrap_or_default ()
+  | _                       = Vec::new ()
+
+-- The version a Cargo.toml says: the package's, else the workspace's.
+pub cargo_version : &str -> Option Version
+cargo_version text =
+  doc  = ((text.parse () : Result toml_edit::DocumentMut toml_edit::TomlError)).ok ()?
+  own  = item_str (doc.get "package") "version"
+  ws   = (doc.get "workspace").and_then (\w -> w.get "package")
+  wide = item_str ws "version"
+  text = (own.or wide)?
+  (Version::parse $ &text).ok ()
+
+-- The string at `key` of a TOML table, if any.
+item_str : Option (&toml_edit::Item) -> &str -> Option String
+item_str table key =
+  t = table?
+  v = (t.get key)?
+  s = v.as_str ()?
+  Some $ s.to_string ()
+
+-- The newest version among a REST tag list's names.
+pub newest_tag : &str -> Option Version
+newest_tag tags =
+  doc   = (json $ Some tags)?
+  list  = doc.as_array ()?
+  names = (list.iter ().filter_map (\t -> text_at t "/name")).collect () : Vec String
+  (names.iter ().filter_map (\n -> version_of_tag n)).max ()
+
+-- The status checks the default branch's rulesets require.
+pub required_checks : &str -> Vec String
+required_checks rules =
+  doc   = json $ Some rules
+  all   = (doc.map (\d -> array_at (&d) "")).unwrap_or_default ()
+  mut out = ((all.iter ().filter (\r -> is_status_rule r)).flat_map (\r -> contexts_of r)).collect () : Vec String
+  out.sort ()
+  out.dedup ()
+  out
+
+contexts_of : &Value -> Vec String
+contexts_of rule = ((array_at rule "/parameters/required_status_checks").iter ().filter_map (\c -> text_at c "/context")).collect ()
+
+is_status_rule : &Value -> bool
+is_status_rule r = text_at r "/type" == Some ("required_status_checks".to_string ())
+
+-- Whether the ruleset rules on the branch are any at all.
+rules_any : &str -> bool
+rules_any rules = ((json $ Some rules).map (\d -> !((array_at (&d) "").is_empty ()))).unwrap_or false
+
+version_check : &Facts -> Check
+version_check f =
+  cargo = f.cargo.as_deref ().and_then cargo_version
+  tag   = f.tags.as_deref ().and_then newest_tag
+  | f.cargo.is_none () = check "version" Verdict::Fail $ "no Cargo.toml at the default branch".to_string ()
+  | cargo.is_none ()   = check "version" Verdict::Fail $ "Cargo.toml names no version".to_string ()
+  | tag.is_none ()     = check "version" Verdict::Fail "Cargo.toml {cargo.clone ().unwrap_or (Version::new 0 0 0)}, but no version tag"
+  | cargo == tag       = check "version" Verdict::Pass "Cargo.toml {cargo.clone ().unwrap_or (Version::new 0 0 0)} = newest tag"
+  | _                  = check "version" Verdict::Fail "Cargo.toml {cargo.clone ().unwrap_or (Version::new 0 0 0)}, newest tag v{tag.clone ().unwrap_or (Version::new 0 0 0)}"
+
+file_check : &str -> &str -> bool -> Check
+file_check name path there =
+  | there = check name Verdict::Pass $ path.to_string ()
+  | _     = check name Verdict::Fail "no {path}"
+
+ruleset_check : &Facts -> Check
+ruleset_check f =
+  rules  = f.rules.clone ().unwrap_or_default ()
+  needed = required_checks $ &rules
+  | !(rules_any (&rules)) = check "ruleset" Verdict::Fail $ "no ruleset on the default branch".to_string ()
+  | needed.is_empty ()    = check "ruleset" Verdict::Fail $ "the default branch's rulesets require no status check".to_string ()
+  | _                     = check "ruleset" Verdict::Pass "requires {needed.join ", "}"
+
+coverage_check : &Facts -> Check
+coverage_check f =
+  needed = required_checks $ &f.rules.clone ().unwrap_or_default ()
+  | needed.iter ().any (\c -> c == COVERAGE) = check "coverage" Verdict::Pass $ "a required check".to_string ()
+  | _                                         = check "coverage" Verdict::Warn $ "not a required check (not required for now)".to_string ()
+
+flag_of : &Value -> &str -> bool
+flag_of v key = ((v.get key).and_then (\x -> x.as_bool ())).unwrap_or false
+
+topics_of : &Value -> Vec String
+topics_of v = ((array_at v "/topics").iter ().filter_map (\t -> t.as_str ().map (\s -> s.to_string ()))).collect ()
+
+app_check : Option bool -> Check
+app_check installed =
+  | installed == Some true  = check "app" Verdict::Pass $ "the installation has it".to_string ()
+  | installed == Some false = check "app" Verdict::Fail $ "the GitHub App installation does not have it".to_string ()
+  | _                       = check "app" Verdict::Warn $ "unknown: the token is not an app installation's ([github] token_file)".to_string ()
+
+-- Every check, in order.
+pub checks : &Facts -> Vec Check
+checks f =
+  repo = json $ f.repo.as_deref ()
+  | repo.is_none () =
+    return [check "repository" Verdict::Fail ("not found (or the token cannot read it)".to_string ())].to_vec ()
+  v      = repo.unwrap_or_default ()
+  merges =
+    | flag_of (&v) "allow_auto_merge" = check "auto-merge" Verdict::Pass $ "allowed".to_string ()
+    | _                               = check "auto-merge" Verdict::Fail $ "allow_auto_merge is off".to_string ()
+  topic =
+    | (topics_of $ &v).iter ().any (\t -> t == TOPIC) = check "topic" Verdict::Pass $ TOPIC.to_string ()
+    | _                                                = check "topic" Verdict::Fail "no topic {TOPIC}"
+  [version_check f, file_check "changelog" "CHANGELOG.md" f.changelog, file_check "publish" ".github/workflows/publish.yml" f.publish, ruleset_check f, coverage_check f, merges, app_check f.installed, topic].to_vec ()
+
+mark : Verdict -> &'static str
+mark v =
+  | v == Verdict::Pass = "ok  "
+  | v == Verdict::Warn = "warn"
+  | _                  = "FAIL"
+
+-- One check as one line.
+pub line : &RepoId -> &Check -> String
+line r c = "{shown r}: {mark c.verdict} {c.name}: {c.detail}"
+
+-- ------------------------------------------------------------ reads
+
+-- What GitHub says about `r`, every read once.
+pub gathered : RestReader -> RepoId -> Effect Facts EqError HNil
+gathered rest r = effect!
+  let base = format!("repos/{}/{}", r.owner, r.name);
+  let repo = ~rest.0.get(base.clone(), false);
+  let branch = repo.as_deref().map(default_branch).unwrap_or_else(|| "main".to_string());
+  let cargo = ~rest.0.get(format!("{base}/contents/Cargo.toml"), true);
+  let tags = ~rest.0.get(format!("{base}/tags?per_page=100"), false);
+  let changelog = ~rest.0.get(format!("{base}/contents/CHANGELOG.md"), false);
+  let publish = ~rest.0.get(format!("{base}/contents/.github/workflows/publish.yml"), false);
+  let rules = ~rest.0.get(format!("{base}/rules/branches/{branch}"), false);
+  let installed = ~installed_of(rest.clone(), r.clone()).widen::<EqError>();
+  Facts { repo, cargo, tags, changelog: changelog.is_some(), publish: publish.is_some(), rules, installed }
+
+-- Whether the installation's list has `r`; None when the token cannot read
+-- that list (not an installation's token).
+installed_of : RestReader -> RepoId -> Effect (Option bool) Never HNil
+installed_of rest r = (listed_from rest r 1).catch (\_e -> succeed None)
+
+listed_from : RestReader -> RepoId -> u32 -> Effect (Option bool) EqError HNil
+listed_from rest r page =
+  again = rest.clone ()
+  (rest.0.get "installation/repositories?per_page=100&page={page}" false).flat_map (move \body -> on_page again r page body)
+
+on_page : RestReader -> RepoId -> u32 -> Option String -> Effect (Option bool) EqError HNil
+on_page rest r page body =
+  listed = body.as_deref ().and_then (\t -> (installation_page t (&r)).ok ())
+  | listed == Some Listed::Pushable                                     = succeed $ Some true
+  | listed == Some Listed::Further && page < crate::forge::INSTALLATION_PAGES = listed_from rest r $ page + 1
+  | listed.is_some ()                                                   = succeed $ Some false
+  | _                                                                   = succeed None
+
+-- `doctor`: each repository's lines said, in turn; how many checks failed.
+pub doctor : RestReader -> OutTool -> Vec RepoId -> Effect usize EqError HNil
+doctor rest out repos = (for_each_par repos (move \r -> examined (rest.clone ()) (out.clone ()) r) Concurrency::Sequential).map (\failed -> failed.into_iter ().sum ())
+
+examined : RestReader -> OutTool -> RepoId -> Effect usize EqError HNil
+examined rest out r = effect!
+  let facts = ~gathered(rest, r.clone());
+  let found = checks(&facts);
+  for c in &found {
+    ~out.0.say(line(&r, c)).widen::<EqError>();
+  }
+  found.iter().filter(|c| c.verdict == Verdict::Fail).count()
+
+-- ------------------------------------------------------------ tests
+
+-- A fake GitHub: bodies by path (a raw read is keyed `raw:<path>`).
+@cfg test
+data Fake
+  bodies (Vec (String, String))
+
+@cfg test
+instance RestRead Fake
+  get : &Self -> String -> bool -> Effect (Option String) EqError HNil
+  get it path raw =
+    key =
+      | raw = "raw:{path}"
+      | _   = path
+    found = (it.bodies.iter ().find (\b -> b.0 == key)).map (\b -> b.1.clone ())
+    | key.starts_with "installation/" && found.is_none () = id_effect::fail $ EqError::Auth $ "403".to_string ()
+    | _                                                  = succeed found
+
+@cfg test
+pair : &str -> &str -> (String, String)
+pair k v = (k.to_string (), v.to_string ())
+
+@cfg test
+kept : Vec (String, String)
+kept =
+  mut v = [pair "repos/o/good" "{{\"default_branch\":\"main\",\"allow_auto_merge\":true,\"topics\":[\"rust\",\"id-v\"]}}"].to_vec ()
+  v.push (pair "raw:repos/o/good/contents/Cargo.toml" "[package]\nname = \"good\"\nversion = \"0.3.1\"\n")
+  v.push (pair "repos/o/good/tags?per_page=100" "[{{\"name\":\"v0.3.1\"}},{{\"name\":\"v0.3.0\"}},{{\"name\":\"nightly\"}}]")
+  v.push (pair "repos/o/good/contents/CHANGELOG.md" "{{}}")
+  v.push (pair "repos/o/good/contents/.github/workflows/publish.yml" "{{}}")
+  v.push (pair "repos/o/good/rules/branches/main" "[{{\"type\":\"pull_request\"}},{{\"type\":\"required_status_checks\",\"parameters\":{{\"required_status_checks\":[{{\"context\":\"all-green\"}}]}}}}]")
+  v.push (pair "installation/repositories?per_page=100&page=1" "{{\"repositories\":[{{\"full_name\":\"o/good\"}}]}}")
+  v.push (pair "repos/o/bad" "{{\"default_branch\":\"trunk\",\"allow_auto_merge\":false,\"topics\":[]}}")
+  v.push (pair "raw:repos/o/bad/contents/Cargo.toml" "[workspace.package]\nversion = \"1.2.0\"\n")
+  v.push (pair "repos/o/bad/tags?per_page=100" "[{{\"name\":\"v1.1.0\"}}]")
+  v.push (pair "repos/o/bad/rules/branches/trunk" "[]")
+  v
+
+@cfg test
+run_doctor : Vec (String, String) -> Vec RepoId -> (usize, Vec String)
+run_doctor bodies repos =
+  r      = crate::out::Recording::default ()
+  rest   = RestReader $ Arc::new (Fake { bodies })
+  failed = id_effect::testing::expect_exit_success $ id_effect::testing::run_test $ doctor rest (crate::out::recording $ r.clone ()) repos
+  (failed, crate::out::said $ &r)
+
+test "doctor: a repository that keeps the contract passes every check, coverage a warning"
+  (failed, lines) = run_doctor (kept ()) $ [crate::model::repo_id "o" "good"].to_vec ()
+  assert_eq! \-> failed \-> 0
+  assert_eq! \-> lines.len () \-> 8
+  assert! \-> lines.contains (&"o/good: ok   version: Cargo.toml 0.3.1 = newest tag".to_string ())
+  assert! \-> lines.contains (&"o/good: ok   ruleset: requires all-green".to_string ())
+  assert! \-> lines.contains (&"o/good: warn coverage: not a required check (not required for now)".to_string ())
+  assert! \-> lines.contains (&"o/good: ok   app: the installation has it".to_string ())
+  assert! \-> lines.contains (&"o/good: ok   topic: id-v".to_string ())
+
+test "doctor: each broken part of the contract is one failing line; an unknown installation is a warning"
+  bodies = ((kept ()).into_iter ().filter (\b -> !(b.0.starts_with "installation/"))).collect () : Vec (String, String)
+  (failed, lines) = run_doctor bodies $ [crate::model::repo_id "o" "bad"].to_vec ()
+  assert_eq! \-> failed \-> 6
+  assert! \-> lines.contains (&"o/bad: FAIL version: Cargo.toml 1.2.0, newest tag v1.1.0".to_string ())
+  assert! \-> lines.contains (&"o/bad: FAIL changelog: no CHANGELOG.md".to_string ())
+  assert! \-> lines.contains (&"o/bad: FAIL publish: no .github/workflows/publish.yml".to_string ())
+  assert! \-> lines.contains (&"o/bad: FAIL ruleset: no ruleset on the default branch".to_string ())
+  assert! \-> lines.contains (&"o/bad: FAIL auto-merge: allow_auto_merge is off".to_string ())
+  assert! \-> lines.contains (&"o/bad: FAIL topic: no topic id-v".to_string ())
+  assert! \-> lines.iter ().any (\l -> l.starts_with "o/bad: warn app: unknown")
+
+test "doctor: a repository GitHub does not show is one failure"
+  (failed, lines) = run_doctor (kept ()) $ [crate::model::repo_id "o" "missing"].to_vec ()
+  assert_eq! \-> failed \-> 1
+  assert_eq! \-> lines \-> ["o/missing: FAIL repository: not found (or the token cannot read it)".to_string ()].to_vec ()
+
+test "the required checks of a branch's rules, and a workspace's version"
+  rules = "[{{\"type\":\"required_status_checks\",\"parameters\":{{\"required_status_checks\":[{{\"context\":\"test\"}},{{\"context\":\"coverage\"}}]}}}}]"
+  assert_eq! \-> required_checks rules \-> ["coverage".to_string (), "test".to_string ()].to_vec ()
+  assert_eq! \-> cargo_version "[workspace.package]\nversion = \"2.0.1\"\n" \-> Some $ Version::new 2 0 1
+  assert_eq! \-> cargo_version "[package]\nname = \"x\"\n" \-> None
