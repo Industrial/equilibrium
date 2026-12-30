@@ -133,16 +133,27 @@ relock files manifest names =
   | !(has_file files manifest "Cargo.lock" true) = None
   | _                                            =
     text = (crate::eco::file_in files manifest).unwrap_or_default ()
+    lock = (lock_text files manifest "Cargo.lock").unwrap_or_default ()
     packages =
       | parse_toml (&text) is Ok doc = (names.iter ().map (\n -> package_for (doc.as_item ()) n)).collect ()
       | parse_toml (&text) is Err _  = names
+    specs = (packages.iter ().flat_map (\p -> specs_of (&lock) p)).collect () : Vec String
     mut c = cmd "cargo" (&["update"])
-    mut it = (unique packages).into_iter ()
+    mut it = (unique specs).into_iter ()
     loop
       Some p = it.next () else break
       c.args.push ("-p".to_string ())
       c.args.push p
     Some c
+
+-- The `-p` specifications for one package: its name, or, when the lock holds
+-- it at more than one version, `name@version` for each (cargo refuses a bare
+-- name then as ambiguous, #44).
+specs_of : &str -> &str -> Vec String
+specs_of lock package =
+  versions = toml_locked lock Ecosystem::Cargo $ &normalise Ecosystem::Cargo package
+  | versions.len () > 1 = (versions.iter ().map (\v -> "{package}@{v.0}")).collect ()
+  | _                   = [package.to_string ()].to_vec ()
 
 -- The crate a Cargo.toml publishes: `[package].name`, unless
 -- `publish = false`.
@@ -288,6 +299,13 @@ test "an exact build-dependency pin moves to the exact new version, and both cra
   assert_eq! \-> twice \-> manifest.replace "\"=2.0.0\"" "\"=3.0.0\""
   c = (crate::eco::relock (&find (&deps) "voltaic-driver") (&files) (["voltaic-driver".to_string (), "voltaic-diag".to_string ()].to_vec ())).expect "a command"
   assert_eq! \-> crate::run::shown $ &c \-> "cargo update -p voltaic-diag -p voltaic-driver"
+
+test "#44: a package the lock holds at two versions relocks each by name@version, not by an ambiguous name"
+  files  = files_of $ [("Cargo.toml", MANIFEST), ("Cargo.lock", LOCK)].to_vec ()
+  parsed = crate::eco::deps_in $ &files
+  deps   = parsed.0
+  c      = (crate::eco::relock (&find (&deps) "libc") (&files) (["libc".to_string (), "serde".to_string ()].to_vec ())).expect "a command"
+  assert_eq! \-> crate::run::shown $ &c \-> "cargo update -p libc@0.1.12 -p libc@0.2.150 -p serde"
 
 test "the crate a manifest publishes"
   assert_eq! \-> package_name MANIFEST \-> Some $ "my_crate".to_string ()
