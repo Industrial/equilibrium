@@ -1209,6 +1209,29 @@ test "#21: while GitHub has not worked out whether a pull request merges, it wai
   next = pass_and_tick (&sim) $ &s
   assert! \-> next.actions.iter ().any (\a -> a is Action::Fix { .. })
 
+test "#21: a conflicting pull request is rebuilt even while its repository waits on an unsettled dependency"
+  sim = chain ()
+  set_red (&sim) "o/mid" 9
+  s   = setup (&chain_members ()) "conflict-waiting"
+  add_release (&sim) "o/lib" "v1.1.0"
+  ok $ reconcile (reads_of $ sim.clone ()) (writes_of $ sim.clone ()) (s.clone ()) None
+  -- o/lib gets unreleased work, so o/mid waits on it
+  add_commit (&sim) "o/lib" "feat: more of lib" ([("NEW".to_string (), "new\n".to_string ())].to_vec ())
+  tick $ &sim
+  -- negative control: a red pull request that merges cleanly waits, untouched
+  quiet = pass_and_tick (&sim) $ &s
+  assert! \-> !(quiet.actions.iter ().any (\a -> action_repo a == repo_id "o" "mid"))
+  assert! \-> quiet.notes.iter ().any (\n -> waits_on n (&repo_id "o" "mid") $ &repo_id "o" "lib")
+  -- the default branch moves under it: it is rebuilt, though o/mid still waits
+  moved_under $ &sim
+  add_commit (&sim) "o/lib" "fix: still more of lib" ([("NEWER".to_string (), "newer\n".to_string ())].to_vec ())
+  tick $ &sim
+  p = pass_and_tick (&sim) $ &s
+  assert! \-> p.actions.iter ().any (\a -> is_rebuild_of_mid a)
+  assert! \-> !(p.actions.iter ().any (\a -> a is Action::Fix { .. }))
+  mid = (crate::sim::branch_file (&sim) "o/mid" "Cargo.toml").unwrap_or_default ()
+  assert! \-> mid.contains "# tidied by a human"
+
 -- ------------------------------------------------------------ releases (#13)
 
 @cfg test

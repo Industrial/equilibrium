@@ -11,7 +11,9 @@
 --
 -- One dependee, by what is observed (docs/plan.md "One dependee per pass"):
 --   nothing behind                              —
---   behind, a dependency unsettled              Waiting
+--   behind, a dependency unsettled              Waiting (unless its open pull
+--                                               request conflicts: repaired
+--                                               as below)
 --   behind, no pull request                     Update (fork: downstream)
 --   open pull request, target changed           Update (rewrite, attempts reset;
 --                                               on top of agent work when it
@@ -583,17 +585,35 @@ lane_waiting a m s lane =
     on.sort ()
     on
 
--- One lane of a dependee that is behind (lane.vlt).
+-- One lane of a dependee that is behind (lane.vlt). A lane that waits is still
+-- repaired when its own open pull request conflicts with the default branch
+-- (#21): waiting would leave it unmergeable until every dependency settles,
+-- which a dependency that cannot release turns into never (nixos-dotfiles#905,
+-- a week in DIRTY). It goes the way of any open pull request: rebuilt from the
+-- default branch, an agent attempt that merges it, or a human.
 decide_lane : &Analysis -> &World -> &Settings -> &Member -> &Snapshot -> &str -> Vec Edge -> (Vec Action, Vec Note)
 decide_lane a w st m s lane edges =
   waiting = lane_waiting a m s lane
-  | !waiting.is_empty () = note (Note::Waiting {
+  | !waiting.is_empty () && !(conflicting_on s lane) = note (Note::Waiting {
     repo = m.repo.clone (),
     on = waiting,
   })
-  | _                    =
+  | _                                                =
     bumps = (edges.iter ().filter_map (\e -> bump_of w e)).collect () : Vec Bump
     on_bumps st s lane edges bumps
+
+-- Whether the lane's newest pull request is open, ours to push to, and in
+-- conflict with the default branch.
+conflicting_on : &Snapshot -> &str -> bool
+conflicting_on s lane =
+  | !(can_push s.permission)                     = false
+  | newest_pull_on s (&branch_of lane) is Some p = open_conflict $ &p
+  | _                                            = false
+
+open_conflict : &Pull -> bool
+open_conflict p =
+  | p.mergeable is Mergeable::Conflicting = p.state == PullState::Open
+  | _                                     = false
 
 on_bumps : &Settings -> &Snapshot -> &str -> Vec Edge -> Vec Bump -> (Vec Action, Vec Note)
 on_bumps st s lane edges bumps =
