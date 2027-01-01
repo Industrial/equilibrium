@@ -1045,6 +1045,7 @@ test "discovery by topic: the search, and the installation's list filtered by to
     topic = "id-v".to_string (),
     owner = Some $ "Industrial".to_string (),
     installed = false,
+    ignore = Vec::new (),
   }
   assert_eq! \-> topic_search (&d) \-> "search/repositories?q=topic:id-v+user:Industrial+archived:false&per_page=100"
   anyone = Discover {

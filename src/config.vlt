@@ -21,6 +21,9 @@ pub data AgentConfig
   pub timeout      Duration
   pub max_files    usize
   pub max_lines    u64
+  -- The operator's notes for this round of updates, in every brief (e.g.
+  -- which upstream helpers replace code the repositories copied).
+  pub guide        (Option String)
 
 -- One member repository, the manifests to read besides the ones found by
 -- convention, whether equilibrium releases it after a merge, and whether it
@@ -98,12 +101,16 @@ timeout = "45m"
 # for ports to a new major version that touch most of a repository.
 max_files = 50
 max_lines = 2000
+# Optional: the operator's notes for this round of updates, put in every
+# brief under "Guidance for this update" (what to adopt, what to avoid).
+# guide = "Replace the copied `lifted` helper with id_effect::from_result."
 
 # Members found by GitHub topic on every pass, beside the [[repo]] list: a
 # repository given the topic is managed from the next pass on, with the
 # defaults of a [[repo]] (one listed there too keeps its own settings).
 # `owner` keeps one owner's repositories; `installed = true` only the ones the
-# GitHub App installation ([github] token_file) is installed on.
+# GitHub App installation ([github] token_file) is installed on. `ignore`
+# is a found repository's `[[repo]] ignore` (a listed one keeps its own).
 [[discover]]
 topic = "id-v"
 owner = "Industrial"
@@ -280,6 +287,7 @@ default_agent = AgentConfig {
   timeout = Duration::from_secs 2700,
   max_files = crate::fix::MAX_FILES,
   max_lines = crate::fix::MAX_LINES,
+  guide = None,
 }
 
 agent_of : Option (&Item) -> Result AgentConfig EqError
@@ -291,7 +299,7 @@ agent_of item =
 
 agent_table : &dyn TableLike -> Result AgentConfig EqError
 agent_table t =
-  known = ["command", "max_attempts", "concurrency", "timeout", "max_files", "max_lines"]
+  known = ["command", "max_attempts", "concurrency", "timeout", "max_files", "max_lines", "guide"]
   (closed t "agent." $ &known)?
   command = (strings_or t "agent." "command" $ default_command ())?
   (check_command $ &command)?
@@ -301,6 +309,7 @@ agent_table t =
   timeout      = (duration_or t "agent." "timeout" "45m")?
   max_files    = (size_or t "agent." "max_files" 50 100000)?
   max_lines    = (count_or t "agent." "max_lines" crate::fix::MAX_LINES 1 10000000)?
+  guide        = (optional_text t "agent." "guide")?
   Ok (AgentConfig {
     command,
     max_attempts,
@@ -308,6 +317,7 @@ agent_table t =
     timeout,
     max_files,
     max_lines,
+    guide,
   })
 
 -- The command runs something and is handed the brief.
@@ -398,7 +408,7 @@ word_ok text login = !text.is_empty () && text.len () <= 100 && text.chars ().al
 
 discover_of : &Table -> Result Discover EqError
 discover_of t =
-  known = ["topic", "owner", "installed"]
+  known = ["topic", "owner", "installed", "ignore"]
   (closed t "discover." $ &known)?
   item  = ((t.get "topic").ok_or (problem $ "every [[discover]] needs `topic = \"…\"`".to_string ()))?
   topic = (text_of item "discover." "topic")?
@@ -408,10 +418,12 @@ discover_of t =
   | owner.as_ref ().is_some_and (\o -> !(word_ok o true)) =
     return Err $ problem "`discover.owner` must be a GitHub login, not {owner | ?}"
   installed = (flag_or t "discover." "installed" false)?
+  ignore    = (strings_or t "discover." "ignore" $ Vec::new ())?
   Ok (Discover {
     topic,
     owner,
     installed,
+    ignore,
   })
 
 -- Every [[discover]], none when there are none.
@@ -561,6 +573,7 @@ test "the example parses and says what it shows"
     topic = "id-v".to_string (),
     owner = Some $ "Industrial".to_string (),
     installed = true,
+    ignore = Vec::new (),
   }].to_vec ()
 
 test "[[discover]]: by topic alone, with no [[repo]]; topics and owners are checked words"
@@ -570,12 +583,15 @@ test "[[discover]]: by topic alone, with no [[repo]]; topics and owners are chec
     topic = "id-v".to_string (),
     owner = None,
     installed = false,
+    ignore = Vec::new (),
   }].to_vec ()
   assert! \-> (config_error "[[discover]]\nowner = \"o\"\n").contains "needs `topic"
   assert! \-> (config_error "[[discover]]\ntopic = \"id v\"\n").contains "must be a GitHub topic"
   assert! \-> (config_error "[[discover]]\ntopic = \"ID-V\"\n").contains "must be a GitHub topic"
   assert! \-> (config_error "[[discover]]\ntopic = \"x\"\nowner = \"a+b\"\n").contains "must be a GitHub login"
   assert! \-> (config_error "[[discover]]\ntopic = \"x\"\ncolour = \"red\"\n").contains "colour"
+  held = (parse "[[discover]]\ntopic = \"id-effect-train\"\nignore = [\"id_effect\", \"id_effect_cli\"]\n").expect "discovery with ignore"
+  assert_eq! \-> held.discover[0].ignore \-> ["id_effect".to_string (), "id_effect_cli".to_string ()].to_vec ()
   assert! \-> (config_error "label = \"x\"\n").contains "no repositories"
 
 test "every key, set"

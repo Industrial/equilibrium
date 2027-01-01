@@ -53,6 +53,8 @@ pub data Exec
   pub relock        Duration
   pub breaker       id_effect_resilience::CircuitBreaker
   pub metrics       Metrics
+  -- `[agent] guide`: the operator's notes, in every brief.
+  pub guide         (Option String)
 
 pub const NEEDS_HUMAN : &str = "equilibrium:needs-human"
 
@@ -628,7 +630,7 @@ fixed : WriteCaps -> ForgeReader -> Exec -> Fixing -> Target -> Effect String Eq
 fixed caps reader ex job t = effect!
   let Fixing { repo, pull: p, attempt, lock, merge: _ } = job.clone();
   let logs = ~logs_of(reader.clone(), repo.clone(), p.clone()).widen::<EqError>();
-  let briefing = Briefing { attempt, max: ex.max_attempts, limit: ex.agent_timeout, limits: ex.guard_limits, previous: crate::marker::summary_of(&p.body) };
+  let briefing = Briefing { attempt, max: ex.max_attempts, limit: ex.agent_timeout, limits: ex.guard_limits, previous: crate::marker::summary_of(&p.body), guide: ex.guide.clone() };
   let briefed = Briefed { target: t, briefing, logs };
   // One work tree per pull request and attempt: a repository's fixes run side by side.
   let dir = work_dir(&ex.work, &repo, &format!("fix-{}-{attempt}", p.number));

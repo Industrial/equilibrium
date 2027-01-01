@@ -36,12 +36,14 @@ shown r = "{r.owner}/{r.name}"
 -- A `[[discover]]` entry: members found by GitHub topic each pass, beside the
 -- listed ones. `owner` keeps only that owner's repositories; `installed` only
 -- the ones the GitHub App installation (the `[github] token_file` token) is
--- installed on, read from the installation's own list.
+-- installed on, read from the installation's own list. `ignore` is a found
+-- repository's `[[repo]] ignore` (a listed one keeps its own).
 @derive Debug Clone PartialEq Eq
 pub data Discover
   pub topic     String
   pub owner     (Option String)
   pub installed bool
+  pub ignore    (Vec String)
 
 -- What equilibrium may do in a repository, derived from its permissions there
 -- (never configured):

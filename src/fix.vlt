@@ -61,6 +61,8 @@ pub data Briefing
   pub limits  Limits
   -- What the previous attempt said at its end (#24), when it said anything.
   pub previous (Option String)
+  -- The operator's notes for this round of updates (`[agent] guide`).
+  pub guide    (Option String)
 
 pinned_of : &Bump -> String
 pinned_of b = (b.dep.pinned.as_ref ().map (\v -> v.to_string ())).unwrap_or_default ()
@@ -104,7 +106,7 @@ pub brief : &RepoId -> &Target -> &Pull -> &Briefing -> &[(String, String)] -> S
 brief repo t p s logs =
   checks  = (p.failing.iter ().map check_line).collect () : Vec String
   tails   = (logs.iter ().map (\l -> "### {l.0}\n\n```\n{l.1}\n```")).collect () : Vec String
-  "{header repo p s}\n\n{start s}\n\n{update_of t}\n\n## Failing checks\n\n{checks.join "\n"}\n\n## Logs\n\n{tails.join "\n\n"}\n\n{limits_of s}\n\n{RULES}\n"
+  "{header repo p s}\n\n{start s}\n\n{update_of t}{guide_of s}\n\n## Failing checks\n\n{checks.join "\n"}\n\n## Logs\n\n{tails.join "\n\n"}\n\n{limits_of s}\n\n{RULES}\n"
 
 -- What the pull request moves: the bumps and their upstream releases, or a
 -- release's version.
@@ -123,7 +125,7 @@ update_of t =
 pub conflict_brief : &RepoId -> &Target -> &Pull -> &Briefing -> &str -> &[String] -> String
 conflict_brief repo t p s base files =
   listed = (files.iter ().map (\f -> "- {f}")).collect () : Vec String
-  "# Resolve the conflicts of {shown repo}#{p.number} with the default branch (attempt {s.attempt} of {s.max})\n\nThis work tree is the head of a pull request that moves dependencies to their latest releases, and it conflicts with the default branch, which moved under it: GitHub runs no checks on it and cannot merge it. equilibrium has merged the default branch's head ({crate::version::short base}) into it and committed that merge as it came out, conflict markers included, in:\n\n{listed.join "\n"}\n\nResolve every conflict, keeping both sides: the default branch's changes, and this pull request's (the update, and the earlier attempts' work towards CI passing with it). Leave no conflict marker behind, then run the build and tests: the default branch's changes may need the code adapted too.\n\n{start s}\n\n{update_of t}\n\n{limits_of s}\n\n{RULES}\n"
+  "# Resolve the conflicts of {shown repo}#{p.number} with the default branch (attempt {s.attempt} of {s.max})\n\nThis work tree is the head of a pull request that moves dependencies to their latest releases, and it conflicts with the default branch, which moved under it: GitHub runs no checks on it and cannot merge it. equilibrium has merged the default branch's head ({crate::version::short base}) into it and committed that merge as it came out, conflict markers included, in:\n\n{listed.join "\n"}\n\nResolve every conflict, keeping both sides: the default branch's changes, and this pull request's (the update, and the earlier attempts' work towards CI passing with it). Leave no conflict marker behind, then run the build and tests: the default branch's changes may need the code adapted too.\n\n{start s}\n\n{update_of t}{guide_of s}\n\n{limits_of s}\n\n{RULES}\n"
 
 -- A release pull request (release.vlt) has no bumps: what it is instead.
 pub const RELEASE : &str = "## The release\n\nThis pull request prepares a release of this repository, not a dependency update: equilibrium moved the version in its manifests (and the requirements on its own packages), flake.nix and CHANGELOG.md where they name it, and Cargo.lock. Keep that version and those changes: make CI pass without changing the version. The repository's own release checks (a CHANGELOG section, a version in flake.nix, matching versions across its crates) are what such a pull request usually fails."
@@ -137,6 +139,13 @@ start s =
     | s.attempt > 1 = " Earlier attempts' work is already committed on this branch (`git log`): continue from it, do not start over."
     | _             = ""
   "## Before you start\n\n- Read this repository's own instructions (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, README.md: whichever exist) and use the build and test commands they name.\n- `git log` and `git diff HEAD~1` show what the update changed.{earlier}{said s}"
+
+-- The operator's notes for this round of updates (`[agent] guide`), when
+-- there are any.
+guide_of : &Briefing -> String
+guide_of s =
+  | s.guide.as_deref () is Some text = "\n\n## Guidance for this update\n\nThe operator's notes for this round of updates (what to adopt, what to avoid). Follow them where they apply to this repository:\n\n{text}"
+  | _                       = String::new ()
 
 -- The previous attempt's own account of its end (#24), quoted.
 said : &Briefing -> String
@@ -265,6 +274,7 @@ test "the brief names the upstream release once per tag, its guide, the limits a
       lines = 40000,
     },
     previous = None,
+    guide = None,
   }
   text = brief (&crate::model::repo_id "Industrial" "id_voomkiller") (&t) (&p) (&s) $ &Vec::new ()
   assert! \-> text.contains "(attempt 2 of 4)"
@@ -282,6 +292,7 @@ test "the brief names the upstream release once per tag, its guide, the limits a
     limit = Duration::from_secs 60,
     limits = default_limits (),
     previous = None,
+    guide = None,
   }) $ &Vec::new ()
   assert! \-> !(first.contains "continue from it")
   assert! \-> !(first.contains "What the previous attempt said")
@@ -291,6 +302,15 @@ test "the brief names the upstream release once per tag, its guide, the limits a
   }) $ &Vec::new ()
   assert! \-> quoting.contains "## What the previous attempt said"
   assert! \-> quoting.contains "> ported 25 files\n> 12 left"
+  assert! \-> !(quoting.contains "## Guidance for this update")
+  guided = brief (&crate::model::repo_id "Industrial" "id_voomkiller") (&t) (&p) (&Briefing {
+    guide = Some $ "Use id_effect::from_result instead of a copied `lifted`.".to_string (),
+    ...s.clone ()
+  }) $ &Vec::new ()
+  assert! \-> guided.contains "## Guidance for this update"
+  assert! \-> guided.contains "Use id_effect::from_result instead of a copied `lifted`."
+  -- after the update, before the failing checks
+  assert! \-> guided.find "## Guidance" < guided.find "## Failing checks" && guided.find "## The update" < guided.find "## Guidance"
 
 test "a release pull request's brief says what it is, and to keep its version"
   t = Target {
@@ -320,6 +340,7 @@ test "a release pull request's brief says what it is, and to keep its version"
     limit = Duration::from_secs 60,
     limits = default_limits (),
     previous = None,
+    guide = None,
   }
   text = brief (&crate::model::repo_id "Industrial" "assay") (&t) (&p) (&s) $ &Vec::new ()
   assert! \-> text.contains "## The release"
@@ -358,6 +379,7 @@ test "a conflicting pull request's brief names the merge and the conflicted file
     limit = Duration::from_secs 600,
     limits = default_limits (),
     previous = None,
+    guide = None,
   }
   text = conflict_brief (&crate::model::repo_id "Industrial" "nixos-dotfiles") (&t) (&p) (&s) "0123456789abcdef" $ &["Cargo.lock".to_string (), "src/a.vlt".to_string ()]
   assert! \-> text.starts_with "# Resolve the conflicts of industrial/nixos-dotfiles#7 with the default branch (attempt 2 of 4)"
