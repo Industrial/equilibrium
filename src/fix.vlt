@@ -101,12 +101,24 @@ check_line : &Check -> String
 check_line c = "- {c.name}: {c.url}"
 
 -- The brief for one attempt on a red pull request. `logs` are (check name,
--- the end of its log).
+-- the end of its log). A pull request whose relock failed (its body keeps
+-- the error, marker.vlt) gets the relock brief instead.
 pub brief : &RepoId -> &Target -> &Pull -> &Briefing -> &[(String, String)] -> String
 brief repo t p s logs =
   checks  = (p.failing.iter ().map check_line).collect () : Vec String
   tails   = (logs.iter ().map (\l -> "### {l.0}\n\n```\n{l.1}\n```")).collect () : Vec String
-  "{header repo p s}\n\n{start s}\n\n{update_of t}{guide_of s}\n\n## Failing checks\n\n{checks.join "\n"}\n\n## Logs\n\n{tails.join "\n\n"}\n\n{limits_of s}\n\n{RULES}\n"
+  | crate::marker::relock_error_of (&p.body) is Some error = relock_brief repo t p s (&error) (&checks) $ &tails
+  | _ = "{header repo p s}\n\n{start s}\n\n{update_of t}{guide_of s}\n\n## Failing checks\n\n{checks.join "\n"}\n\n## Logs\n\n{tails.join "\n\n"}\n\n{limits_of s}\n\n{RULES}\n"
+
+-- The brief for an attempt on a pull request whose relock failed: the
+-- manifest bump is committed, the lock file is not, and `error` is what the
+-- relock command said. Failing checks, when CI has run, follow.
+relock_brief : &RepoId -> &Target -> &Pull -> &Briefing -> &str -> &[String] -> &[String] -> String
+relock_brief repo t p s error checks tails =
+  ci =
+    | checks.is_empty () = String::new ()
+    | _                  = "\n\n## Failing checks\n\n{checks.join "\n"}\n\n## Logs\n\n{tails.join "\n\n"}"
+  "# Resolve the failed relock on {shown repo}#{p.number} (attempt {s.attempt} of {s.max})\n\nThis work tree is the head of a pull request that moves dependencies to their latest releases. The manifest bump is done and committed, but relocking failed, so the lock file still holds the old versions:\n\n```\n{error}\n```\n\nResolve it: make the new versions resolve together with the rest of this repository's dependencies, and leave the lock file relocked. The usual cause is another dependency that cannot coexist with the new versions, for instance a crate that links the same native library at another version (two `links = \"sqlite3\"` crates) or requires an incompatible version: move that dependency to a version compatible with the update (in the manifest, then `cargo update -p <name>`), adapt the code it touches, and run the build and tests. Keep the update's versions.{ci}\n\n{start s}\n\n{update_of t}{guide_of s}\n\n{limits_of s} The lock file's changes count towards these limits.\n\n{RULES}\n"
 
 -- What the pull request moves: the bumps and their upstream releases, or a
 -- release's version.

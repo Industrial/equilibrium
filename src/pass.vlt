@@ -1611,3 +1611,91 @@ test "the id_effect train: a breaking 0.x release moves every exact pin, dependa
   assert_eq! \-> briefs.len () \-> 1
   assert! \-> briefs[0].contains "fx (Cargo.toml): 0.13.0 → 0.15.0 — **breaking (semver)**"
   assert! \-> briefs[0].contains "## Guidance for this update" && briefs[0].contains "Adopt id_effect::from_result."
+
+-- fx 0.13.0 → 0.15.0 published, and o/tool pinning fx =0.13.0 with a
+-- Cargo.lock: the relock of its update is what a test's runner decides.
+@cfg test
+relocking : Sim
+relocking =
+  sim = new "me"
+  add_repo (&sim) "o/fx" Permission::Admin ([("Cargo.toml".to_string (), crate_toml "fx" "0.13.0" (&[]))].to_vec ())
+  add_release (&sim) "o/fx" "v0.13.0"
+  crate::sim::publish (&sim) "crates.io" "fx" "0.13.0"
+  lock = "version = 4\n\n[[package]]\nname = \"fx\"\nversion = \"0.13.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"tool\"\nversion = \"0.1.0\"\n"
+  add_repo (&sim) "o/tool" Permission::Admin ([("Cargo.toml".to_string (), crate_toml "tool" "0.1.0" (&[("fx", "=0.13.0")])), ("Cargo.lock".to_string (), lock.to_string ())].to_vec ())
+  add_release (&sim) "o/fx" "v0.15.0"
+  crate::sim::publish (&sim) "crates.io" "fx" "0.15.0"
+  sim
+
+-- cargo refusing the relock of an update, as id_vstore 0.3 did beside a
+-- rusqlite pinned at 0.37 (both link sqlite3).
+@cfg test
+refused_relock : crate::run::Runners
+refused_relock = crate::proc::scripted $ crate::proc::script $ [("cargo update -p".to_string (), crate::proc::ran 101 "" "    Updating crates.io index\nerror: failed to select a version for `libsqlite3-sys`.\npackage `libsqlite3-sys` links to the native library `sqlite3`, but it conflicts with a previous package")].to_vec ()
+
+-- One reconcile pass with this runner and this agent, then GitHub's turn.
+@cfg test
+pass_with_both : &Sim -> &Setup -> crate::run::Runners -> crate::caps::AgentTool -> ()
+pass_with_both sim s runner agent =
+  base = writes_with (sim.clone ()) runner
+  caps = WriteCaps {
+    agent,
+    ...base
+  }
+  done = ok $ reconcile (reads_of $ sim.clone ()) caps (s.clone ()) None
+  assert! \-> (bugs_in $ &done.outcomes).is_empty ()
+  tick sim
+  ()
+
+test "a failed relock goes to an agent like a red pull request: the update goes out unarmed with the error, the brief quotes it, the fix arms it and it lands"
+  sim    = relocking ()
+  s      = setup (&["o/fx", "o/tool"]) "relock-agent"
+  talker = Talker::default ()
+  agent  = crate::caps::AgentTool $ std::sync::Arc::new $ talker.clone ()
+  -- the update: manifests moved and pushed, the error in the body, not armed
+  pass_with_both (&sim) (&s) (refused_relock ()) $ agent.clone ()
+  log = log_of $ &sim
+  assert! \-> log.iter ().any (\l -> l.starts_with "push o/tool")
+  assert! \-> (log.iter ().any (\l -> l.starts_with "pull o/tool"))
+  assert! \-> !(log.iter ().any (\l -> l.starts_with "arm o/tool"))
+  pushed = (crate::sim::branch_file (&sim) "o/tool" "Cargo.toml").expect "the branch's manifest"
+  assert! \-> pushed.contains "fx = \"=0.15.0\""
+  -- CI is green, yet the next pass is an agent attempt, not a merge
+  mut it = (0..6).into_iter ()
+  loop
+    Some _i = it.next () else break
+    pass_with_both (&sim) (&s) (refused_relock ()) $ agent.clone ()
+  briefs = (talker.briefs.lock ().expect "briefs").clone ()
+  assert_eq! \-> briefs.len () \-> 1
+  assert! \-> briefs[0].contains "# Resolve the failed relock on o/tool#"
+  assert! \-> briefs[0].contains "The manifest bump is done and committed, but relocking failed"
+  assert! \-> briefs[0].contains "cargo update -p fx exited 101" && briefs[0].contains "links to the native library `sqlite3`"
+  assert! \-> briefs[0].contains "fx (Cargo.toml): 0.13.0 → 0.15.0"
+  log = log_of $ &sim
+  arms = ((((log.iter ().enumerate ()).filter (\e -> e.1.starts_with "arm o/tool")).map (\e -> e.0))).collect () : Vec usize
+  fixes = ((((log.iter ().enumerate ()).filter (\e -> e.1.starts_with "push o/tool")).map (\e -> e.0))).collect () : Vec usize
+  -- armed once, after the agent's fix was pushed
+  assert_eq! \-> arms.len () \-> 1
+  assert! \-> fixes.len () >= 2 && arms[0] > fixes[1]
+  assert! \-> log.iter ().any (\l -> l.starts_with "merge o/tool")
+  landed = (head_file (&sim) "o/tool" "Cargo.toml").expect "tool's manifest"
+  assert! \-> landed.contains "fx = \"=0.15.0\""
+  assert_eq! \-> head_file (&sim) "o/tool" "FIXED" \-> Some $ "fixed 1\n".to_string ()
+
+test "a relock no attempt resolves goes to a human, once, with cargo's error"
+  sim   = relocking ()
+  s     = setup (&["o/fx", "o/tool"]) "relock-human"
+  agent = crate::caps::AgentTool $ std::sync::Arc::new Stalled
+  mut it = (0..8).into_iter ()
+  loop
+    Some _i = it.next () else break
+    pass_with_both (&sim) (&s) (refused_relock ()) $ agent.clone ()
+  log    = log_of $ &sim
+  handed = (log.iter ().filter (\l -> l.starts_with "labels o/tool" && l.contains "equilibrium:needs-human")).count ()
+  assert_eq! \-> handed \-> 1
+  assert! \-> log.iter ().any (\l -> l.starts_with "comment o/tool" && l.contains "the relock still fails after 2 agent attempt(s)" && l.contains "conflicts with a previous package")
+  assert! \-> !(log.iter ().any (\l -> l.starts_with "arm o/tool" || l.starts_with "merge o/tool"))
+
+test "a relock that fails is the update's note, not its end; the others' errors are kept together"
+  assert_eq! \-> crate::executor::failures_of ([None, None].to_vec ()) \-> None
+  assert_eq! \-> crate::executor::failures_of ([Some ("a".to_string ()), None, Some ("b".to_string ())].to_vec ()) \-> Some $ "a\n\nb".to_string ()

@@ -73,6 +73,7 @@ a diamond move once. Branch `equilibrium/update`; marker
 | PR open, CI pending | — |
 | CI green, owned, not armed | arm auto-merge (fallback; GitHub refuses a PR it calls clean, which is then left open — never merged by equilibrium) |
 | CI green, downstream | — (their merge) |
+| relock failed (error in the PR body), owned, attempts left | agent session on the relock, whatever CI says; not armed until one finishes |
 | CI red, owned, attempts left | LLM session in a throwaway worktree → diff guard → equilibrium pushes |
 | CI red, attempts exhausted or downstream | label `equilibrium:needs-human` once |
 | merged, owned, unreleased commits | next semver from conventional commits → tag + GitHub release → publish (opt-in) |

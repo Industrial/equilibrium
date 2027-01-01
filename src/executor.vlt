@@ -17,14 +17,14 @@
 import std::sync::Arc
 import std::time::Duration
 
-import id_effect::{Concurrency, Effect, HNil, Never, Semaphore, acquire_use_release, effect, for_each_par, sleep, succeed}
+import id_effect::{Concurrency, Effect, HNil, Never, Semaphore, acquire_use_release, effect, fail, for_each_par, sleep, succeed}
 
 import crate::caps::{ForgeReader, Lease, Opened, PullDraft, RegistryTool, WriteCaps}
 import crate::eco::{edit, lock_files_for, relock}
 import crate::error::{EqError, lifted}
 import crate::fix::{Briefing, Limits, brief, conflict_brief, refusal}
 import crate::lane::branch_of
-import crate::marker::{closes_of, issue_body, issue_title, message_of, moved_by, moved_of, parse, pull_body, sanitized, title_of, with_marker, with_summary, without_summary}
+import crate::marker::{closes_of, issue_body, issue_title, message_of, moved_by, moved_of, parse, pull_body, relock_error_of, sanitized, title_of, with_marker, with_relock, with_summary, without_relock, without_summary}
 import crate::metrics::{Metrics, action_done}
 import crate::model::{Action, Bump, Marker, Pull, PullState, RepoId, Target, action_repo}
 import crate::release::{RELEASE_BRANCH, changelog, flake_versioned, release_title, versioned}
@@ -285,27 +285,48 @@ relock_of dir t manifest limit =
   c.timeout := Some limit
   Some c
 
-relocked : WriteCaps -> Vec Cmd -> Effect (Vec ()) EqError HNil
-relocked caps cmds = for_each_par cmds (move \c -> ran_checked (caps.clone ()) c) Concurrency::Sequential
+-- The relock commands, one after another: what the failed ones said, or
+-- None when every one went through. A relock that fails (cargo refusing the
+-- new versions: two crates linking the same native library, say) does not
+-- stop the update: it goes out with the manifests moved and the error in its
+-- body, and an agent attempt resolves it (planner.vlt `on_relock`). A relock
+-- that could not run, or ran out of time, still fails the update.
+relocked : WriteCaps -> Vec Cmd -> Effect (Option String) EqError HNil
+relocked caps cmds = (for_each_par cmds (move \c -> relock_tried (caps.clone ()) c) Concurrency::Sequential).map failures_of
+
+relock_tried : WriteCaps -> Cmd -> Effect (Option String) EqError HNil
+relock_tried caps c = ((ran_checked caps c).map (\_u -> None)).catch relock_failure
+
+relock_failure : EqError -> Effect (Option String) EqError HNil
+relock_failure e =
+  | e is EqError::Repo why = succeed $ Some (why.clone ())
+  | _                      = fail e
+
+pub failures_of : Vec (Option String) -> Option String
+failures_of all =
+  found = (all.into_iter ().flatten ()).collect () : Vec String
+  | found.is_empty () = None
+  | _                 = Some $ found.join "\n\n"
 
 ran_checked : WriteCaps -> Cmd -> Effect () EqError HNil
 ran_checked caps c =
   shown = c.clone ()
   (caps.runner.0.run c).flat_map (move \r -> lifted $ (checked (&shown) r).map (\_r -> ()))
 
--- Edit, relock, commit and push in the work tree: whether a commit went out.
-edited_and_pushed : WriteCaps -> Exec -> Target -> RepoId -> String -> Lease -> String -> Effect bool EqError HNil
+-- Edit, relock, commit and push in the work tree: whether a commit went out,
+-- and what a failed relock said.
+edited_and_pushed : WriteCaps -> Exec -> Target -> RepoId -> String -> Lease -> String -> Effect (bool, Option String) EqError HNil
 edited_and_pushed caps ex t remote branch lease dir = effect!
   ~lifted(apply_edits(&dir, &t));
-  ~relocked(caps.clone(), relocks(&dir, &t, ex.relock));
+  let failed = ~relocked(caps.clone(), relocks(&dir, &t, ex.relock));
   let sha = ~caps.git.0.commit(dir.clone(), message_of(&t));
   match sha {
-    None => false,
+    None => (false, failed),
     Some(_) => {
       let g = caps.git.clone();
       let (d, r, l, b) = (dir.clone(), remote.clone(), lease.clone(), branch.clone());
       ~networked(caps.clone(), ex.clone(), Arc::new(move || g.0.push(d.clone(), r.clone(), b.clone(), l.clone())));
-      true
+      (true, failed)
     }
   }
 
@@ -379,9 +400,9 @@ updated caps ex job = effect!
   // An agent's work on the old target is kept: the update is made on top of it (#22).
   let kept = carried(&job);
   let rev = kept.clone().unwrap_or_else(|| head.clone());
-  let pushed = ~in_worktree(caps.clone(), ex.clone(), repo.clone(), rev, dir, move |d| edited_and_pushed(c, e, tt, rem, to, lease, d));
+  let (pushed, failed) = ~in_worktree(caps.clone(), ex.clone(), repo.clone(), rev, dir, move |d| edited_and_pushed(c, e, tt, rem, to, lease, d));
   let issue_number = if fork || !lane.is_empty() { None } else { Some(~tracked(caps.clone(), ex.clone(), repo.clone(), t.clone(), issue.clone())) };
-  let opened = ~pulled(caps.clone(), ex.clone(), job, remote.owner.clone(), issue_number);
+  let opened = ~pulled(caps.clone(), ex.clone(), job, remote.owner.clone(), issue_number, failed.clone());
   if !fork {
     let f = caps.forge.clone();
     let (r, n, l) = (repo.clone(), opened.number, ex.label.clone());
@@ -391,30 +412,38 @@ updated caps ex job = effect!
     // while red. Armed later, on the pass after CI went green, a repository
     // with required checks already calls the pull request clean, GitHub
     // refuses to arm it, and it is never merged (nixos-dotfiles#897); the
-    // planner's ArmMerge on green stays only as the fallback.
-    if pushed {
+    // planner's ArmMerge on green stays only as the fallback. Not when the
+    // relock failed: the lock file does not match the manifests, and CI that
+    // never reads it must not merge that; the agent's fix arms it.
+    if pushed && failed.is_none() {
       let f = caps.forge.clone();
       let (r, node) = (repo.clone(), opened.node.clone());
       ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.arm_merge(r.clone(), node.clone())));
     }
   }
   let on = if kept.is_some() { ", on top of the agent's work" } else { "" };
-  if pushed { format!("{} → {}{on}", opened.url, t.hash) } else { format!("{} (branch already at {})", opened.url, t.hash) }
+  let relock = if failed.is_some() { "; the relock failed, an agent attempt resolves it" } else { "" };
+  if pushed { format!("{} → {}{on}{relock}", opened.url, t.hash) } else { format!("{} (branch already at {}){relock}", opened.url, t.hash) }
 
 -- The pull request, opened or refreshed (attempts reset: a new target).
--- `owner`: the owner of the repository the branch was pushed to.
-pulled : WriteCaps -> Exec -> Job -> String -> Option u64 -> Effect Opened EqError HNil
-pulled caps ex job owner issue =
+-- `owner`: the owner of the repository the branch was pushed to; `failed`:
+-- what a failed relock said, kept in the body.
+pulled : WriteCaps -> Exec -> Job -> String -> Option u64 -> Option String -> Effect Opened EqError HNil
+pulled caps ex job owner issue failed =
   head =
     | job.fork = "{owner}:{branch_of (&job.lane)}"
     | _        = branch_of $ &job.lane
   existing = open_number $ job.pull.clone ()
   repo     = job.repo.clone ()
+  plain    = pull_body (&job.target) issue 0 false
+  body =
+    | failed.as_deref () is Some error = with_relock (&plain) error
+    | _                                = plain
   draft = PullDraft {
     base = job.base.clone (),
     head,
     title = lane_title (title_of $ &job.target) $ &job.lane,
-    body = pull_body (&job.target) issue 0 false,
+    body,
     existing,
   }
   f = caps.forge.clone ()
@@ -641,14 +670,24 @@ fixed caps reader ex job t = effect!
   // One work tree per pull request and attempt: a repository's fixes run side by side.
   let dir = work_dir(&ex.work, &repo, &format!("fix-{}-{attempt}", p.number));
   let (c, e, j) = (caps.clone(), ex.clone(), job.clone());
-  let (verdict, summary) = ~in_worktree_locked(caps.clone(), ex.clone(), lock.clone(), repo.clone(), p.head_sha.clone(), dir, move |d| merged_first(c, e, j, briefed, d));
+  let (verdict, summary, finished) = ~in_worktree_locked(caps.clone(), ex.clone(), lock.clone(), repo.clone(), p.head_sha.clone(), dir, move |d| merged_first(c, e, j, briefed, d));
   let f = caps.forge.clone();
-  let marked_body = marked(&p, attempt, false);
+  // A failed relock an attempt finished on is resolved: its error leaves the
+  // body, and CI judges the pull request from here on.
+  let relocked_now = finished && relock_error_of(&p.body).is_some();
+  let marked_body = if relocked_now { without_relock(&marked(&p, attempt, false)) } else { marked(&p, attempt, false) };
   // The session's own account of its end (#24): kept in the body for the
   // next attempt's brief, and said once on the pull request and its issue.
   let body = if summary.is_empty() { without_summary(&marked_body) } else { with_summary(&marked_body, attempt, &summary) };
   let (r2, n) = (repo.clone(), p.number);
   ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.edit_body(r2.clone(), n, body.clone())));
+  // The update did not arm auto-merge while its relock had failed: armed
+  // now, while the fix's checks are pending, so it merges once they pass.
+  if relocked_now {
+    let f = caps.forge.clone();
+    let (r, node) = (repo.clone(), p.node.clone());
+    ~mutation(caps.clone(), ex.clone(), Arc::new(move || f.0.arm_merge(r.clone(), node.clone())));
+  }
   if !summary.is_empty() {
     let said = summary_comment(attempt, &summary);
     let mut numbers = vec![p.number];
@@ -676,7 +715,9 @@ summary_line summary =
 -- conflict markers included, so the diff guard judges only the session's
 -- resolution; a merge without conflicts is pushed with no session at all. A
 -- merge git refuses is the attempt's failure (recorded, like a session's).
-merged_first : WriteCaps -> Exec -> Fixing -> Briefed -> String -> Effect (Result String EqError, String) EqError HNil
+-- With the verdict and the session's summary: whether a session's finished
+-- work was pushed.
+merged_first : WriteCaps -> Exec -> Fixing -> Briefed -> String -> Effect (Result String EqError, String, bool) EqError HNil
 merged_first caps ex job b dir = effect!
   let Fixing { repo, pull: p, attempt, lock, merge } = job.clone();
   match merge {
@@ -687,10 +728,10 @@ merged_first caps ex job b dir = effect!
     Some(base) => {
       let tried = ~caps.git.0.merge(dir.clone(), base.clone(), merge_message(&base, &p.branch, attempt)).exit::<EqError>();
       match tried.into_result() {
-        Err(cause) => (Err(EqError::Agent(format!("merging {}: {}", crate::version::short(&base), cause.fail_option().map(|e| e.to_string()).unwrap_or_else(|| "git died".to_string())))), String::new()),
+        Err(cause) => (Err(EqError::Agent(format!("merging {}: {}", crate::version::short(&base), cause.fail_option().map(|e| e.to_string()).unwrap_or_else(|| "git died".to_string())))), String::new(), false),
         Ok(files) if files.is_empty() => {
           ~pushed_over(caps.clone(), ex.clone(), lock.clone(), repo.clone(), p.clone(), dir.clone());
-          (Ok(format!("merged {} cleanly and pushed, no session needed", crate::version::short(&base))), String::new())
+          (Ok(format!("merged {} cleanly and pushed, no session needed", crate::version::short(&base))), String::new(), false)
         }
         Ok(files) => {
           let text = conflict_brief(&repo, &b.target, &p, &b.briefing, &base, &files);
@@ -724,7 +765,7 @@ pushed_over caps ex lock repo p dir =
 -- redo the same first stretch and be cut off at the same place. CI judges
 -- the pushed head like any other, and auto-merge never merges it red. A
 -- session that fails any other way keeps nothing.
-attempted : WriteCaps -> Exec -> Fixing -> String -> String -> Effect (Result String EqError, String) EqError HNil
+attempted : WriteCaps -> Exec -> Fixing -> String -> String -> Effect (Result String EqError, String, bool) EqError HNil
 attempted caps ex job text dir = effect!
   let Fixing { repo, pull: p, attempt, lock, merge: _ } = job;
   let session = ~caps.bounds.agent.with_permit(caps.agent.0.session(text, dir.clone(), ex.agent_timeout)).exit::<EqError>();
@@ -732,26 +773,27 @@ attempted caps ex job text dir = effect!
     Ok(said) => (None, said),
     Err(cause) => (Some(EqError::Agent(cause.fail_option().map(|e| agent_reason(&e)).unwrap_or_else(|| "the session died".to_string()))), String::new()),
   };
-  let outcome = match ended {
-    Some(e) if !crate::agent::timed_out(&e) => Err(e),
+  // With the outcome: whether the session ended on its own and its work went out.
+  let (outcome, finished) = match ended {
+    Some(e) if !crate::agent::timed_out(&e) => (Err(e), false),
     _ => {
       let changes = ~caps.git.0.changes(dir.clone());
       match (refusal(&changes, &ex.guard_limits), ended) {
-        (Some(why), None) => Err(EqError::Agent(format!("refused: {why}"))),
-        (Some(why), Some(e)) => Err(EqError::Agent(format!("{}; nothing kept: {why}", agent_reason(&e)))),
+        (Some(why), None) => (Err(EqError::Agent(format!("refused: {why}"))), false),
+        (Some(why), Some(e)) => (Err(EqError::Agent(format!("{}; nothing kept: {why}", agent_reason(&e)))), false),
         (None, ended) => {
           let unfinished = ended.as_ref().map(agent_reason);
           ~caps.git.0.commit(dir.clone(), fix_message(attempt, unfinished.as_deref()));
           ~pushed_over(caps.clone(), ex.clone(), lock.clone(), repo.clone(), p.clone(), dir.clone());
           match unfinished {
-            None => Ok(format!("{} file(s) changed and pushed", changes.len())),
-            Some(why) => Ok(format!("{why}; its unfinished work ({} file(s)) pushed for the next attempt", changes.len())),
+            None => (Ok(format!("{} file(s) changed and pushed", changes.len())), true),
+            Some(why) => (Ok(format!("{why}; its unfinished work ({} file(s)) pushed for the next attempt", changes.len())), false),
           }
         }
       }
     }
   };
-  (outcome, summary)
+  (outcome, summary, finished)
 
 -- An agent error's reason, without the "agent: " its Display adds.
 agent_reason : &EqError -> String

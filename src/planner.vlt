@@ -32,6 +32,9 @@
 -- required checks already calls the pull request clean and GitHub refuses to
 -- arm it. ArmMerge is the fallback for an arm that did not happen then; a
 -- clean pull request is still never merged from here (GH-314).
+--   open, owned, relock failed (the body keeps the error; the update did
+--   not arm auto-merge), attempts left          Fix (resolve the relock)
+--   relock failed, attempts spent               NeedsHuman (once), then Handed
 --   open, red, owned, attempts left             Fix
 --   open, red, owned, attempts spent            NeedsHuman (once), then Handed
 --   open, downstream                            TheirTurn
@@ -48,7 +51,7 @@
 import crate::eco::{Package, deps_of, normalise, packages_of}
 import crate::graph::{Graph, blocked, build, cycles, dependencies_of, in_cycle, waves}
 import crate::lane::{branch_of, lane_of}
-import crate::marker::{fnv, parse, target_of}
+import crate::marker::{fnv, parse, relock_error_of, target_of}
 import crate::model::{Action, Bump, Ci, Dep, Edge, Mergeable, Note, Plan, Pull, PullState, RepoId, Snapshot, Source, Target, World, can_push, lane_head, latest, newest_pull_on, package_key, snapshot_of}
 import crate::release::{RELEASE_BRANCH, next_release, root_version}
 import crate::version::{Level, notes_of, release_level, tag_of}
@@ -442,6 +445,31 @@ on_red s st t p =
     pull = p,
   })
 
+-- An open pull request on the current target whose relock failed (its body
+-- keeps the error): an agent attempt resolves it, whatever CI says (green
+-- CI would merge a manifest its lock file does not match); attempts spent,
+-- a human, with the error's last line.
+on_relock : &Snapshot -> &Settings -> Target -> Pull -> (Vec Action, Vec Note)
+on_relock s st t p =
+  m    = (parse $ &p.body).unwrap_or_default ()
+  last = ((relock_error_of $ &p.body).and_then (\e -> e.lines ().last ().map (\l -> l.trim ().to_string ()))).unwrap_or_default ()
+  | m.human                     = note (Note::Handed {
+    repo = s.repo.clone (),
+    pull = p.number,
+  })
+  | m.attempt < st.max_attempts = act (Action::Fix {
+    repo = s.repo.clone (),
+    target = t,
+    attempt = m.attempt + 1,
+    merge = None,
+    pull = p,
+  })
+  | _                           = act (Action::NeedsHuman {
+    repo = s.repo.clone (),
+    why = "the relock still fails after {m.attempt} agent attempt(s): {last}",
+    pull = p,
+  })
+
 -- An open pull request on the current target that conflicts with the default
 -- branch (#21). GitHub runs no checks on it, so its CI state is stale, and
 -- auto-merge cannot merge it. With no agent work on it, it is built again
@@ -483,6 +511,7 @@ on_open s st t p rebuild =
       repo = s.repo.clone (),
       pull = p.number,
     })
+    | (relock_error_of $ &p.body).is_some ()       = on_relock s st t p
     | p.ci is Ci::Failing                   = on_red s st t p
     | p.ci is Ci::Running                   = note (Note::CiRunning {
       repo = s.repo.clone (),
