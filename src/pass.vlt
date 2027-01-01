@@ -58,6 +58,7 @@ setup_of c work =
     relock = Duration::from_secs 600,
     breaker = crate::policy::github_breaker (),
     metrics = crate::metrics::fresh (),
+    guide = c.agent.guide.clone (),
   }
   Setup {
     members = members_of c,
@@ -83,33 +84,37 @@ with_discovered caps s =
     breaker = s.exec.breaker.clone ()
     wait    = s.max_wait
     asks    = s.discover.clone ()
-    (id_effect::for_each_par asks (move \d -> topical_read (forge.clone ()) (breaker.clone ()) wait d) id_effect::Concurrency::Sequential).map (move \found -> with_found s found)
+    held    = asks.clone ()
+    (id_effect::for_each_par asks (move \d -> topical_read (forge.clone ()) (breaker.clone ()) wait d) id_effect::Concurrency::Sequential).map (move \found -> with_found s (&held) found)
 
 topical_read : crate::caps::ForgeReader -> id_effect_resilience::CircuitBreaker -> Duration -> crate::model::Discover -> Effect (Vec RepoId) EqError HNil
 topical_read forge breaker wait d = crate::policy::guarded breaker (crate::policy::patient wait (std::sync::Arc::new $ move \-> forge.0.topical (d.clone ())))
 
--- The listed members, then the found repositories not among them.
-pub with_found : Setup -> Vec (Vec RepoId) -> Setup
-with_found s found =
+-- The listed members, then the found repositories not among them: a listed
+-- one keeps its own settings. `found` is each `[[discover]]` entry's answer,
+-- in the order of `asks`; a found repository gets its entry's `ignore`.
+pub with_found : Setup -> &[crate::model::Discover] -> Vec (Vec RepoId) -> Setup
+with_found s asks found =
   mut members = s.members.clone ()
-  all         = found.concat ()
-  mut it = all.into_iter ()
+  pairs = ((asks.iter ().zip found).flat_map (\p -> (p.1.into_iter ().map (\r -> (r, p.0.ignore.clone ()))).collect () : Vec (RepoId, Vec String))).collect () : Vec (RepoId, Vec String)
+  mut it = pairs.into_iter ()
   loop
-    Some r = it.next () else break
-    | !(members.iter ().any (\m -> m.repo == r)) = members.push (found_member r)
+    Some p = it.next () else break
+    | !(members.iter ().any (\m -> m.repo == p.0)) = members.push (found_member p.0 p.1)
   Setup {
     members,
     ...s
   }
 
--- A found repository, as a [[repo]] naming only it would be.
-found_member : RepoId -> Member
-found_member repo = Member {
+-- A found repository, as a [[repo]] naming only it (and its entry's
+-- `ignore`) would be.
+found_member : RepoId -> Vec String -> Member
+found_member repo ignore = Member {
   repo,
   release = true,
   manifests = Vec::new (),
   publish = false,
-  ignore = Vec::new (),
+  ignore,
   split = Vec::new (),
 }
 
@@ -301,6 +306,7 @@ setup repos name =
     relock = Duration::from_secs 600,
     breaker = crate::policy::github_breaker (),
     metrics = crate::metrics::fresh (),
+    guide = None,
   }
   Setup {
     members,
@@ -1499,6 +1505,7 @@ discovering base = Setup {
     topic = "id-v".to_string (),
     owner = Some $ "O".to_string (),
     installed = true,
+    ignore = Vec::new (),
   }].to_vec (),
   ...base
 }
@@ -1534,3 +1541,73 @@ test "C1: a repository given the topic is a member from the next pass on, with n
   assert! \-> updates (&second) "o/tool"
   converge (&sim) (&s) 10
   assert_eq! \-> tag_of_dep (&sim) "o/tool" "lib" \-> Some $ "v1.1.0".to_string ()
+
+test "C1: a listed repository keeps its own settings; a found one gets its entry's ignore"
+  sim = new "me"
+  add_repo (&sim) "o/lib" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "lib" (Vec::new ()))].to_vec ())
+  add_release (&sim) "o/lib" "v1.0.0"
+  dep = [("o/lib".to_string (), "v1.0.0".to_string ())].to_vec ()
+  add_repo (&sim) "o/kept" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "kept" (dep.clone ()))].to_vec ())
+  add_repo (&sim) "o/tool" Permission::Admin ([("Cargo.toml".to_string (), cargo_toml "tool" (dep.clone ()))].to_vec ())
+  crate::sim::set_topic (&sim) "o/lib" "id-v"
+  crate::sim::set_topic (&sim) "o/kept" "id-v"
+  crate::sim::set_topic (&sim) "o/tool" "id-v"
+  mut s = discovering $ setup (&["o/lib", "o/kept"]) "discover-ignore"
+  s.members[1].release := false
+  s.discover[0].ignore := ["lib".to_string ()].to_vec ()
+  found = ok $ with_discovered (reads_of $ sim.clone ()) (s.clone ())
+  names = (found.members.iter ().map (\m -> shown_repo (&m.repo))).collect () : Vec String
+  assert_eq! \-> names \-> ["o/lib".to_string (), "o/kept".to_string (), "o/tool".to_string ()].to_vec ()
+  -- listed: its own settings, not the entry's
+  assert! \-> !found.members[1].release && found.members[1].ignore.is_empty ()
+  assert_eq! \-> found.members[2].ignore \-> ["lib".to_string ()].to_vec ()
+  add_release (&sim) "o/lib" "v1.1.0"
+  plan = pass_and_tick (&sim) $ &s
+  assert! \-> updates (&plan) "o/kept" && !(updates (&plan) "o/tool")
+
+-- A Cargo.toml for crate `name` at `version` with crates.io dependencies
+-- (name, requirement).
+@cfg test
+crate_toml : &str -> &str -> &[(&str, &str)] -> String
+crate_toml name version deps =
+  lines = (deps.iter ().map (\d -> "{d.0} = \"{d.1}\"")).collect () : Vec String
+  "[package]\nname = \"{name}\"\nversion = \"{version}\"\n\n[dependencies]\n{lines.join "\n"}\n"
+
+test "the id_effect train: a breaking 0.x release moves every exact pin, dependants in waves, and a red update's brief says so"
+  sim = new "me"
+  add_repo (&sim) "o/fx" Permission::Admin ([("Cargo.toml".to_string (), crate_toml "fx" "0.13.0" (&[]))].to_vec ())
+  add_release (&sim) "o/fx" "v0.13.0"
+  crate::sim::publish (&sim) "crates.io" "fx" "0.13.0"
+  add_repo (&sim) "o/mid" Permission::Admin ([("Cargo.toml".to_string (), crate_toml "mid" "0.1.0" (&[("fx", "=0.13.0")]))].to_vec ())
+  add_release (&sim) "o/mid" "v0.1.0"
+  crate::sim::publish (&sim) "crates.io" "mid" "0.1.0"
+  add_repo (&sim) "o/app" Permission::Admin ([("Cargo.toml".to_string (), crate_toml "app" "0.1.0" (&[("fx", "=0.13.0"), ("mid", "=0.1.0")]))].to_vec ())
+  set_red (&sim) "o/mid" 1
+  base = setup (&["o/fx", "o/mid", "o/app"]) "train"
+  s = Setup {
+    exec = Exec {
+      guide = Some $ "Adopt id_effect::from_result.".to_string (),
+      ...base.exec.clone ()
+    },
+    ...base
+  }
+  add_release (&sim) "o/fx" "v0.15.0"
+  crate::sim::publish (&sim) "crates.io" "fx" "0.15.0"
+  -- the first wave is mid alone: app waits for mid's release
+  first = ok $ planned (reads_of $ sim.clone ()) (s.clone ())
+  assert! \-> updates (&first.1) "o/mid" && !(updates (&first.1) "o/app")
+  talker = Talker::default ()
+  mut it = (0..20).into_iter ()
+  loop
+    Some _i = it.next () else break
+    pass_with_agent (&sim) (&s) $ crate::caps::AgentTool $ std::sync::Arc::new $ talker.clone ()
+  mid = (head_file (&sim) "o/mid" "Cargo.toml").expect "mid's manifest"
+  app = (head_file (&sim) "o/app" "Cargo.toml").expect "app's manifest"
+  assert! \-> mid.contains "fx = \"=0.15.0\""
+  assert! \-> app.contains "fx = \"=0.15.0\"" && !(app.contains "mid = \"=0.1.0\"") && app.contains "mid = \"=0.1."
+  -- one pull request to app: fx and mid's release together
+  assert_eq! \-> ((log_of $ &sim).iter ().filter (\l -> l.starts_with "pull o/app")).count () \-> 1
+  briefs = (talker.briefs.lock ().expect "briefs").clone ()
+  assert_eq! \-> briefs.len () \-> 1
+  assert! \-> briefs[0].contains "fx (Cargo.toml): 0.13.0 → 0.15.0 — **breaking (semver)**"
+  assert! \-> briefs[0].contains "## Guidance for this update" && briefs[0].contains "Adopt id_effect::from_result."

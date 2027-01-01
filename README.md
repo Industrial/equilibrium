@@ -85,6 +85,7 @@ concurrency  = 3           # agent sessions at once: a queue (see Bounded)
 timeout      = "45m"
 max_files    = 50          # the diff guard: the most one session may change
 max_lines    = 2000        # (lines added + removed); raise both for major-version ports
+guide        = "…"         # optional: the operator's notes for this round of updates, in every brief
 
 [[repo]]
 github = "Industrial/assay"
@@ -112,6 +113,7 @@ split  = ["rust/tools/*"]  # each child directory its own lane (see below)
 topic     = "id-v"         # given the topic is managed from the next pass on, with
 owner     = "Industrial"   # [[repo]] defaults (a listed one keeps its own settings);
 installed = true           # only the GitHub App installation's repositories
+ignore    = ["id_effect"]  # optional: a found repository's [[repo]] ignore
 ```
 
 With `[[discover]]`, the `[[repo]]` list may be empty.
@@ -178,7 +180,9 @@ upstream release its notes and source at the tag, with the instruction to read
 the CHANGELOG and migration guide and to use a migration tool when the guide
 describes one, installing tools under `$TMPDIR`. It points the agent at the
 repository's own AGENTS.md / CLAUDE.md, the session's time limit and the diff
-guard's limits.
+guard's limits. `[agent] guide`, when set, goes into every brief under
+"Guidance for this update": the operator's notes for a round of updates, such
+as which new upstream helpers replace code the repositories copied.
 
 Then the diff guard: nothing under `.github/`, nothing secret-shaped, no
 binaries, at most `max_files` files and `max_lines` lines. What passes,

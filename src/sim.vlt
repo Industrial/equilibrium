@@ -810,10 +810,21 @@ released st i =
       | parse_version (&t.0) is Some version =
         st.repos[i].releases.push (Release {
           tag = t.0.clone (),
-          version,
+          version = version.clone (),
           commit = t.1.clone (),
         })
+        published_at st i (&t.1) $ &version
         logged st "release {shown (&r)} {t.0}"
+  ()
+
+-- The tag workflow publishes too: the crate its root Cargo.toml names at the
+-- tagged commit, at the release's version (crates.io).
+published_at : &mut State -> usize -> &str -> &Version -> ()
+published_at st i oid version =
+  files    = ((st.repos[i].commits.iter ().find (\c -> c.oid == oid)).map (\c -> c.files.clone ())).unwrap_or_default ()
+  manifest = (files.iter ().find (\f -> f.0 == "Cargo.toml")).map (\f -> f.1.clone ())
+  | manifest.and_then (\m -> crate::eco_cargo::package_name (&m)) is Some name =
+    st.published.push (crate::model::package_key "crates.io" (&name), version.clone ())
   ()
 
 instance ForgeWrite Sim
