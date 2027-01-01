@@ -145,6 +145,51 @@ summary_of body =
   | upto > from = Some $ inner[from..upto].to_string ()
   | _           = None
 
+-- A relock that failed after the update's edits (cargo update refusing the
+-- new versions, say two crates linking the same native library): its error
+-- is kept in the body between these, before the marker, so that the planner
+-- hands the pull request to an agent attempt and the brief can quote the
+-- error, with nothing but GitHub to go on. An attempt that finishes drops it.
+pub const RELOCK_OPEN : &str = "<!-- relock-failed -->"
+
+pub const RELOCK_CLOSE : &str = "<!-- /relock-failed -->"
+
+-- The failed relock as the body keeps it.
+pub relock_block : &str -> String
+relock_block error = "{RELOCK_OPEN}\n**The relock failed.** The manifests are moved, but the lock file could not follow them; an equilibrium agent attempt resolves it.\n\n{FENCE_OPEN}{sanitized error}{FENCE_CLOSE}\n{RELOCK_CLOSE}"
+
+-- The body without its failed relock.
+pub without_relock : &str -> String
+without_relock body =
+  | body.find RELOCK_OPEN is None       = body.to_string ()
+  | body.find RELOCK_OPEN is Some start = cut_relock body start
+
+cut_relock : &str -> usize -> String
+cut_relock body start =
+  rest = &body[start..body.len ()]
+  | rest.find RELOCK_CLOSE is None     = body.to_string ()
+  | rest.find RELOCK_CLOSE is Some end = "{body[0..start].trim_end ()}\n\n{body[start + end + RELOCK_CLOSE.len ()..body.len ()].trim_start ()}"
+
+-- The body with this failed relock in it, in place of an earlier one, just
+-- before the marker (or at the end when there is none).
+pub with_relock : &str -> &str -> String
+with_relock body error =
+  clean = without_relock body
+  block = relock_block error
+  | clean.find "<!-- equilibrium:" is None    = "{clean.trim_end ()}\n\n{block}\n"
+  | clean.find "<!-- equilibrium:" is Some at = "{clean[0..at].trim_end ()}\n\n{block}\n\n{&clean[at..clean.len ()]}"
+
+-- The failed relock's error a body keeps, if any.
+pub relock_error_of : &str -> Option String
+relock_error_of body =
+  start = (body.find RELOCK_OPEN)?
+  rest  = &body[start..body.len ()]
+  end   = (rest.find RELOCK_CLOSE)?
+  inner = &rest[0..end]
+  from  = (inner.find FENCE_OPEN)? + FENCE_OPEN.len ()
+  upto  = (inner.rfind FENCE_CLOSE)?
+  | upto > from = Some $ inner[from..upto].to_string ()
+  | _           = None
 -- The tracking issue a pull request's body closes, if any.
 pub closes_of : &str -> Option u64
 closes_of body =
@@ -317,3 +362,22 @@ test "#24: the agent's summary is kept before the marker, replaced, and read bac
   assert_eq! \-> summary_of $ &body \-> None
   assert_eq! \-> closes_of $ &twice \-> Some 7
   assert_eq! \-> closes_of "no issue" \-> None
+
+test "a failed relock is kept before the marker, survives the summary, is replaced, read back and dropped"
+  t     = target_of $ [bump "x" "1.2.0"].to_vec ()
+  body  = pull_body (&t) (Some 7) 0 false
+  err   = "cargo update -p x exited 101:\nerror: failed to select a version for `libsqlite3-sys`."
+  once  = with_relock (&body) err
+  assert_eq! \-> relock_error_of $ &once \-> Some $ err.to_string ()
+  assert! \-> once.find RELOCK_OPEN < once.find "<!-- equilibrium:"
+  assert_eq! \-> parse $ &once \-> parse $ &body
+  summed = with_summary (&once) 1 "moved rusqlite"
+  assert_eq! \-> relock_error_of $ &summed \-> Some $ err.to_string ()
+  again  = with_relock (&summed) "other"
+  assert_eq! \-> (again.matches RELOCK_OPEN).count () \-> 1
+  assert_eq! \-> relock_error_of $ &again \-> Some $ "other".to_string ()
+  gone   = without_relock $ &again
+  assert_eq! \-> relock_error_of $ &gone \-> None
+  assert_eq! \-> summary_of $ &gone \-> Some $ "moved rusqlite".to_string ()
+  assert_eq! \-> parse $ &gone \-> parse $ &body
+  assert_eq! \-> relock_error_of $ &body \-> None

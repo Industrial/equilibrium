@@ -192,6 +192,18 @@ what it changed by then goes through the same guard and is pushed as
 unfinished, so the next attempt starts from it rather than from scratch. A
 session that fails any other way keeps nothing.
 
+A relock that fails (cargo refusing the new versions: say the update needs
+rusqlite 0.41 while the repository pins 0.37, and both link sqlite3) does not
+stop the update. The pull request goes out with the manifests moved, the lock
+file as it was, cargo's error kept in its body, and auto-merge not armed. The
+next pass hands it to an agent attempt whatever CI says; the brief says the
+manifest bump is done, quotes the error and asks the session to make the new
+versions resolve (move the conflicting dependency, relock) within the diff
+guard's limits. An attempt that finishes drops the error from the body and
+arms auto-merge; from then on CI judges it. Once attempts run out, the pull
+request gets `equilibrium:needs-human` and a comment with the error's last
+line. A relock that cannot run, or runs out of time, still fails the update.
+
 A pull request the default branch moved under can stop merging: GitHub
 reports it `CONFLICTING`, runs no checks on it and auto-merge cannot merge
 it. equilibrium reads `mergeable` for each of its pull requests. Conflicting
