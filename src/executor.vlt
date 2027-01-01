@@ -256,9 +256,15 @@ apply_edit dir b =
   changed = ((edit (&b.dep) (&text) (&b.to) (&b.tag)).map_err (\e -> EqError::Repo "editing {b.dep.manifest}: {e}"))?
   (std::fs::write (&path) changed).map_err (\e -> EqError::Repo "writing {b.dep.manifest}: {e}")
 
--- The lock files next to a manifest, as they are in the work tree.
+-- The manifest and the lock files next to it, as they are in the work tree.
+-- The relock needs the manifest too: a renamed dependency (`key = {{ package
+-- = "real" }}`) is updated by its package's name, which only the manifest
+-- says (without it, `cargo update -p key` matched no package).
 locks_of : &str -> &str -> Vec (String, String)
-locks_of dir manifest = ((lock_files_for manifest).into_iter ().filter_map (\p -> (std::fs::read_to_string "{dir}/{p}").ok ().map (\t -> (p, t)))).collect ()
+locks_of dir manifest =
+  mut paths = [manifest.to_string ()].to_vec ()
+  paths.extend (lock_files_for manifest)
+  (paths.into_iter ().filter_map (\p -> (std::fs::read_to_string "{dir}/{p}").ok ().map (\t -> (p, t)))).collect ()
 
 -- One relock command per manifest that has a lock file.
 pub relocks : &str -> &Target -> std::time::Duration -> Vec Cmd
@@ -759,3 +765,27 @@ pub fix_message : u32 -> Option (&str) -> String
 fix_message attempt why =
   | why is None   = "fix: make CI pass with the updated dependencies\n\nequilibrium agent attempt {attempt}\n"
   | why is Some w = "fix: unfinished work towards CI passing with the updated dependencies\n\nequilibrium agent attempt {attempt} ({w}); the next attempt continues from here.\n"
+
+test "a renamed dependency relocks by its package's name, read from the work tree's manifest"
+  dir = crate::sim::scratch "relock-renamed"
+  (std::fs::create_dir_all $ &dir).expect "the work tree"
+  manifest = "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n\n[dependencies]\nnix-store-core = {{ package = \"id_vstore\", version = \"=0.1.0\" }}\nid_effect = \"=0.13.0\"\n"
+  lock = "version = 4\n\n[[package]]\nname = \"id_vstore\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"id_effect\"\nversion = \"0.13.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+  (std::fs::write "{dir}/Cargo.toml" manifest).expect "the manifest"
+  (std::fs::write "{dir}/Cargo.lock" lock).expect "the lock"
+  files = [("Cargo.toml".to_string (), manifest.to_string ())].to_vec ()
+  deps = (crate::eco::deps_in $ &files).0
+  bump = \name to -> Bump {
+    dep = (deps.iter ().find (\d -> d.name == name)).cloned ().expect name,
+    dependency = crate::model::repo_id "Industrial" name,
+    to = (semver::Version::parse to).expect "a version",
+    tag = "v{to}",
+  }
+  t = Target {
+    hash = "h".to_string (),
+    bumps = [bump "nix-store-core" "0.2.0", bump "id_effect" "0.15.0"].to_vec (),
+  }
+  cmds = relocks (&dir) (&t) $ std::time::Duration::from_secs 60
+  shown = (cmds.iter ().map (\c -> crate::run::shown c)).collect () : Vec String
+  assert_eq! \-> shown \-> ["cargo update -p id_effect -p id_vstore".to_string ()].to_vec ()
+  (std::fs::remove_dir_all $ &dir).ok ()
