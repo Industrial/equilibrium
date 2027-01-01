@@ -13,11 +13,11 @@ build = "build.rs"
 
 [dependencies]
 # One id_effect version per build (types from two versions do not unify): pinned exactly.
-id_effect = "=0.13.0"
-id_effect_cli = "=0.13.0"
+id_effect = "=0.15.0"
+id_effect_cli = "=0.15.0"
 # A circuit breaker per external service, on the executor clock (testable in
 # virtual time). Depends on id_effect only.
-id_effect_resilience = "=0.13.0"
+id_effect_resilience = "=0.15.0"
 # GitHub API responses (gh api) and --json output.
 serde_json = "1"
 # Config parsing and format-preserving manifest edits (Cargo.toml, pyproject.toml).
@@ -34,7 +34,7 @@ libc = "0.2"
 # The model-based test (src/model_tests.vlt) runs on id_effect's StateMachine,
 # which is behind its `proptest` feature; proptest itself for the strategies.
 [dev-dependencies]
-id_effect = { version = "=0.13.0", features = ["proptest"] }
+id_effect = { version = "=0.15.0", features = ["proptest"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 # Voltaic as a library: build.rs compiles src/*.vlt into OUT_DIR. Pinned
