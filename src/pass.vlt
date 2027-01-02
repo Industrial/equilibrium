@@ -222,8 +222,8 @@ pub data Fixer = Fixer
 
 @cfg test
 instance crate::caps::Agent Fixer
-  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
-  session it _brief dir _limit =
+  session : &Self -> String -> String -> String -> Duration -> Effect String EqError HNil
+  session it _brief dir _cause _limit =
     path   = "{dir}/FIXED"
     before = (std::fs::read_to_string $ &path).unwrap_or_default ()
     (std::fs::write (&path) "{before}fixed\n").ok ()
@@ -235,8 +235,8 @@ pub data CutOff = CutOff
 
 @cfg test
 instance crate::caps::Agent CutOff
-  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
-  session it _brief dir limit =
+  session : &Self -> String -> String -> String -> Duration -> Effect String EqError HNil
+  session it _brief dir _cause limit =
     path   = "{dir}/PROGRESS"
     before = (std::fs::read_to_string $ &path).unwrap_or_default ()
     (std::fs::write (&path) "{before}step\n").ok ()
@@ -248,8 +248,8 @@ pub data Stalled = Stalled
 
 @cfg test
 instance crate::caps::Agent Stalled
-  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
-  session it _brief _dir limit = id_effect::fail $ crate::agent::as_agent (EqError::Transient $ "deadline".to_string ()) limit
+  session : &Self -> String -> String -> String -> Duration -> Effect String EqError HNil
+  session it _brief _dir _cause limit = id_effect::fail $ crate::agent::as_agent (EqError::Transient $ "deadline".to_string ()) limit
 
 @cfg test
 with_agent : Sim -> crate::caps::AgentTool -> WriteCaps
@@ -649,8 +649,8 @@ left now dir =
 
 @cfg test
 instance crate::caps::Agent Counting
-  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
-  session it _brief dir _limit =
+  session : &Self -> String -> String -> String -> Duration -> Effect String EqError HNil
+  session it _brief dir _cause _limit =
     (now, most, now2) = (it.now.clone (), it.most.clone (), it.now.clone ())
     enter = id_effect::sync $ move \-> entered now most
     hold  = (id_effect::sleep $ Duration::from_millis 200).widen ()
@@ -770,8 +770,8 @@ talked briefs brief dir =
 
 @cfg test
 instance crate::caps::Agent Talker
-  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
-  session it brief dir _limit =
+  session : &Self -> String -> String -> String -> Duration -> Effect String EqError HNil
+  session it brief dir _cause _limit =
     briefs = it.briefs.clone ()
     id_effect::sync $ move \-> talked briefs brief dir
 
@@ -1111,8 +1111,8 @@ pub data Resolver = Resolver
 
 @cfg test
 instance crate::caps::Agent Resolver
-  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
-  session it brief dir _limit =
+  session : &Self -> String -> String -> String -> Duration -> Effect String EqError HNil
+  session it brief dir _cause _limit =
     path = "{dir}/Cargo.toml"
     text = (std::fs::read_to_string $ &path).unwrap_or_default ()
     | !(brief.contains "conflicts with the default branch" && brief.contains "- Cargo.toml") = id_effect::fail $ EqError::Agent $ "the brief names no conflict".to_string ()

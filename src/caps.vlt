@@ -203,7 +203,7 @@ instance Clone GitTool
 -- well answers the end of what it printed on stdout: its own account of what
 -- it did and what it left (#24), and nothing of its environment.
 pub class Agent
-  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
+  session : &Self -> String -> String -> String -> Duration -> Effect String EqError HNil
 
 pub newtype AgentTool = AgentTool (pub Arc (dyn Agent + Send + Sync))
 

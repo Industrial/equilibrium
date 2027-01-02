@@ -78,7 +78,7 @@ stays down), `2` usage, `101` a bug, `130` interrupted.
 label    = "equilibrium"   # on issues and pull requests
 interval = "10m"           # watch
 
-[agent]                    # the LLM CLI for red CI; {brief} or {brief_file}
+[agent]                    # the LLM CLI for red CI; {brief} or {brief_file}; {cause}, {purpose}
 command      = ["claude", "-p", "{brief}"]
 max_attempts = 3
 concurrency  = 3           # agent sessions at once: a queue (see Bounded)
@@ -234,6 +234,12 @@ and `dontAsk` denies whatever the settings file does not allow: allow `Read`,
 `Edit`, `Write`, `Glob`, `Grep` and `Bash`, and deny `git push`, `git commit`
 and `gh` writes there. `{brief_file}` rather than `{brief}` keeps a long brief
 out of argv (Linux caps one argument at 128 KiB).
+
+Two more placeholders say where a session came from, for an agent runner that
+keeps it: `{cause}` is the pull request's URL and `{purpose}` the brief's first
+line. Through vpilot: `"vpilot", "run", ".", "--origin", "equilibrium", "--cause",
+"{cause}", "--purpose", "{purpose}", …`, and vatlas groups a pull request's
+attempts under it.
 
 After each pass (`reconcile`, every `watch` tick) a summary line counts the
 actions by kind, failures, GitHub calls, rate-limited calls, agent attempts

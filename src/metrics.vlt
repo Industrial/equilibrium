@@ -205,8 +205,8 @@ pub data CountedAgent
   metrics Metrics
 
 instance Agent CountedAgent
-  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
-  session it brief dir limit = attempt (&it.metrics) (it.inner.0.session brief dir limit)
+  session : &Self -> String -> String -> String -> Duration -> Effect String EqError HNil
+  session it brief dir cause limit = attempt (&it.metrics) (it.inner.0.session brief dir cause limit)
 
 -- The capabilities of one pass, each counted into `m`.
 pub counted : &Metrics -> ReadCaps -> WriteCaps -> (ReadCaps, WriteCaps)
