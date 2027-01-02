@@ -768,7 +768,7 @@ pushed_over caps ex lock repo p dir =
 attempted : WriteCaps -> Exec -> Fixing -> String -> String -> Effect (Result String EqError, String, bool) EqError HNil
 attempted caps ex job text dir = effect!
   let Fixing { repo, pull: p, attempt, lock, merge: _ } = job;
-  let session = ~caps.bounds.agent.with_permit(caps.agent.0.session(text, dir.clone(), ex.agent_timeout)).exit::<EqError>();
+  let session = ~caps.bounds.agent.with_permit(caps.agent.0.session(text, dir.clone(), p.url.clone(), ex.agent_timeout)).exit::<EqError>();
   let (ended, summary) = match session.into_result() {
     Ok(said) => (None, said),
     Err(cause) => (Some(EqError::Agent(cause.fail_option().map(|e| agent_reason(&e)).unwrap_or_else(|| "the session died".to_string()))), String::new()),

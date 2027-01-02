@@ -19,7 +19,9 @@ import crate::error::EqError
 import crate::run::{Cmd, Ran, Runners, tail_lines}
 
 -- `command` is the template: the program, then its arguments, in which
--- `{brief}` is the brief's text and `{brief_file}` the path of its file.
+-- `{brief}` is the brief's text, `{brief_file}` the path of its file,
+-- `{cause}` what caused the session (the pull request's URL) and `{purpose}`
+-- the brief's first line (for `vpilot run --cause --purpose`).
 @derive Clone
 pub data Live
   pub runner  Runners
@@ -32,15 +34,24 @@ live l = AgentTool $ Arc::new l
 pub brief_path : &str -> String
 brief_path dir = "{dir.trim_end_matches '/'}.brief.md"
 
--- One template argument with the placeholders filled in.
-pub filled : &str -> &str -> &str -> String
-filled arg brief file = (arg.replace "{{brief_file}}" file).replace "{{brief}}" brief
+-- One template argument with the placeholders filled in: the brief, its
+-- file, what caused the session (the pull request's URL) and what it is for
+-- (the brief's first line).
+pub filled : &str -> &str -> &str -> &str -> String
+filled arg brief file cause = (((arg.replace "{{brief_file}}" file).replace "{{brief}}" brief).replace "{{cause}}" cause).replace "{{purpose}}" (&purpose_of brief)
+
+-- What a session is for: its brief's first line that says anything, without
+-- a heading's marks, at most 200 characters.
+pub purpose_of : &str -> String
+purpose_of brief =
+  line = ((((brief.lines ()).map (\l -> (l.trim_start_matches '#').trim ())).find (\l -> !l.is_empty ())).unwrap_or "")
+  ((line.chars ()).take 200).collect ()
 
 -- The session's command, or Config when the template is empty.
-pub session_cmd : &[String] -> &str -> &str -> &str -> Duration -> Result Cmd EqError
-session_cmd template brief file dir limit =
+pub session_cmd : &[String] -> &str -> &str -> &str -> &str -> Duration -> Result Cmd EqError
+session_cmd template brief file cause dir limit =
   program = (template.first ().ok_or (EqError::Config $ "the agent command is empty".to_string ()))?
-  args    = ((template.iter ().skip 1).map (\a -> filled a brief file)).collect () : Vec String
+  args    = ((template.iter ().skip 1).map (\a -> filled a brief file cause)).collect () : Vec String
   Ok (Cmd {
     program = program.clone (),
     args,
@@ -79,16 +90,16 @@ timed_out e =
 written : String -> String -> Effect () EqError HNil
 written file brief = (sync $ move \-> (std::fs::write (&file) (&brief)).map_err (\e -> EqError::Agent "writing {file}: {e}")).flat_map (\r -> crate::error::lifted r)
 
-ran_session : Live -> String -> String -> String -> Duration -> Effect String EqError HNil
-ran_session l brief file dir limit =
-  | session_cmd (&l.command) (&brief) (&file) (&dir) limit is Err e = fail e
-  | session_cmd (&l.command) (&brief) (&file) (&dir) limit is Ok c  = ((l.runner.0.run c).map_err (move \e -> as_agent e limit)).flat_map (\r -> crate::error::lifted $ verdict r)
+ran_session : Live -> String -> String -> String -> String -> Duration -> Effect String EqError HNil
+ran_session l brief file cause dir limit =
+  | session_cmd (&l.command) (&brief) (&file) (&cause) (&dir) limit is Err e = fail e
+  | session_cmd (&l.command) (&brief) (&file) (&cause) (&dir) limit is Ok c  = ((l.runner.0.run c).map_err (move \e -> as_agent e limit)).flat_map (\r -> crate::error::lifted $ verdict r)
 
-session_of : Live -> String -> String -> Duration -> Effect String EqError HNil
-session_of l brief dir limit =
+session_of : Live -> String -> String -> String -> Duration -> Effect String EqError HNil
+session_of l brief dir cause limit =
   file     = brief_path $ &dir
   (f1, f2) = (file.clone (), file.clone ())
-  body     = (written file $ brief.clone ()).flat_map (move \_ -> ran_session l brief f1 dir limit)
+  body     = (written file $ brief.clone ()).flat_map (move \_ -> ran_session l brief f1 cause dir limit)
   body.ensuring (sync $ move \-> remove_brief $ &f2)
 
 remove_brief : &str -> ()
@@ -97,21 +108,29 @@ remove_brief file =
   ()
 
 instance Agent Live
-  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
-  session it brief dir limit = session_of (it.clone ()) brief dir limit
+  session : &Self -> String -> String -> String -> Duration -> Effect String EqError HNil
+  session it brief dir cause limit = session_of (it.clone ()) brief dir cause limit
 
 -- ------------------------------------------------------------ tests
 
 test "the template is filled and the brief lives beside the work tree"
   assert_eq! \-> brief_path "/c/work/" \-> "/c/work.brief.md"
   template = ["claude".to_string (), "-p".to_string (), "{{brief}}".to_string (), "--file={{brief_file}}".to_string ()].to_vec ()
-  c        = (session_cmd (&template) "fix it" "/c/w.brief.md" "/c/w" $ Duration::from_secs 60).expect "a command"
+  c        = (session_cmd (&template) "fix it" "/c/w.brief.md" "" "/c/w" $ Duration::from_secs 60).expect "a command"
   assert_eq! \-> c.program \-> "claude"
   assert_eq! \-> c.args \-> ["-p".to_string (), "fix it".to_string (), "--file=/c/w.brief.md".to_string ()].to_vec ()
   assert_eq! \-> c.cwd \-> Some $ "/c/w".to_string ()
   assert! \-> c.env.is_empty ()
-  empty = session_cmd (&[]) "b" "f" "d" $ Duration::from_secs 1
+  empty = session_cmd (&[]) "b" "f" "" "d" $ Duration::from_secs 1
   assert! \-> matches!(empty, Err (EqError::Config (_)))
+
+test "the template says what caused the session and what it is for: the pull request, the brief's first line"
+  template = ["vpilot".to_string (), "run".to_string (), ".".to_string (), "--origin".to_string (), "equilibrium".to_string (), "--cause".to_string (), "{{cause}}".to_string (), "--purpose".to_string (), "{{purpose}}".to_string ()].to_vec ()
+  c = (session_cmd (&template) "\n# Make CI green on id_vpilot#12\n\nThe check failed." "/c/w.brief.md" "https://github.com/o/r/pull/12" "/c/w" $ Duration::from_secs 60).expect "a command"
+  tail = (c.args.iter ().skip 5).cloned ().collect () : Vec String
+  assert_eq! \-> tail \-> ["https://github.com/o/r/pull/12".to_string (), "--purpose".to_string (), "Make CI green on id_vpilot#12".to_string ()].to_vec ()
+  assert_eq! \-> purpose_of (&"x".repeat 300) \-> "x".repeat 200
+  assert_eq! \-> purpose_of "  \n" \-> ""
 
 test "a failed session is an Agent error with the end of stderr"
   e = (verdict $ crate::proc::ran 2 "" "boom").unwrap_err ()
@@ -148,7 +167,7 @@ test "a session edits the work tree, reads its brief, gets no token, and the bri
   root = scratch "edit"
   dir  = "{root}/work"
   a    = agent_of "cat {{brief_file}} > fixed.txt; echo \"${{GH_TOKEN-none}} ${{GITHUB_TOKEN-none}}\" > env.txt"
-  id_effect::testing::expect_exit_success $ (id_effect::Runtime::global ()).block_on (a.0.session ("make CI green".to_string ()) (dir.clone ()) (Duration::from_secs 30))
+  id_effect::testing::expect_exit_success $ (id_effect::Runtime::global ()).block_on (a.0.session ("make CI green".to_string ()) (dir.clone ()) (String::new ()) (Duration::from_secs 30))
   assert_eq! \-> (std::fs::read_to_string "{dir}/fixed.txt").expect "the agent wrote" \-> "make CI green"
   assert_eq! \-> (std::fs::read_to_string "{dir}/env.txt").expect "the agent wrote" \-> "none none\n"
   assert! \-> !((std::path::Path::new $ &brief_path (&dir)).exists ())
@@ -158,7 +177,7 @@ test "a session that exits non-zero fails as Agent, and the brief is removed"
   root = scratch "fail"
   dir  = "{root}/work"
   a    = agent_of "echo nope >&2; exit 4"
-  e    = id_effect::testing::expect_exit_failure $ (id_effect::Runtime::global ()).block_on (a.0.session ("b".to_string ()) (dir.clone ()) (Duration::from_secs 30))
+  e    = id_effect::testing::expect_exit_failure $ (id_effect::Runtime::global ()).block_on (a.0.session ("b".to_string ()) (dir.clone ()) (String::new ()) (Duration::from_secs 30))
   assert_eq! \-> e.to_string () \-> "agent: exited 4: nope"
   assert! \-> !((std::path::Path::new $ &brief_path (&dir)).exists ())
   (std::fs::remove_dir_all $ &root).ok ()
@@ -168,7 +187,7 @@ test "a session past its limit is killed with its group and fails as Agent"
   dir     = "{root}/work"
   a       = agent_of "sleep 30 & echo $! > ../grandchild.pid; sleep 30"
   started = std::time::Instant::now ()
-  e       = id_effect::testing::expect_exit_failure $ (id_effect::Runtime::global ()).block_on (a.0.session ("b".to_string ()) (dir.clone ()) (Duration::from_millis 500))
+  e       = id_effect::testing::expect_exit_failure $ (id_effect::Runtime::global ()).block_on (a.0.session ("b".to_string ()) (dir.clone ()) (String::new ()) (Duration::from_millis 500))
   assert! \-> started.elapsed () < Duration::from_secs 10
   assert_eq! \-> e.to_string () \-> "agent: timed out after 0.5s"
   assert! \-> timed_out $ &e

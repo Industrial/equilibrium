@@ -511,15 +511,15 @@ data WatchedAgent
   gauge Gauge
 
 instance Agent WatchedAgent
-  session : &Self -> String -> String -> Duration -> Effect String EqError HNil
-  session it brief dir limit =
+  session : &Self -> String -> String -> String -> Duration -> Effect String EqError HNil
+  session it brief dir _cause limit =
     work = suspend $ move \-> fixer_session brief dir limit
     watched (it.gauge.clone ()) $ (sleep $ Duration::from_secs 60).flat_map (move \_u -> work)
 
 fixer_session : String -> String -> Duration -> Effect String EqError HNil
 fixer_session brief dir limit =
   f = Fixer
-  f.session brief dir limit
+  f.session brief dir (String::new ()) limit
 
 -- lib ← d1, d2, d3 and lib2 ← d4, them/d5. After the first pass (lib
 -- released; d1 and d2 red, every update armed as it is pushed, so d3 merges
